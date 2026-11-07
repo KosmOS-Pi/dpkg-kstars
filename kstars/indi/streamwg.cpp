@@ -102,6 +102,21 @@ StreamWG::StreamWG(ISD::Camera *ccd) : QDialog(KStars::Instance())
     options->recordFilenameEdit->setText(filename);
     options->recordDirectoryEdit->setText(directory);
 
+    // Fill in the engine combo and select the default setting
+    options->engineCombo->clear();
+    for (int i = 0; i < static_cast<int>(DebayerEngine::MAX_ITEMS); i++)
+        options->engineCombo->addItem(BayerUtils::debayerEngineToString(static_cast<DebayerEngine>(i)), i);
+
+    options->engineCombo->setToolTip(BayerUtils::debayerEngineToolTip());
+    options->engineCombo->setCurrentIndex(static_cast<int>(DebayerEngine::OpenCV));
+
+    // Connection for Engine combo changes
+    connect(options->engineCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, &StreamWG::updateDebayerMethodList);
+
+    // Set the debayer method combo
+    updateDebayerMethodList();
+
     setWindowTitle(i18nc("@title:window", "%1 Live Video", ccd->getDeviceName()));
 
 #if defined(Q_OS_MACOS)
@@ -208,6 +223,11 @@ StreamWG::StreamWG(ISD::Camera *ccd) : QDialog(KStars::Instance())
         m_DebayerActive = !m_DebayerActive;
     });
     syncDebayerParameters();
+
+    fullScreenIcon = QIcon::fromTheme("view-fullscreen");
+    restoreScreenIcon = QIcon::fromTheme("view-restore");
+    fullScreenB->setIcon(fullScreenIcon);
+    connect(fullScreenB, &QPushButton::clicked, this, &StreamWG::toggleFullScreen);
 }
 
 void StreamWG::syncDebayerParameters()
@@ -243,20 +263,68 @@ bool StreamWG::queryDebayerParameters()
     else
         m_BBP = 8;
 
+    // If the camera sensor is 16-bit, check if the stream is being transferred
+    // at full depth or downscaled to 8-bit. The server downscales 16-bit streams
+    // to 8-bit unless STREAM_FULL_DEPTH is set to FULL_DEPTH_16BIT.
+    if (m_BBP == 16)
+    {
+        auto fullDepthSP = m_Camera->getSwitch("STREAM_FULL_DEPTH");
+        if (fullDepthSP)
+        {
+            auto fullDepth16 = fullDepthSP.findWidgetByName("FULL_DEPTH_16BIT");
+            if (fullDepth16 && fullDepth16->getState() != ISS_ON)
+                m_BBP = 8;
+        }
+    }
+
+    uint16_t offsetX, offsetY;
     if (targetChip->getBayerInfo(offsetX, offsetY, pattern) == false)
         return false;
 
-    m_DebayerParams.method = DC1394_BAYER_METHOD_NEAREST;
-    m_DebayerParams.filter = DC1394_COLOR_FILTER_RGGB;
-
-    if (pattern == "GBRG")
-        m_DebayerParams.filter = DC1394_COLOR_FILTER_GBRG;
-    else if (pattern == "GRBG")
-        m_DebayerParams.filter = DC1394_COLOR_FILTER_GRBG;
-    else if (pattern == "BGGR")
-        m_DebayerParams.filter = DC1394_COLOR_FILTER_BGGR;
-
+    m_DebayerParams.engine = static_cast<DebayerEngine>(options->engineCombo->currentIndex());
+    if (m_DebayerParams.engine == DebayerEngine::OpenCV)
+    {
+        OpenCVParams cvParams;
+        cvParams.algo    = static_cast<OpenCVAlgo>(options->methodCombo->currentIndex());
+        cvParams.pattern = BayerUtils::bayerPatternFromStr(pattern);
+        cvParams.offsetX = offsetX;
+        cvParams.offsetY = offsetY;
+        m_DebayerParams.params = QVariant::fromValue(cvParams);
+    }
+    else
+    {
+        DC1394Params dc1394Params;
+        dc1394Params.params.method  = BayerUtils::convertDC1394Method(
+                                          static_cast<DC1394DebayerMethod>(options->methodCombo->currentIndex()));
+        dc1394Params.params.filter  = BayerUtils::convertDC1394Filter(BayerUtils::bayerPatternFromStr(pattern));
+        dc1394Params.params.offsetX = offsetX;
+        dc1394Params.params.offsetY = offsetY;
+        m_DebayerParams.params = QVariant::fromValue(dc1394Params);
+    }
     return true;
+}
+
+void StreamWG::updateDebayerMethodList()
+{
+    options->methodCombo->blockSignals(true);
+    options->methodCombo->clear();
+
+    if (options->engineCombo->currentIndex() == static_cast<int>(DebayerEngine::OpenCV))
+    {
+        for (int i = 0; i < static_cast<int>(OpenCVAlgo::MAX_ITEMS); i++)
+            options->methodCombo->addItem(BayerUtils::openCVAlgoToString(static_cast<OpenCVAlgo>(i)), i);
+
+        options->methodCombo->setCurrentIndex(static_cast<int>(OpenCVAlgo::EA));
+        options->methodCombo->setToolTip(BayerUtils::openCVAlgoToolTip());
+    }
+    else // ENGINE_DC1394
+    {
+        for (int i = 0; i < static_cast<int>(DC1394DebayerMethod::MAX_ITEMS); i++)
+            options->methodCombo->addItem(BayerUtils::dc1394MethodToString(static_cast<DC1394DebayerMethod>(i)), i);
+
+        options->methodCombo->setToolTip(BayerUtils::dc1394MethodToolTip());
+    }
+    options->methodCombo->blockSignals(false);
 }
 
 QSize StreamWG::sizeHint() const
@@ -272,6 +340,9 @@ void StreamWG::showEvent(QShowEvent *ev)
         // Always reset to 1x for DSLRs since they reset whenever they are triggered again.
         if (eoszoom)
             zoomLevelCombo->setCurrentIndex(0);
+
+        // Ensure debayer parameters reflect current UI/camera state
+        queryDebayerParameters();
     }
 
     ev->accept();
@@ -281,12 +352,47 @@ void StreamWG::closeEvent(QCloseEvent * ev)
 {
     processStream = false;
 
+    if (m_FullScreen)
+        toggleFullScreen();
+
     Options::setStreamWindowWidth(width());
     Options::setStreamWindowHeight(height());
 
     ev->accept();
 
-    emit hidden();
+    Q_EMIT hidden();
+}
+
+void StreamWG::keyPressEvent(QKeyEvent *ev)
+{
+    if (ev->key() == Qt::Key_F11 || (m_FullScreen && ev->key() == Qt::Key_Escape))
+    {
+        toggleFullScreen();
+        ev->accept();
+        return;
+    }
+
+    QDialog::keyPressEvent(ev);
+}
+
+void StreamWG::toggleFullScreen()
+{
+    m_FullScreen = !m_FullScreen;
+
+    toolbarWidget->setVisible(!m_FullScreen);
+
+    if (m_FullScreen)
+    {
+        fullScreenB->setIcon(restoreScreenIcon);
+        fullScreenB->setToolTip(i18n("Exit Full Screen"));
+        showFullScreen();
+    }
+    else
+    {
+        fullScreenB->setIcon(fullScreenIcon);
+        fullScreenB->setToolTip(i18n("Toggle Full Screen"));
+        showNormal();
+    }
 }
 
 void StreamWG::setColorFrame(bool color)
@@ -399,7 +505,7 @@ void StreamWG::newFrame(INDI::Property prop)
     auto bp = prop.getBLOB()->at(0);
 
     bool rc = (m_DebayerActive
-               && !strcmp(bp->getFormat(), ".stream")) ? videoFrame->newBayerFrame(bp, m_DebayerParams) : videoFrame->newFrame(bp);
+               && !strcmp(bp->getFormat(), ".stream")) ? videoFrame->newBayerFrame(bp, m_DebayerParams, m_BBP) : videoFrame->newFrame(bp);
 
     if (rc == false)
         qCWarning(KSTARS) << "Failed to load video frame.";

@@ -17,6 +17,9 @@
 #include "ekos/capture/capturetypes.h"
 #include "ekos/capture/capture.h"
 #include "ekos/focus/focusmodule.h"
+#include "ekos/auxiliary/darklibrary.h"
+#include "ekos/auxiliary/filtermanager.h"
+#include "fitsviewer/fitsdata.h"
 
 #define SHUTTER_UNKNOWN -1
 #define SHUTTER_NO       0
@@ -86,6 +89,64 @@ void TestEkosCaptureWorkflow::testCaptureRefocusHFR()
                                      10000 + 2 * 1000 * capture->mainCamera()->captureExposureN->value());
 }
 
+void TestEkosCaptureWorkflow::testCaptureHFRCheckFilterRestoration()
+{
+    // Regression test: the in-sequence HFR check switches the physical filter wheel
+    // from the capture filter (e.g. Red) to the Focus module's lock filter (Luminance)
+    // but never restores it — every frame after the check is exposed through Luminance
+    // while the FITS header says "Red".
+    //
+    // ── Test flow ─────────────────────────────────────────────────────────────
+    //   1. Enable in-sequence HFR with a small threshold (0.1 %) so the check fires
+    //      after the first captured frame.
+    //   2. Run autofocus with the Luminance filter (prepareFocusModule already set
+    //      focusFilter = "Luminance" and locked every filter to "Luminance").
+    //   3. Add a two-frame Red capture sequence (5 s each).
+    //   4. Start the capture sequence and wait for CAPTURE_COMPLETE.
+    //   5. Assert that the physical filter wheel is on Red, not Luminance.
+    //
+    // ── Pass/fail criterion ───────────────────────────────────────────────────
+    //   WITHOUT fix  → filter stays on Luminance after the HFR check → TEST FAILS
+    //   WITH fix     → filter is restored to Red after the HFR check  → TEST PASSES
+
+    m_CaptureHelper->m_FocuserDevice = "Focuser Simulator";
+    // default initialization; prepareFocusModule() sets focusFilter = "Luminance"
+    // and locks every filter (including "Red") to "Luminance".
+    QVERIFY(prepareTestCase());
+
+    Ekos::Manager *manager = Ekos::Manager::Instance();
+    Ekos::Capture *capture = manager->captureModule();
+
+    // ── Step 1: enable in-sequence HFR ───────────────────────────────────────
+    KTRY_SWITCH_TO_MODULE_WITH_TIMEOUT(capture, 1000);
+    KTRY_SET_CHECKBOX(capture, enforceAutofocusHFR, true);
+    // 0.1 % threshold: any tiny HFR deviation between the Luminance-baseline and
+    // the Red-filter frames triggers the in-sequence check.
+    KTRY_SET_DOUBLESPINBOX(capture, hFRThresholdPercentage, 0.1);
+
+    // ── Step 2: run autofocus with Luminance filter ───────────────────────────
+    QVERIFY(m_CaptureHelper->executeFocusing());
+
+    // ── Step 3: add a capture sequence — Red filter, 5 s × 2 ─────────────────
+    KTRY_SWITCH_TO_MODULE_WITH_TIMEOUT(capture, 1000);
+    QString imagepath = getImageLocation()->path() + "/test";
+    KTRY_CAPTURE_ADD_LIGHT(5.0, 2, 0.0, "Red", "test", imagepath);
+
+    // ── Step 4: run the capture sequence ─────────────────────────────────────
+    auto filtermanager = manager->focusModule()->mainFocuser()->filterManager();
+    m_CaptureHelper->expectedCaptureStates.append(Ekos::CAPTURE_COMPLETE);
+    KTRY_CLICK(capture, startB);
+    // Allow up to 2 min: 2 × 5 s exposures + HFR check overhead + focus overhead
+    KVERIFY_EMPTY_QUEUE_WITH_TIMEOUT(m_CaptureHelper->expectedCaptureStates, 120000);
+
+    // ── Step 5: assert the filter is Red, not Luminance ──────────────────────
+    // If the in-sequence HFR check fired (filter → Luminance) but the fix is
+    // missing, the wheel stays on Luminance and this assertion fails.
+    const int redFilterPos = filtermanager->getFilterLabels().indexOf("Red") + 1;
+    QVERIFY2(redFilterPos > 0, "Red filter not found in the CCD Simulator filter wheel");
+    QTRY_COMPARE_WITH_TIMEOUT(filtermanager->getFilterPosition(), redFilterPos, 10000);
+}
+
 
 void TestEkosCaptureWorkflow::testCaptureRefocusTemperature()
 {
@@ -127,6 +188,51 @@ void TestEkosCaptureWorkflow::testCaptureRefocusTemperature()
 
 }
 
+
+void TestEkosCaptureWorkflow::testCaptureRefocusAfterPause()
+{
+    m_CaptureHelper->m_FocuserDevice = "Focuser Simulator";
+    // default initialization
+    QVERIFY(prepareTestCase());
+
+    Ekos::Manager *manager = Ekos::Manager::Instance();
+    Ekos::Capture *capture = manager->captureModule();
+    // select temperature threshold
+    double deltaT = 2.0;
+    QVERIFY(prepareCapture(0, 0, deltaT));
+    // set the focuser temperature
+    SET_INDI_VALUE_DOUBLE(m_CaptureHelper->m_FocuserDevice, "FOCUS_TEMPERATURE", "TEMPERATURE", 0);
+    // select the focuser as temperature source
+    KTRY_SET_COMBO(manager->focusModule(), defaultFocusTemperatureSource, m_CaptureHelper->m_FocuserDevice);
+
+    QVERIFY(m_CaptureHelper->executeFocusing());
+
+    // start capturing
+    KTRY_SWITCH_TO_MODULE_WITH_TIMEOUT(capture, 1000);
+    m_CaptureHelper->expectedCaptureStates.append(Ekos::CAPTURE_CAPTURING);
+    KTRY_CLICK(capture, startB);
+    KVERIFY_EMPTY_QUEUE_WITH_TIMEOUT(m_CaptureHelper->expectedCaptureStates, 15000);
+
+    // pause and suspend the sequence, like it happens for a follower camera while
+    // the lead camera is dithering
+    m_CaptureHelper->expectedCaptureStates.append(Ekos::CAPTURE_PAUSED);
+    KTRY_CLICK(capture, pauseB);
+    capture->suspend();
+    KVERIFY_EMPTY_QUEUE_WITH_TIMEOUT(m_CaptureHelper->expectedCaptureStates, 15000);
+
+    // change the temperature so that re-focusing is due when the sequence continues
+    SET_INDI_VALUE_DOUBLE(m_CaptureHelper->m_FocuserDevice, "FOCUS_TEMPERATURE", "TEMPERATURE", -2 * deltaT);
+
+    // resume the sequence, re-focusing is expected to be triggered
+    m_CaptureHelper->expectedFocusStates.append(Ekos::FOCUS_PROGRESS);
+    m_CaptureHelper->expectedFocusStates.append(Ekos::FOCUS_COMPLETE);
+    m_CaptureHelper->expectedCaptureStates.append(Ekos::CAPTURE_CAPTURING);
+    KTRY_CLICK(capture, startB);
+    KVERIFY_EMPTY_QUEUE_WITH_TIMEOUT(m_CaptureHelper->expectedFocusStates, 60000);
+    // capturing must continue after re-focusing has completed
+    KVERIFY_EMPTY_QUEUE_WITH_TIMEOUT(m_CaptureHelper->expectedCaptureStates,
+                                     30000 + 1000 * capture->mainCamera()->captureExposureN->value());
+}
 
 void TestEkosCaptureWorkflow::testCaptureRefocusAbort()
 {
@@ -348,6 +454,143 @@ void TestEkosCaptureWorkflow::testGuidingDeviationAbortCapture()
     QVERIFY2(m_CaptureHelper->expectedCaptureStates.size() > 0, "Capture has been restarted although aborted.");
 }
 
+void TestEkosCaptureWorkflow::testAbortedSequenceNotRestartedAfterDithering()
+{
+    // Regression test: CaptureModuleState::setGuideStatus() restarts every camera whose
+    // capture is stopped as soon as dithering completes - not only those that it stopped
+    // for dithering itself. A sequence that has been aborted while the dithering was
+    // still running is therefore resurrected, and keeps exposing after the mount has
+    // already been slewed away or parked. The resulting frames are useless.
+    //
+    // ── Test flow ─────────────────────────────────────────────────────────────
+    //   1. Start guiding and a 3 x 5s sequence that dithers after every frame. The
+    //      dithering settle time is stretched so that the dithering is still running
+    //      when the sequence gets aborted.
+    //   2. Wait until dithering starts after the first frame.
+    //   3. Abort the sequence, like the Scheduler does when it bumps a running job.
+    //   4. Wait for the dithering to complete successfully.
+    //   5. Assert that capturing does not resume.
+    //
+    // ── Pass/fail criterion ───────────────────────────────────────────────────
+    //   WITHOUT fix → the dithering result restarts the aborted sequence → TEST FAILS
+    //   WITH fix    → the sequence stays aborted                         → TEST PASSES
+
+    // default initialization
+    QVERIFY(prepareTestCase());
+
+    // dither after every frame, with a settle time long enough to abort in between.
+    // Must be set after prepareTestCase(), the capture helper disables dithering in init().
+    Options::setDitherEnabled(true);
+    Options::setDitherNoGuiding(false);
+    Options::setDitherFrames(1);
+    Options::setDitherPixels(3.0);
+    Options::setDitherSettle(20);
+
+    Ekos::Capture *capture = Ekos::Manager::Instance()->captureModule();
+    KTRY_SWITCH_TO_MODULE_WITH_TIMEOUT(capture, 1000);
+
+    // the sequence job only dithers if the per job dithering is enabled
+    KTRY_SET_CHECKBOX(capture, enableDitherPerJob, true);
+
+    const QString imagepath = getImageLocation()->path() + "/test";
+    KTRY_CAPTURE_ADD_LIGHT(5.0, 3, 0.0, "Luminance", "test", imagepath);
+
+    // ── Step 1: point the mount at the target and start guiding ──────────────
+    SkyObject *target = KStars::Instance()->data()->skyComposite()->findByName("Dubhe");
+    QVERIFY(target != nullptr);
+    QVERIFY(m_CaptureHelper->slewTo(target->ra().Hours(), target->dec().Degrees(), true));
+
+    // clear calibration to ensure proper guiding
+    KTRY_CLICK(Ekos::Manager::Instance()->guideModule(), clearCalibrationB);
+    QVERIFY(m_CaptureHelper->startGuiding(2.0));
+
+    // ── Step 2: capture until dithering starts after the first frame ─────────
+    KTRY_SWITCH_TO_MODULE_WITH_TIMEOUT(capture, 1000);
+    m_CaptureHelper->expectedCaptureStates.append(Ekos::CAPTURE_DITHERING);
+    KTRY_CLICK(capture, startB);
+    KVERIFY_EMPTY_QUEUE_WITH_TIMEOUT(m_CaptureHelper->expectedCaptureStates, 60000);
+
+    // ── Step 3: abort while the dithering is still in progress ───────────────
+    m_CaptureHelper->expectedCaptureStates.append(Ekos::CAPTURE_ABORTED);
+    KTRY_CLICK(capture, startB);
+    KVERIFY_EMPTY_QUEUE_WITH_TIMEOUT(m_CaptureHelper->expectedCaptureStates, 30000);
+
+    // from here on, capturing must not start again - watch out for it before
+    // the dithering reports its result
+    m_CaptureHelper->expectedCaptureStates.append(Ekos::CAPTURE_PROGRESS);
+    const QString framePath = imagepath + "/test/Light/Luminance";
+    const int framesWhenAborted = QDir(framePath).entryList(QDir::Files).count();
+
+    // ── Step 4: wait for the dithering to succeed ────────────────────────────
+    m_CaptureHelper->expectedGuidingStates.append(Ekos::GUIDE_DITHERING_SUCCESS);
+    KVERIFY_EMPTY_QUEUE_WITH_TIMEOUT(m_CaptureHelper->expectedGuidingStates, 60000);
+
+    // ── Step 5: the aborted sequence must not be restarted ───────────────────
+    QTest::qWait(20000);
+    QVERIFY2(m_CaptureHelper->expectedCaptureStates.size() > 0,
+             "Capture has been restarted by the dithering result although aborted.");
+    QCOMPARE(QDir(framePath).entryList(QDir::Files).count(), framesWhenAborted);
+}
+
+void TestEkosCaptureWorkflow::testAbortedSequenceNotRestartedAfterDitheringError()
+{
+    // Companion to testAbortedSequenceNotRestartedAfterDithering() for the failure
+    // branch: CaptureModuleState::setGuideStatus() handles GUIDE_DITHERING_SUCCESS and
+    // GUIDE_DITHERING_ERROR alike, so an aborted sequence has to stay aborted for both.
+    //
+    // The dithering result is reported directly instead of being provoked in the guider.
+    // InternalGuider::abortDither() emits GUIDE_DITHERING_ERROR only if
+    // ditherFailAbortsAutoGuide is set, and then immediately, without the settle delay
+    // that the success path has - there would be no window left to abort the sequence in.
+    // Without that option it settles and emits GUIDE_DITHERING_SUCCESS instead, which is
+    // what the companion test already covers. Ekos::Manager connects Guide::newStatus to
+    // Capture::setGuideStatus(), so calling it directly delivers to the capture module
+    // exactly what a failed dithering run would deliver.
+    //
+    // ── Test flow ─────────────────────────────────────────────────────────────
+    //   1. Capture the first frame of a 3 x 5s sequence.
+    //   2. Abort the sequence, like the Scheduler does when it bumps a running job.
+    //   3. Report a failed dithering run to the capture module.
+    //   4. Assert that capturing does not resume.
+    //
+    // ── Pass/fail criterion ───────────────────────────────────────────────────
+    //   WITHOUT fix → the dithering result restarts the aborted sequence → TEST FAILS
+    //   WITH fix    → the sequence stays aborted                         → TEST PASSES
+
+    // default initialization
+    QVERIFY(prepareTestCase());
+
+    Ekos::Capture *capture = Ekos::Manager::Instance()->captureModule();
+    KTRY_SWITCH_TO_MODULE_WITH_TIMEOUT(capture, 1000);
+
+    const QString imagepath = getImageLocation()->path() + "/test";
+    KTRY_CAPTURE_ADD_LIGHT(5.0, 3, 0.0, "Luminance", "test", imagepath);
+
+    // ── Step 1: capture the first frame ──────────────────────────────────────
+    m_CaptureHelper->expectedCaptureStates.append(Ekos::CAPTURE_IMAGE_RECEIVED);
+    KTRY_CLICK(capture, startB);
+    KVERIFY_EMPTY_QUEUE_WITH_TIMEOUT(m_CaptureHelper->expectedCaptureStates, 30000);
+
+    // ── Step 2: abort the sequence ───────────────────────────────────────────
+    m_CaptureHelper->expectedCaptureStates.append(Ekos::CAPTURE_ABORTED);
+    KTRY_CLICK(capture, startB);
+    KVERIFY_EMPTY_QUEUE_WITH_TIMEOUT(m_CaptureHelper->expectedCaptureStates, 30000);
+
+    // from here on, capturing must not start again
+    m_CaptureHelper->expectedCaptureStates.append(Ekos::CAPTURE_PROGRESS);
+    const QString framePath = imagepath + "/test/Light/Luminance";
+    const int framesWhenAborted = QDir(framePath).entryList(QDir::Files).count();
+
+    // ── Step 3: report a failed dithering run ────────────────────────────────
+    capture->setGuideStatus(Ekos::GUIDE_DITHERING_ERROR);
+
+    // ── Step 4: the aborted sequence must not be restarted ───────────────────
+    QTest::qWait(20000);
+    QVERIFY2(m_CaptureHelper->expectedCaptureStates.size() > 0,
+             "Capture has been restarted by the dithering result although aborted.");
+    QCOMPARE(QDir(framePath).entryList(QDir::Files).count(), framesWhenAborted);
+}
+
 void TestEkosCaptureWorkflow::testInitialGuidingLimitCapture()
 {
     // default initialization
@@ -432,9 +675,8 @@ void TestEkosCaptureWorkflow::testCaptureWaitingForTemperature()
                              Options::maxTemperatureDiff(),
                              60000);
 
-    // set target temperature
+    // set target temperature (a real, non-"--" value enforces it - there is no separate checkbox anymore)
     KTRY_SET_DOUBLESPINBOX(capture, cameraTemperatureN, targetTemp);
-    KTRY_SET_CHECKBOX(capture, cameraTemperatureS, true);
 
     // build a simple 1xL sequence
     KTRY_CAPTURE_ADD_LIGHT(10.0, 5, 5.0, "Luminance", "test", getImageLocation()->path() + " / test");
@@ -536,7 +778,7 @@ void TestEkosCaptureWorkflow::testCaptureWaitingForRotator()
     KVERIFY_EMPTY_QUEUE_WITH_TIMEOUT(m_CaptureHelper->expectedCaptureStates, 60000);
 
     // KTRY_GADGET(rotatorDialog, QLineEdit, rawAngleOut);
-    // QTRY_VERIFY2(fabs(rawAngleOut->text().toDouble() - targetAngle) * 60 <= Options::astrometryRotatorThreshold(),
+    // QTRY_VERIFY2(std::abs(rawAngleOut->text().toDouble() - targetAngle) * 60 <= Options::astrometryRotatorThreshold(),
     //              QString("Rotator angle %1° not at the expected value of %2°").arg(rawAngleOut->text()).arg(targetAngle).toLocal8Bit());
     QWARN("Since the rotator interface has changed, the correct rotator angle cannot be checked from the test case.");
 }
@@ -892,6 +1134,11 @@ void TestEkosCaptureWorkflow::testDarkManualCovering()
     Ekos::Capture *capture = Ekos::Manager::Instance()->captureModule();
     KTRY_SWITCH_TO_MODULE_WITH_TIMEOUT(capture, 1000);
 
+    // clear calibration settings
+    KTRY_SET_CHECKBOX(capture, captureCalibrationWall, false);
+    KTRY_SET_CHECKBOX(capture, captureCalibrationParkMount, false);
+    KTRY_SET_CHECKBOX(capture, captureCalibrationParkDome, false);
+
     // use a test directory for darks
     QString imagepath = getImageLocation()->path() + "/test";
 
@@ -1012,6 +1259,78 @@ void TestEkosCaptureWorkflow::testDarksLibrary()
     QFileInfo destinationInfo(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation), "darks");
     QDir destination(destinationInfo.absoluteFilePath());
     QVERIFY(m_CaptureHelper->searchFITS(destination).size() == 1);
+
+    // The metadata of the generated master dark must survive the database round trip unchanged.
+    auto camera = capture->mainCamera()->activeCamera();
+    QVERIFY(camera != nullptr);
+    auto chip = camera->getChip(ISD::CameraChip::PRIMARY_CCD);
+    QVERIFY(chip != nullptr);
+
+    QList<QVariantMap> darkFrames;
+    QVERIFY(KStarsData::Instance()->userdb()->GetAllDarkFrames(darkFrames));
+    QVariantMap masterDark;
+    for (const auto &oneFrame : darkFrames)
+    {
+        if (oneFrame["ccd"].toString() == camera->getDeviceName() &&
+                (masterDark.isEmpty() || oneFrame["id"].toInt() > masterDark["id"].toInt()))
+            masterDark = oneFrame;
+    }
+    QVERIFY2(!masterDark.isEmpty(), "The generated master dark was not recorded in the darkframe table");
+
+    // Binning, duration and temperature must be stored as values, not left to the column defaults.
+    QVERIFY(!masterDark["binX"].isNull());
+    QVERIFY(!masterDark["binY"].isNull());
+    QVERIFY(masterDark["binX"].toInt() > 0);
+    QCOMPARE(masterDark["binX"].toInt(), masterDark["binY"].toInt());
+    QVERIFY(qAbs(masterDark["duration"].toDouble() - 1.0) < 0.001);
+    QVERIFY(!masterDark["temperature"].isNull());
+    // Gain is only recorded for cameras that report it, but it must never be NULL: the sentinel
+    // is what tells findDarkFrame() that the gain is unknown instead of a mismatch.
+    QVERIFY(!masterDark["gain"].isNull());
+
+    // And the recorded dark must be found again for the same chip, duration and binning.
+    QSharedPointer<FITSData> darkData;
+    QVERIFY(Ekos::DarkLibrary::Instance()->findDarkFrame(chip, 1.0, darkData));
+    QVERIFY(!darkData.isNull());
+
+    // An expired dark frame must be rejected with an explanation, not by a generic message.
+    const uint validityDays = Options::darkLibraryDuration();
+    QVERIFY(validityDays > 1);
+    QVariantMap expiredDark = masterDark;
+    expiredDark["timestamp"] = QDateTime::currentDateTime().addDays(-static_cast<int>(validityDays) - 1).toString(Qt::ISODate);
+    QVERIFY(KStarsData::Instance()->userdb()->UpdateDarkFrame(expiredDark));
+    Ekos::DarkLibrary::Instance()->refreshFromDB();
+
+    QString expiryReason;
+    QSharedPointer<FITSData> expiredData;
+    QVERIFY(!Ekos::DarkLibrary::Instance()->findDarkFrame(chip, 1.0, expiredData, &expiryReason));
+    QVERIFY2(!expiryReason.isEmpty(), "An expired dark frame must be rejected with an explanation");
+
+    // restore the recorded timestamp, so the library is left as it was generated
+    QVERIFY(KStarsData::Instance()->userdb()->UpdateDarkFrame(masterDark));
+    Ekos::DarkLibrary::Instance()->refreshFromDB();
+
+    // A lookup that cannot match must also fail *and* explain why, rather than silently returning nothing.
+    // The generated master dark is 1x1, so a 2x2 request must not be satisfied by it.
+    chip->setBinning(2, 2);
+    int chipBinX = 0, chipBinY = 0;
+    for (int i = 0; i < 20; i++)
+    {
+        chip->getBinning(&chipBinX, &chipBinY);
+        if (chipBinX == 2 && chipBinY == 2)
+            break;
+        QTest::qWait(100);
+    }
+    QCOMPARE(chipBinX, 2);
+    QCOMPARE(chipBinY, 2);
+
+    QString failureReason;
+    QSharedPointer<FITSData> unmatchedDark;
+    QVERIFY(!Ekos::DarkLibrary::Instance()->findDarkFrame(chip, 1.0, unmatchedDark, &failureReason));
+    QVERIFY2(!failureReason.isEmpty(), "A failed dark frame lookup must explain why it failed");
+
+    // restore the binning for the tests that run after this one
+    chip->setBinning(1, 1);
 }
 
 void TestEkosCaptureWorkflow::testLoadEsqFileGeneral()
@@ -1114,7 +1433,6 @@ void TestEkosCaptureWorkflow::testLoadEsqFileBasicJobSettings()
     KTRY_SET_LINEEDIT(capture, placeholderFormatT, "/%T");
     KTRY_SET_SPINBOX(capture, formatSuffixN, 1);
     KTRY_SET_DOUBLESPINBOX(capture, cameraTemperatureN, 10.0);
-    KTRY_SET_CHECKBOX(capture, cameraTemperatureS, false);
     KTRY_SET_COMBO_INDEX(capture, fileUploadModeS, 1);
 
     // create the job
@@ -1188,8 +1506,12 @@ void TestEkosCaptureWorkflow::testLoadEsqFileBasicJobSettings()
     QTRY_COMPARE(fileDirectoryT->text(), fitsDirectory);
     QTRY_COMPARE(placeholderFormatT->text(), placeholderFormat);
     QTRY_COMPARE(formatSuffixN->value(), formatSuffix);
-    QTRY_COMPARE(cameraTemperatureN->value(), cameraTemperature);
-    QTRY_COMPARE(cameraTemperatureS->isChecked(), cameraCooling);
+    // A disabled target temperature no longer round-trips its specific value - the field simply
+    // holds the "--" special value (its minimum), exactly like Gain/Offset already behave.
+    if (cameraCooling)
+        QTRY_COMPARE(cameraTemperatureN->value(), cameraTemperature);
+    else
+        QTRY_COMPARE(cameraTemperatureN->value(), cameraTemperatureN->minimum());
     QTRY_COMPARE(fileUploadModeS->currentIndex(), fileUploadMode);
 }
 
@@ -1341,6 +1663,11 @@ void TestEkosCaptureWorkflow::testCaptureRefocusTemperature_data()
     prepareTestData(10.0, {"Luminance:6"});
 }
 
+void TestEkosCaptureWorkflow::testCaptureRefocusAfterPause_data()
+{
+    prepareTestData(10.0, {"Luminance:6"});
+}
+
 void TestEkosCaptureWorkflow::testCaptureRefocusAbort_data()
 {
     prepareTestData(31.0, {"Luminance:3"});
@@ -1452,15 +1779,15 @@ void TestEkosCaptureWorkflow::testLoadEsqFileGeneral_data()
             << version << "KStars Freak" << false << false << false << false << false << false;
     QTest::newRow(QString("guideDeviationLimit v=%1").arg(m_CaptureHelper->esqVersionNames[version]).toLocal8Bit()) << version
             <<
-            "KStars Freak" << true << false << false << false << false << false;
+    "KStars Freak" << true << false << false << false << false << false;
     QTest::newRow(QString("startGuideDeviation v=%1").arg(m_CaptureHelper->esqVersionNames[version]).toLocal8Bit()) << version
             << "KStars Freak" << false << true << false << false << false << false;
     QTest::newRow(QString("inSequenceFocus v=%1").arg(m_CaptureHelper->esqVersionNames[version]).toLocal8Bit()) << version <<
-            "KStars Freak" << false << false << true << false << false << false;
+                          "KStars Freak" << false << false << true << false << false << false;
     QTest::newRow(QString("autofocusOnTemperature v=%1").arg(m_CaptureHelper->esqVersionNames[version]).toLocal8Bit()) <<
             version << "KStars Freak" << false << false << false << true << false << false;
     QTest::newRow(QString("refocusEveryN v=%1").arg(m_CaptureHelper->esqVersionNames[version]).toLocal8Bit()) << version <<
-            "KStars Freak" << false << false << false << false << true << false;
+                          "KStars Freak" << false << false << false << false << true << false;
     QTest::newRow(QString("refocusAfterMeridianFlip v=%1").arg(m_CaptureHelper->esqVersionNames[version]).toLocal8Bit()) <<
             version << "KStars Freak" << false << false << false << false << false << true;
 }
@@ -1533,7 +1860,7 @@ void TestEkosCaptureWorkflow::testLoadEsqFileCalibrationSettings_data()
     {
         QTest::newRow(QString("Flat pre_action=wall adu=manual v=%1").arg(m_CaptureHelper->esqVersionNames[version]).toLocal8Bit())
                 << version << 1.0 << 2 <<
-                "Flat" << static_cast<uint>(Ekos::CAPTURE_PREACTION_WALL) << 180.0 << 85.0 << true << false << 12345 << 1234;
+        "Flat" << static_cast<uint>(Ekos::CAPTURE_PREACTION_WALL) << 180.0 << 85.0 << true << false << 12345 << 1234;
         QTest::newRow(QString("Dark pre_action=none adu=automatic v=%1").arg(
                           m_CaptureHelper->esqVersionNames[version]).toLocal8Bit()) << version  << 1.0 << 2 << "Dark" <<
                                   static_cast<uint>(Ekos::CAPTURE_PREACTION_NONE) << 180.0 << 85.0 << false << true <<  12345 << 1234;

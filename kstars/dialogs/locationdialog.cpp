@@ -61,7 +61,7 @@ LocationDialog::LocationDialog(QWidget *parent) : QDialog(parent), timer(nullptr
         ld->TZBox->addItem(QLocale().toString(static_cast<double>(i - 12)));
 
     //Populate DSTRuleBox
-    foreach (const QString &key, data->getRulebook().keys())
+    for (auto key : data->getRulebook().keys())
     {
         if (!key.isEmpty())
             ld->DSTRuleBox->addItem(key);
@@ -92,7 +92,8 @@ LocationDialog::LocationDialog(QWidget *parent) : QDialog(parent), timer(nullptr
     qDebug() << Q_FUNC_INFO << "Last known position" << source->lastKnownPosition().coordinate();
 
     connect(source, SIGNAL(positionUpdated(QGeoPositionInfo)), this, SLOT(positionUpdated(QGeoPositionInfo)));
-    connect(source, SIGNAL(error(QGeoPositionInfoSource::Error)), this, SLOT(positionUpdateError(QGeoPositionInfoSource::Error)));
+    connect(source, SIGNAL(error(QGeoPositionInfoSource::Error)), this,
+            SLOT(positionUpdateError(QGeoPositionInfoSource::Error)));
     connect(source, SIGNAL(updateTimeout()), this, SLOT(positionUpdateTimeout()));
 
     connect(ld->GetLocationButton, SIGNAL(clicked()), this, SLOT(requestUpdate()));
@@ -120,7 +121,7 @@ LocationDialog::LocationDialog(QWidget *parent) : QDialog(parent), timer(nullptr
 void LocationDialog::initCityList()
 {
     KStarsData *data = KStarsData::Instance();
-    foreach (GeoLocation *loc, data->getGeoList())
+    for (auto loc : data->getGeoList())
     {
         ld->GeoBox->addItem(loc->fullName());
         filteredCityList.append(loc);
@@ -183,7 +184,7 @@ void LocationDialog::filterCity()
     ld->AddCityButton->setEnabled(false);
     ld->UpdateButton->setEnabled(false);
 
-    foreach (GeoLocation *loc, data->getGeoList())
+    for (auto loc : data->getGeoList())
     {
         QString sc(loc->translatedName());
         QString ss(loc->translatedCountry());
@@ -498,9 +499,9 @@ void LocationDialog::findCitiesNear(int lng, int lat)
     while (!filteredCityList.isEmpty())
         filteredCityList.takeFirst();
 
-    foreach (GeoLocation *loc, data->getGeoList())
+    for (auto loc : data->getGeoList())
     {
-        if ((abs(lng - int(loc->lng()->Degrees())) < 3) && (abs(lat - int(loc->lat()->Degrees())) < 3))
+        if ((std::abs(lng - int(loc->lng()->Degrees())) < 3) && (std::abs(lat - int(loc->lat()->Degrees())) < 3))
         {
             ld->GeoBox->addItem(loc->fullName());
             filteredCityList.append(loc);
@@ -530,7 +531,7 @@ bool LocationDialog::checkLongLat()
     if (!ok)
         return false;
 
-    if (fabs(lng) > 180 || fabs(lat) > 90)
+    if (std::abs(lng) > 180 || std::abs(lat) > 90)
         return false;
 
     return true;

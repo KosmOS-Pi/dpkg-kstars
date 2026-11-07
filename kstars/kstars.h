@@ -26,6 +26,7 @@ class QDockWidget;
 class QPalette;
 class KActionMenu;
 class KConfigDialog;
+class KRecentFilesAction;
 
 class KStarsData;
 class SkyPoint;
@@ -536,6 +537,14 @@ class KStars : public KXmlGuiWindow
              */
         Q_SCRIPTABLE Q_NOREPLY void openFITS(const QUrl &imageUrl);
 
+        /** Open a batch of FITS/image files as tabs of a single FITS Viewer window
+             * (e.g. from a multi-file drag & drop onto the sky map). */
+        void openFITS(const QList<QUrl> &imageUrls);
+
+        /** Open a directory of FITS/image files for blink comparison in the FITS Viewer
+             * (e.g. from a directory drag & drop onto the sky map). Bypasses the directory picker. */
+        void openFITSDirectory(const QString &dirPath);
+
         /** DBUS interface function. Return a list of SkyMap "View"s available
          */
         Q_SCRIPTABLE QStringList listSkyMapViews();
@@ -544,20 +553,20 @@ class KStars : public KXmlGuiWindow
          * @param viewName Name of the view
          * @note Essentially calls @see slotApplySkyMapView()
          */
-        Q_SCRIPTABLE bool setSkyMapView(const QString& viewName);
+        Q_SCRIPTABLE bool setSkyMapView(const QString &viewName);
 
         /** DBUS interface function. Sets the given FOV symbol to the given visbility state.
          * @param fovName Name of the FOV symbol
          * @param visible true if the FOV symbol should be shown, false if it should be hidden
          * @return true if FOV symbol name was in the list and the method succeeded
          */
-        Q_SCRIPTABLE bool setFOVIndicatorVisibility(const QString& fovName, bool visibility);
+        Q_SCRIPTABLE bool setFOVIndicatorVisibility(const QString &fovName, bool visibility);
 
         /** DBUS interface function. Get the visibility of the given FOV symbol.
          * @param fovName Name of the FOV symbol
          * @note Returns false if the FOV symbol does not exist
          */
-        Q_SCRIPTABLE bool getFOVIndicatorVisibility(const QString& fovName);
+        Q_SCRIPTABLE bool getFOVIndicatorVisibility(const QString &fovName);
 
         /** DBUS interface function. Get the list of available FOV indicators.
          */
@@ -591,7 +600,7 @@ class KStars : public KXmlGuiWindow
          * @note Although KMainWindow does expose this on DBus, it is convenient to have it in our own interface
          * @return false if there was no action matching @p actionName
          */
-        Q_SCRIPTABLE bool activateAction(const QString& actionName);
+        Q_SCRIPTABLE bool activateAction(const QString &actionName);
 
         /** DBUS interface function. List available actions
          * @note Although KMainWindow does expose this on DBus, it is convenient to have it in our own interface
@@ -604,11 +613,26 @@ class KStars : public KXmlGuiWindow
          * @note this essentially activates the action only if the state does not match
          * @return false if actionName does not match a toggleable (checkable) action
          */
-        Q_SCRIPTABLE bool setToggleableActionState(const QString& actionName, const bool state);
+        Q_SCRIPTABLE bool setToggleableActionState(const QString &actionName, const bool state);
+
+        /** DBUS interface function. Set one or more global (KConfigXT-backed) settings live, by
+         * property name, without requiring the GUI or an application restart -- e.g.
+         * {"RAGuidePulseAlgorithm": 4, "AIShadowMode": false}. Thin wrapper around the existing,
+         * already-used KSUtils::setGlobalSettings() (property names take either the raw
+         * lower-camel-case Options property name, e.g. "rAGuidePulseAlgorithm", or the kcfg_-
+         * prefixed .ui/.kcfg form, e.g. "kcfg_RAGuidePulseAlgorithm" -- both are accepted, see
+         * KSUtils::setGlobalSettings()). Persists to disk (Options::self()->save()) same as any
+         * other settings change, in addition to updating the live in-memory value immediately.
+         * @param settings map of property name -> new value.
+         * @note Deliberately generic (any KConfigXT setting, not just guide-related ones) --
+         * this reaches the same settings surface the GUI's various options dialogs do, so treat
+         * it with the same care: it is not scoped to "safe" settings only.
+         */
+        Q_SCRIPTABLE Q_NOREPLY void setGlobalSettings(const QVariantMap &settings);
 
         /** @}*/
 
-    signals:
+    Q_SIGNALS:
         /** DBUS interface notification. Color scheme was updated.
          */
         void colorSchemeChanged();
@@ -702,7 +726,7 @@ class KStars : public KXmlGuiWindow
         /** action slot: open KNewStuff window to download extra data. */
         void slotDownload();
 
-    private slots:
+    private Q_SLOTS:
         /** action slot: open a dialog for setting the time and date */
         void slotSetTime();
 
@@ -810,6 +834,9 @@ class KStars : public KXmlGuiWindow
         /** Open FITS image. */
         void slotOpenFITS();
         void slotBlink();
+
+        /** Open a recently opened FITS image. */
+        void slotOpenRecent(const QUrl &imageURL);
 
         /** Open live stacking directory */
         void slotStack();
@@ -926,6 +953,9 @@ class KStars : public KXmlGuiWindow
         /** Load FOV information and repopulate menu. */
         void repopulateFOV();
 
+        /** Add a successfully opened FITS file to the recent files list. */
+        void addToRecentFiles(const QUrl &url);
+
         /**
          * @brief populateThemes Populate application themes
          */
@@ -981,6 +1011,7 @@ class KStars : public KXmlGuiWindow
         KActionMenu *viewsActionMenu { nullptr };
         KActionMenu *hipsActionMenu { nullptr };
         KActionMenu *orientationActionMenu { nullptr };
+        KRecentFilesAction *m_RecentFilesAction { nullptr };
 
         KStarsData *m_KStarsData { nullptr };
         SkyMap *m_SkyMap { nullptr };

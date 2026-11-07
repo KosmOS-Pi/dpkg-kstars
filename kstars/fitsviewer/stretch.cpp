@@ -232,7 +232,7 @@ void computeParamsOneChannel(T const *buffer, StretchParams1Channel *params,
     const int sampleBy = width * height < maxSamples ? 1 : width * height / maxSamples;
 
     T medianSample = median(buffer, width * height, sampleBy);
-    // Find the Median deviation: 1.4826 * median of abs(sample[i] - median).
+    // Find the Median deviation: 1.4826 * median of std::abs(sample[i] - median).
     const int numSamples = width * height / sampleBy;
     std::vector<T> deviations(numSamples);
     for (int index = 0, i = 0; i < numSamples; ++i, index += sampleBy)
@@ -369,9 +369,9 @@ void Stretch::recalculateInputRange(uint8_t const *input)
 
     float mx = 0;
     if (dataType == TFLOAT)
-        mx = sampledMax(reinterpret_cast<float const*>(input), image_height * image_width, 1000);
+        mx = sampledMax(reinterpret_cast<float const * >(input), image_height * image_width, 1000);
     else if (dataType == TDOUBLE)
-        mx = sampledMax(reinterpret_cast<double const*>(input), image_height * image_width, 1000);
+        mx = sampledMax(reinterpret_cast<double const * >(input), image_height * image_width, 1000);
     if (mx <= 1.01f) input_range = 1;
 }
 

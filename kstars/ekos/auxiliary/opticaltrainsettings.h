@@ -51,7 +51,8 @@ class OpticalTrainSettings : public QObject
             Observatory,
             Scheduler,
             Analyze,
-            DarkLibrary
+            DarkLibrary,
+            FocusTilt
         } Settings;
 
         /**
@@ -69,7 +70,7 @@ class OpticalTrainSettings : public QObject
             return m_Settings;
         }
 
-    signals:
+    Q_SIGNALS:
         void updated();
 
     private:

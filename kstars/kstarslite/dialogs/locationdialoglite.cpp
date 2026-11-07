@@ -81,7 +81,7 @@ void LocationDialogLite::processLocationNameData(QNetworkReply *networkReply)
                 QString country =
                     val.toArray()[0].toObject()["address_components"].toArray()[4].toObject()["long_name"].toString();
 
-                emit newNameFromCoordinates(city, region, country);
+                Q_EMIT newNameFromCoordinates(city, region, country);
             }
             else
             {
@@ -95,7 +95,7 @@ void LocationDialogLite::initCityList()
 {
     KStarsData *data = KStarsData::Instance();
     QStringList cities;
-    foreach (GeoLocation *loc, data->getGeoList())
+    for (auto loc : data->getGeoList())
     {
         QString name = loc->fullName();
         cities.append(name);
@@ -114,7 +114,7 @@ void LocationDialogLite::initCityList()
 
     QStringList DST;
 
-    foreach (const QString &key, data->getRulebook().keys())
+    for (auto key : data->getRulebook().keys())
     {
         if (!key.isEmpty())
             DST.append(key);
@@ -128,7 +128,7 @@ void LocationDialogLite::filterCity(const QString &city, const QString &province
     QStringList cities;
     filteredCityList.clear();
 
-    foreach (GeoLocation *loc, data->getGeoList())
+    for (auto loc : data->getGeoList())
     {
         QString sc(loc->translatedName());
         QString ss(loc->translatedCountry());
@@ -137,7 +137,7 @@ void LocationDialogLite::filterCity(const QString &city, const QString &province
             sp = loc->translatedProvince();
 
         if (sc.toLower().startsWith(city.toLower()) && sp.toLower().startsWith(province.toLower()) &&
-            ss.toLower().startsWith(country.toLower()))
+                ss.toLower().startsWith(country.toLower()))
         {
             QString name = loc->fullName();
             cities.append(name);
@@ -378,7 +378,7 @@ int LocationDialogLite::getDST(const QString &fullName)
 
     if (geo)
     {
-        foreach (const QString &key, Rulebook.keys())
+        for (auto key : Rulebook.keys())
         {
             if (!key.isEmpty() && geo->tzrule()->equals(&Rulebook[key]))
                 return m_DSTRules.indexOf(key);
@@ -391,7 +391,7 @@ bool LocationDialogLite::isDuplicate(const QString &city, const QString &provinc
 {
     KStarsData *data = KStarsData::Instance();
 
-    foreach (GeoLocation *loc, data->getGeoList())
+    for (auto loc : data->getGeoList())
     {
         QString sc(loc->translatedName());
         QString ss(loc->translatedCountry());
@@ -473,7 +473,7 @@ bool LocationDialogLite::checkLongLat(const QString &longitude, const QString &l
     if (!ok || std::isnan(lat))
         return false;
 
-    if (fabs(lng) > 180 || fabs(lat) > 90)
+    if (std::abs(lng) > 180 || std::abs(lat) > 90)
         return false;
 
     return true;
@@ -486,7 +486,7 @@ bool LocationDialogLite::setLocation(const QString &fullName)
     GeoLocation *geo = filteredCityList.value(fullName);
     if (!geo)
     {
-        foreach (GeoLocation *loc, data->getGeoList())
+        for (auto loc : data->getGeoList())
         {
             if (loc->fullName() == fullName)
             {
@@ -549,7 +549,7 @@ void LocationDialogLite::setCurrentLocation(const QString &loc)
     if (m_currentLocation != loc)
     {
         m_currentLocation = loc;
-        emit currentLocationChanged(loc);
+        Q_EMIT currentLocationChanged(loc);
     }
 }
 

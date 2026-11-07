@@ -16,6 +16,17 @@
 #define MF_TIMER_TIMEOUT    90000
 #define MF_RA_DIFF_LIMIT    4
 
+namespace
+{
+inline int variantTypeId(const QVariant &v)
+{
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    return v.typeId();
+#else
+    return v.userType();
+#endif
+}
+}
 namespace Ekos
 {
 QString const &SequenceJob::ISOMarker("_ISO8601");
@@ -344,6 +355,10 @@ QString SequenceJob::setCameraDeviceProperties()
 
         devices.data()->getActiveCamera()->setStreamRecording(getCoreProperty(SJ_Format).toString());
         devices.data()->getActiveCamera()->setStreamEncoding(getCoreProperty(SJ_Encoding).toString());
+
+        // Set stream depth (8-bit or 16-bit) before recording
+        int streamDepth = getCoreProperty(SJ_StreamDepth).toInt();
+        devices.data()->getActiveCamera()->setStreamDepth(streamDepth);
     }
     else
     {
@@ -377,7 +392,7 @@ QString SequenceJob::setCameraDeviceProperties()
         {
             qCWarning(KSTARS_EKOS_CAPTURE()) << "Cannot set binning to " << "x =" << binning.x() << ", y =" << binning.y();
             setStatus(JOB_ERROR);
-            emit captureStarted(CAPTURE_BIN_ERROR);
+            Q_EMIT captureStarted(CAPTURE_BIN_ERROR);
         }
         else
             logentry.append(QString(", binning = %1x%2").arg(binning.x()).arg(binning.y()));
@@ -399,7 +414,7 @@ QString SequenceJob::setCameraDeviceProperties()
             qCWarning(KSTARS_EKOS_CAPTURE()) << "Cannot set ROI to " << "x =" << roi.x() << ", y =" << roi.y() << ", width =" <<
                                              roi.width() << "height =" << roi.height();
             setStatus(JOB_ERROR);
-            emit captureStarted(CAPTURE_FRAME_ERROR);
+            Q_EMIT captureStarted(CAPTURE_FRAME_ERROR);
         }
         else
             logentry.append(QString(", ROI = (%1+%2, %3+%4)").arg(roi.x()).arg(roi.width()).arg(roi.y()).arg(roi.width()));
@@ -428,7 +443,7 @@ void SequenceJob::capture(FITSMode mode)
         if (! success)
         {
             qCWarning(KSTARS_EKOS_CAPTURE) << "Start recording failed!";
-            emit captureStarted(CAPTURE_FRAME_ERROR);
+            Q_EMIT captureStarted(CAPTURE_FRAME_ERROR);
             return;
         }
 
@@ -447,7 +462,7 @@ void SequenceJob::capture(FITSMode mode)
         devices.data()->getActiveChip()->capture(m_ExposeLeft);
     }
 
-    emit captureStarted(CAPTURE_OK);
+    Q_EMIT captureStarted(CAPTURE_OK);
 
     // create log entry with settings
     qCInfo(KSTARS_EKOS_CAPTURE) << logentry;
@@ -602,19 +617,19 @@ void SequenceJob::prepareCapture()
     {
         case FRAME_LIGHT:
         case FRAME_VIDEO:
-            state->prepareLightFrameCapture(getCoreProperty(SJ_EnforceTemperature).toBool(),
+            state->prepareLightFrameCapture(getTargetTemperature() != Ekos::INVALID_VALUE,
                                             jobType() == SequenceJob::JOBTYPE_PREVIEW);
             break;
         case FRAME_FLAT:
-            state->prepareFlatFrameCapture(getCoreProperty(SJ_EnforceTemperature).toBool(),
+            state->prepareFlatFrameCapture(getTargetTemperature() != Ekos::INVALID_VALUE,
                                            jobType() == SequenceJob::JOBTYPE_PREVIEW);
             break;
         case FRAME_DARK:
-            state->prepareDarkFrameCapture(getCoreProperty(SJ_EnforceTemperature).toBool(),
+            state->prepareDarkFrameCapture(getTargetTemperature() != Ekos::INVALID_VALUE,
                                            jobType() == SequenceJob::JOBTYPE_PREVIEW);
             break;
         case FRAME_BIAS:
-            state->prepareBiasFrameCapture(getCoreProperty(SJ_EnforceTemperature).toBool(),
+            state->prepareBiasFrameCapture(getTargetTemperature() != Ekos::INVALID_VALUE,
                                            jobType() == SequenceJob::JOBTYPE_PREVIEW);
             break;
         default:
@@ -627,13 +642,13 @@ void SequenceJob::prepareCapture()
 void SequenceJob::processPrepareComplete(bool success)
 {
     qDebug(KSTARS_EKOS_CAPTURE) << "Sequence job: capture preparation" << (success ? "succeeded" : "failed");
-    emit prepareComplete(success);
+    Q_EMIT prepareComplete(success);
 }
 
 void SequenceJob::processAbortCapture()
 {
     disconnectDeviceAdaptor();
-    emit abortCapture();
+    Q_EMIT abortCapture();
 }
 
 IPState SequenceJob::checkFlatFramePendingTasksCompleted()
@@ -683,11 +698,11 @@ void SequenceJob::loadFrom(XMLEle *root, const QString &targetName, SequenceJobT
     m_CoreProperties[SJ_Delay] = -1;
     m_CoreProperties[SJ_Binning] = QPoint(1, 1);
     m_CoreProperties[SJ_ROI] = QRect(0, 0, 0, 0);
-    m_CoreProperties[SJ_EnforceTemperature] = false;
     m_CoreProperties[SJ_GuiderActive] = false;
     m_CoreProperties[SJ_DitherPerJobEnabled] = true;
     m_CoreProperties[SJ_DitherPerJobFrequency] = 0;
     m_CoreProperties[SJ_Encoding] = "FITS";
+    m_CoreProperties[SJ_StreamDepth] = 0;
 
     // targetName overrides values from the XML document
     if (targetName != "")
@@ -710,6 +725,10 @@ void SequenceJob::loadFrom(XMLEle *root, const QString &targetName, SequenceJobT
         else if (!strcmp(tagXMLEle(ep), "Encoding"))
         {
             setCoreProperty(SequenceJob::SJ_Encoding, QString(pcdataXMLEle(ep)));
+        }
+        else if (!strcmp(tagXMLEle(ep), "StreamDepth"))
+        {
+            setCoreProperty(SequenceJob::SJ_StreamDepth, cLocale.toInt(pcdataXMLEle(ep)));
         }
         else if (!strcmp(tagXMLEle(ep), "Binning"))
         {
@@ -743,13 +762,11 @@ void SequenceJob::loadFrom(XMLEle *root, const QString &targetName, SequenceJobT
         }
         else if (!strcmp(tagXMLEle(ep), "Temperature"))
         {
-            setTargetTemperature(cLocale.toDouble(pcdataXMLEle(ep)));
-
-            // If force attribute exist, we change cameraTemperatureS, otherwise do nothing.
+            // A temperature is only enforced if the "force" attribute is set; otherwise
+            // (including older files without the attribute) the target temperature stays
+            // unset, matching the default (Ekos::INVALID_VALUE).
             if (!strcmp(findXMLAttValu(ep, "force"), "true"))
-                setCoreProperty(SequenceJob::SJ_EnforceTemperature, true);
-            else if (!strcmp(findXMLAttValu(ep, "force"), "false"))
-                setCoreProperty(SequenceJob::SJ_EnforceTemperature, false);
+                setTargetTemperature(cLocale.toDouble(pcdataXMLEle(ep)));
         }
         else if (!strcmp(tagXMLEle(ep), "Filter"))
         {
@@ -1014,6 +1031,7 @@ void SequenceJob::saveTo(QTextStream &outstream, const QLocale &cLocale) const
               Qt::endl;
     outstream << "<Format>" << getCoreProperty(SequenceJob::SJ_Format).toString() << "</Format>" << Qt::endl;
     outstream << "<Encoding>" << getCoreProperty(SequenceJob::SJ_Encoding).toString() << "</Encoding>" << Qt::endl;
+    outstream << "<StreamDepth>" << getCoreProperty(SequenceJob::SJ_StreamDepth).toInt() << "</StreamDepth>" << Qt::endl;
     outstream << "<Binning>" << Qt::endl;
     outstream << "<X>" << cLocale.toString(getCoreProperty(SequenceJob::SJ_Binning).toPoint().x()) << "</X>" << Qt::endl;
     outstream << "<Y>" << cLocale.toString(getCoreProperty(SequenceJob::SJ_Binning).toPoint().y()) << "</Y>" << Qt::endl;
@@ -1025,8 +1043,7 @@ void SequenceJob::saveTo(QTextStream &outstream, const QLocale &cLocale) const
     outstream << "<H>" << cLocale.toString(roi.height()) << "</H>" << Qt::endl;
     outstream << "</Frame>" << Qt::endl;
     if (getTargetTemperature() != Ekos::INVALID_VALUE)
-        outstream << "<Temperature force='" << (getCoreProperty(SequenceJob::SJ_EnforceTemperature).toBool() ? "true" :
-                                                "false") << "'>"
+        outstream << "<Temperature force='true'>"
                   << cLocale.toString(getTargetTemperature()) << "</Temperature>" << Qt::endl;
     if (getTargetFilter() >= 0)
         outstream << "<Filter>" << getCoreProperty(SequenceJob::SJ_Filter).toString() << "</Filter>" << Qt::endl;
@@ -1085,7 +1102,7 @@ void SequenceJob::saveTo(QTextStream &outstream, const QLocale &cLocale) const
         while (iter.hasNext())
         {
             iter.next();
-            if (iter.value().type() == QVariant::String)
+            if (variantTypeId(iter.value()) == QMetaType::QString)
             {
                 outstream << "<OneElement name='" << iter.key()
                           << "'>" << iter.value().toString() << "</OneElement>" << Qt::endl;

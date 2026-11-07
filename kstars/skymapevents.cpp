@@ -7,6 +7,7 @@
 //This file contains Event handlers for the SkyMap class.
 
 #include "skymap.h"
+#include "qtcompat.h"
 
 #include "ksplanetbase.h"
 #include "kspopupmenu.h"
@@ -25,9 +26,106 @@
 #endif
 #include "widgets/infoboxwidget.h"
 
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QFileInfo>
 #include <QGestureEvent>
+#include <QMimeData>
 #include <QStatusBar>
 #include <QToolTip>
+
+namespace
+{
+// Mirrors the filter used by FITSViewer::openFile() so a drop is accepted
+// exactly when the same file could be opened via File -> Open Image.
+bool isDroppableImageUrl(const QUrl &url)
+{
+    static const QStringList suffixes = { "fits", "fits.fz", "fits.gz", "fit", "fts",
+                                          "xisf", "xisf.gz",
+                                          "jpg", "jpeg", "png", "gif", "bmp",
+                                          "cr2", "cr3", "crw", "nef", "raf", "dng", "arw", "orf"
+                                        };
+
+    const QString path = url.isLocalFile() ? url.toLocalFile() : url.path();
+    const QString lowerPath = path.toLower();
+    for (const QString &suffix : suffixes)
+    {
+        if (lowerPath.endsWith('.' + suffix))
+            return true;
+    }
+    return false;
+}
+
+bool isLocalDirectory(const QUrl &url)
+{
+    return url.isLocalFile() && QFileInfo(url.toLocalFile()).isDir();
+}
+}
+
+void SkyMap::dragEnterEvent(QDragEnterEvent *event)
+{
+    const QMimeData *mimeData = event->mimeData();
+    if (mimeData->hasUrls())
+    {
+        for (const QUrl &url : mimeData->urls())
+        {
+            if (isDroppableImageUrl(url) || isLocalDirectory(url))
+            {
+                event->acceptProposedAction();
+                return;
+            }
+        }
+    }
+    event->ignore();
+}
+
+void SkyMap::dragMoveEvent(QDragMoveEvent *event)
+{
+    event->acceptProposedAction();
+}
+
+void SkyMap::dropEvent(QDropEvent *event)
+{
+    const QMimeData *mimeData = event->mimeData();
+    if (!mimeData->hasUrls())
+    {
+        event->ignore();
+        return;
+    }
+
+    // A dropped directory is treated as a request to blink through its images,
+    // taking priority over any individual files also present in the same drop.
+    QString droppedDirectory;
+    QList<QUrl> droppedFiles;
+    for (const QUrl &url : mimeData->urls())
+    {
+        if (isLocalDirectory(url))
+        {
+            if (droppedDirectory.isEmpty())
+                droppedDirectory = url.toLocalFile();
+        }
+        else if (isDroppableImageUrl(url))
+        {
+            droppedFiles.append(url);
+        }
+    }
+
+    if (!droppedDirectory.isEmpty())
+    {
+        KStars::Instance()->openFITSDirectory(droppedDirectory);
+        event->acceptProposedAction();
+    }
+    else if (!droppedFiles.isEmpty())
+    {
+        // Open all dropped files as tabs of a single FITS Viewer window.
+        KStars::Instance()->openFITS(droppedFiles);
+        event->acceptProposedAction();
+    }
+    else
+    {
+        event->ignore();
+    }
+}
 
 void SkyMap::resizeEvent(QResizeEvent *)
 {
@@ -405,7 +503,7 @@ void SkyMap::stopTracking()
 {
     KStars *kstars = KStars::Instance();
 
-    emit positionChanged(focus());
+    Q_EMIT positionChanged(focus());
     if (kstars && Options::isTracking())
         kstars->slotTrack();
 }
@@ -504,7 +602,7 @@ void SkyMap::mouseMoveEvent(QMouseEvent *e)
 {
 #if !defined(KSTARS_LITE)
     // Skip touch points
-    if (m_pinchMode || m_tapAndHoldMode || (m_touchMode && e->globalX() == 0 && e->globalY() == 0))
+    if (m_pinchMode || m_tapAndHoldMode || (m_touchMode && QtCompat::mouseGlobalX(e) == 0 && QtCompat::mouseGlobalY(e) == 0))
         return;
 #endif
 
@@ -530,8 +628,8 @@ void SkyMap::mouseMoveEvent(QMouseEvent *e)
         {
             //Resize the rectangle so that it passes through the cursor position
             QPoint pcenter = ZoomRect.center();
-            int dx         = abs(e->x() - pcenter.x());
-            int dy         = abs(e->y() - pcenter.y());
+            int dx         = std::abs(QtCompat::mouseX(e) - pcenter.x());
+            int dy         = std::abs(QtCompat::mouseY(e) - pcenter.y());
             if (dx == 0 || float(dy) / float(dx) > float(height()) / float(width()))
             {
                 //Size rect by height
@@ -569,8 +667,8 @@ void SkyMap::mouseMoveEvent(QMouseEvent *e)
             const float start_x = rotationStart.x() - width() / 2.0f;
             const float start_y = height() / 2.0f - rotationStart.y();
 
-            const float curr_x = e->pos().x() - width() / 2.0f;
-            const float curr_y = height() / 2.0f - e->pos().y();
+            const float curr_x = QtCompat::mouseX(e) - width() / 2.0f;
+            const float curr_y = height() / 2.0f - QtCompat::mouseY(e);
 
             const dms angle {(std::atan2(curr_y, curr_x) - std::atan2(start_y, start_x)) / dms::DegToRad };
             slotSetSkyRotation((rotationStartAngle - angle).Degrees());
@@ -596,8 +694,8 @@ void SkyMap::mouseMoveEvent(QMouseEvent *e)
             const float start_x = fovRotationStart.x() - width() / 2.0f;
             const float start_y = height() / 2.0f - fovRotationStart.y();
 
-            const float curr_x = e->pos().x() - width() / 2.0f;
-            const float curr_y = height() / 2.0f - e->pos().y();
+            const float curr_x = QtCompat::mouseX(e) - width() / 2.0f;
+            const float curr_y = height() / 2.0f - QtCompat::mouseY(e);
 
             const dms angle {(std::atan2(curr_y, curr_x) - std::atan2(start_y, start_x)) / dms::DegToRad };
             setExtraFovRotation((fovRotationStartAngle - angle).Degrees());
@@ -605,13 +703,13 @@ void SkyMap::mouseMoveEvent(QMouseEvent *e)
         }
     }
 
-    if (projector()->unusablePoint(e->pos()))
+    if (projector()->unusablePoint(QtCompat::mousePos(e).toPoint()))
         return; // break if point is unusable
 
     //determine RA, Dec of mouse pointer
-    m_MousePoint = projector()->fromScreen(e->pos(), data);
+    m_MousePoint = projector()->fromScreen(QtCompat::mousePos(e).toPoint(), data);
 
-    double dyPix = 0.5 * height() - e->y();
+    double dyPix = 0.5 * height() - QtCompat::mouseY(e);
     if (midMouseButtonDown) //zoom according to y-offset
     {
         float yoff = dyPix - y0;
@@ -656,10 +754,10 @@ void SkyMap::mouseMoveEvent(QMouseEvent *e)
                     dms dDec = m_MousePoint.dec() - clickedPoint()->dec();
 
                     // Emit difference between mouse point and clicked point.
-                    emit mosaicCenterChanged(dRA, dDec);
+                    Q_EMIT mosaicCenterChanged(dRA, dDec);
 
                     // Update mouse and clicked points.
-                    m_MousePoint = projector()->fromScreen(e->pos(), data);
+                    m_MousePoint = projector()->fromScreen(QtCompat::mousePos(e).toPoint(), data);
                     setClickedPoint(&m_MousePoint);
                     update();
                     return;
@@ -701,7 +799,7 @@ void SkyMap::mouseMoveEvent(QMouseEvent *e)
         showFocusCoords();
 
         //redetermine RA, Dec of mouse pointer, using new focus
-        m_MousePoint = projector()->fromScreen(e->pos(), data);
+        m_MousePoint = projector()->fromScreen(QtCompat::mousePos(e).toPoint(), data);
         setClickedPoint(&m_MousePoint);
         forceUpdate(); // must be new computed
     }
@@ -709,7 +807,7 @@ void SkyMap::mouseMoveEvent(QMouseEvent *e)
     {
         if (Options::useAltAz())
             m_MousePoint.EquatorialToHorizontal(data->lst(), data->geo()->lat());
-        emit mousePointChanged(&m_MousePoint);
+        Q_EMIT mousePointChanged(&m_MousePoint);
     }
 }
 
@@ -800,7 +898,7 @@ void SkyMap::mousePressEvent(QMouseEvent *e)
             && (e->button() == Qt::LeftButton))
     {
         // FOV rotation mode
-        fovRotationStart = e->pos();
+        fovRotationStart = QtCompat::mousePos(e).toPoint();
         fovRotationStartAngle = dms(Options::skyRotation());
         slewing = true;
         setFovRotationMouseCursor();
@@ -814,7 +912,7 @@ void SkyMap::mousePressEvent(QMouseEvent *e)
 
     if ((e->modifiers() & Qt::ControlModifier) && (e->button() == Qt::LeftButton))
     {
-        ZoomRect.moveCenter(e->pos());
+        ZoomRect.moveCenter(QtCompat::mousePos(e).toPoint());
         setZoomMouseCursor();
         update(); //refresh without redrawing skymap
         return;
@@ -823,7 +921,7 @@ void SkyMap::mousePressEvent(QMouseEvent *e)
     if ((e->modifiers() & Qt::ShiftModifier) && (e->button() == Qt::LeftButton))
     {
         // Skymap rotation mode
-        rotationStart = e->pos();
+        rotationStart = QtCompat::mousePos(e).toPoint();
         rotationStartAngle = dms(Options::skyRotation());
         slewing = true;
         setRotationMouseCursor();
@@ -835,12 +933,12 @@ void SkyMap::mousePressEvent(QMouseEvent *e)
     //QTimer::singleShot(500, this, SLOT(setMouseMoveCursor()));
 
     // break if point is unusable
-    if (projector()->unusablePoint(e->pos()))
+    if (projector()->unusablePoint(QtCompat::mousePos(e).toPoint()))
         return;
 
     if (!midMouseButtonDown && e->button() == Qt::MiddleButton)
     {
-        y0                 = 0.5 * height() - e->y(); //record y pixel coordinate for middle-button zooming
+        y0                 = 0.5 * height() - QtCompat::mouseY(e); //record y pixel coordinate for middle-button zooming
         midMouseButtonDown = true;
     }
 
@@ -852,7 +950,7 @@ void SkyMap::mousePressEvent(QMouseEvent *e)
         }
 
         //determine RA, Dec of mouse pointer
-        m_MousePoint = projector()->fromScreen(e->pos(), data);
+        m_MousePoint = projector()->fromScreen(QtCompat::mousePos(e).toPoint(), data);
         setClickedPoint(&m_MousePoint);
 
         //Find object nearest to clickedPoint()
@@ -870,14 +968,14 @@ void SkyMap::mousePressEvent(QMouseEvent *e)
                 if (clickedObject())
                 {
                     name = clickedObject()->translatedLongName();
-                    emit objectClicked(clickedObject());
+                    Q_EMIT objectClicked(clickedObject());
                 }
                 else
                     name = i18n("Empty sky");
                 //kstars->statusBar()->changeItem(name, 0 );
                 kstars->statusBar()->showMessage(name, 0);
 
-                emit positionClicked(&m_MousePoint);
+                Q_EMIT positionClicked(&m_MousePoint);
             }
 
             break;
@@ -909,10 +1007,10 @@ void SkyMap::mousePressEvent(QMouseEvent *e)
 
 void SkyMap::mouseDoubleClickEvent(QMouseEvent *e)
 {
-    if (e->button() == Qt::LeftButton && !projector()->unusablePoint(e->pos()))
+    if (e->button() == Qt::LeftButton && !projector()->unusablePoint(QtCompat::mousePos(e).toPoint()))
     {
         mouseButtonDown = false;
-        if (e->x() != width() / 2 || e->y() != height() / 2)
+        if (QtCompat::mouseX(e) != width() / 2 || QtCompat::mouseY(e) != height() / 2)
             slotCenter();
     }
 }

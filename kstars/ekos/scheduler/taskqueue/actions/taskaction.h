@@ -147,6 +147,16 @@ class TaskAction : public QObject
             m_failureAction = action;
         }
 
+        // Skipped status (for idempotency)
+        bool wasSkipped() const
+        {
+            return m_wasSkipped;
+        }
+        void setWasSkipped(bool skipped)
+        {
+            m_wasSkipped = skipped;
+        }
+
         // Error information
         QString errorMessage() const
         {
@@ -156,17 +166,32 @@ class TaskAction : public QObject
         {
             return m_currentRetry;
         }
-        
+
         // Retry management
-        void resetRetryCounter() { m_currentRetry = 0; }
-        
+        void resetRetryCounter()
+        {
+            m_currentRetry = 0;
+        }
+
+        /**
+         * @brief Reset action state for re-execution
+         * Resets status, retry counter, and skipped flag
+         */
+        void reset()
+        {
+            m_status = PENDING;
+            m_currentRetry = 0;
+            m_wasSkipped = false;
+            m_errorMessage.clear();
+        }
+
         // Device pointer management
         /**
          * @brief Clear device pointer to prevent crashes during cleanup
          * This should be called before destroying actions when devices might be disconnecting
          */
-        void clearDevicePointer() 
-        { 
+        void clearDevicePointer()
+        {
             if (m_deviceConnection)
             {
                 disconnect(m_deviceConnection);
@@ -180,7 +205,7 @@ class TaskAction : public QObject
         virtual QJsonObject toJson() const;
         static TaskAction* fromJson(const QJsonObject &json, QObject *parent = nullptr);
 
-    signals:
+    Q_SIGNALS:
         /** @brief Emitted when action execution starts */
         void started();
 
@@ -233,6 +258,7 @@ class TaskAction : public QObject
         int m_currentRetry = 0;
         FailureAction m_failureAction = ABORT_QUEUE;
         QString m_errorMessage;
+        bool m_wasSkipped = false;
 
         // Connection to device for cleanup
         QMetaObject::Connection m_deviceConnection;

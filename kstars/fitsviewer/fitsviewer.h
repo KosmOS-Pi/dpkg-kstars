@@ -11,6 +11,7 @@
 
 #include "fitscommon.h"
 #include "fitsviewer/stretch.h"
+#include "fitsstackwebcast.h"
 
 #include <KLed>
 #include <kxmlguiwindow.h>
@@ -69,7 +70,10 @@ class FITSViewer : public KXmlGuiWindow
         // Returns the tab id for the tab to be loaded (could be used in updateFile/Data).
         // It may be that the id is not used if the load fails.
         int loadFile(const QUrl &imageName, FITSMode mode = FITS_NORMAL, FITSScale filter = FITS_NONE,
-                      const QString &previewText = QString());
+                     const QString &previewText = QString());
+
+        // Loads a batch of images as successive tabs of this viewer (e.g. from a multi-file drop).
+        void openFiles(const QList<QUrl> &urls);
 
         bool loadData(const QSharedPointer<FITSData> &data, const QUrl &imageName, int *tab_uid,
                       FITSMode mode = FITS_NORMAL, FITSScale filter = FITS_NONE,
@@ -101,6 +105,9 @@ class FITSViewer : public KXmlGuiWindow
 
         static QList<KLocalizedString> filterTypes;
 
+        // Live Stack
+        LiveStackWebcast* getLiveStackWebcast();
+
     protected:
         void closeEvent(QCloseEvent *) override;
         void hideEvent(QHideEvent *) override;
@@ -108,10 +115,12 @@ class FITSViewer : public KXmlGuiWindow
         bool eventFilter(QObject *watched, QEvent *event) override;
 
 
-    public slots:
+    public Q_SLOTS:
         void changeAlwaysOnTop(Qt::ApplicationState state);
         void openFile();
         void blink();
+        // Same as blink(), but skips the directory-picker dialog (e.g. from a directory drop).
+        void blinkDirectory(const QString &topDirPath);
         void nextBlink();
         void previousBlink();
         void stack();
@@ -186,16 +195,20 @@ class FITSViewer : public KXmlGuiWindow
         void loadFiles();
         QList<QUrl> m_urls;
         void changeBlink(bool increment);
+        // Shared by blink() and blinkDirectory(); assumes m_BlinkBusy is already set.
+        void loadBlinkDirectory(const QString &topDirPath);
         static bool m_BlinkBusy;
 
         // Live Stacking
         Mode m_Mode { Mode::Full };
         bool m_StackBusy { false };
         void createLiveStackingOnly();
+        LiveStackWebcast *m_LiveStackWebcast { nullptr };
 
-    signals:
+    Q_SIGNALS:
         void trackingStarSelected(int x, int y);
         void loaded(int tabUID);
+        void fileLoaded(const QUrl &url);
         void closed(int tabUID);
         void failed(const QString &errorMessage);
         void terminated();

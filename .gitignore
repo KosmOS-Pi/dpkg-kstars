@@ -5,6 +5,10 @@
 
 # Compiled Dynamic libraries
 *.so
+__pycache__/
+
+# Claude
+.claude
 
 # Sentry
 .sentryclirc
@@ -93,3 +97,7 @@ unitybuild_*.cpp
 .cache
 .idea
 /cmake-build*
+
+# Test folder
+/Testing/
+kstars/data/citydb.sqlite

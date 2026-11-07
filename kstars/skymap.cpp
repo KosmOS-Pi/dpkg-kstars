@@ -231,6 +231,7 @@ SkyMap::SkyMap()
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     setStyleSheet("QGraphicsView { border-style: none; }");
+    setAcceptDrops(true);
 
     setMouseTracking(true); //Generate MouseMove events!
     midMouseButtonDown = false;
@@ -360,9 +361,9 @@ SkyMap::~SkyMap()
 void SkyMap::showFocusCoords()
 {
     if (focusObject() && Options::isTracking())
-        emit objectChanged(focusObject());
+        Q_EMIT objectChanged(focusObject());
     else
-        emit positionChanged(focus());
+        Q_EMIT positionChanged(focus());
 }
 
 void SkyMap::updateInfoBoxes()
@@ -484,7 +485,7 @@ void SkyMap::slotCenter()
     foc->EquatorialToHorizontal(data->lst(), data->geo()->lat());
 
     //display coordinates in statusBar
-    emit mousePointChanged(foc);
+    Q_EMIT mousePointChanged(foc);
     showFocusCoords(); //update FocusBox
 }
 
@@ -631,7 +632,7 @@ void SkyMap::slotSDSS()
     {
         new ImageViewer(url,
                         i18n("Sloan Digital Sky Survey image provided by the Astrophysical Research Consortium [free "
-                             "for non-commercial use]."),
+             "for non-commercial use]."),
                         this);
         //iv->show();
     }
@@ -746,16 +747,15 @@ void SkyMap::slotEndRulerMode()
         else if (!data->getAvailableFOVs().isEmpty())
         {
             // Ask the user to choose from a list of available FOVs.
-            FOV const *f;
             QMap<QString, double> nameToFovMap;
-            foreach (f, data->getAvailableFOVs())
+            for (auto f : data->getAvailableFOVs())
             {
                 nameToFovMap.insert(f->name(),
                                     ((f->sizeX() >= f->sizeY() && f->sizeY() != 0) ? f->sizeY() : f->sizeX()));
             }
             fov = nameToFovMap[QInputDialog::getItem(this, i18n("Star Hopper: Choose a field-of-view"),
-                                                           i18n("FOV to use for star hopping:"), nameToFovMap.keys(), 0,
-                                                           false, &ok)];
+                               i18n("FOV to use for star hopping:"), nameToFovMap.keys(), 0,
+                               false, &ok)];
         }
         else
         {
@@ -902,7 +902,7 @@ void SkyMap::slotRemoveCustomObject()
     CatalogsDB::DBManager manager{ CatalogsDB::dso_db_path() };
     manager.remove_object(cat.id, object->getObjectId());
 
-    emit removeSkyObject(object);
+    Q_EMIT removeSkyObject(object);
     data->skyComposite()->removeFromNames(object);
     data->skyComposite()->removeFromLists(object);
     data->skyComposite()->reloadDeepSky();
@@ -984,7 +984,7 @@ void SkyMap::slotCaptureFov()
 void SkyMap::slotClockSlewing()
 {
     //If the current timescale exceeds slewTimeScale, set clockSlewing=true, and stop the clock.
-    if ((fabs(data->clock()->scale()) > Options::slewTimeScale()) ^ clockSlewing)
+    if ((std::abs(data->clock()->scale()) > Options::slewTimeScale()) ^ clockSlewing)
     {
         data->clock()->setManualMode(!clockSlewing);
         clockSlewing = !clockSlewing;
@@ -1030,7 +1030,7 @@ void SkyMap::setDestination(const dms &ra, const dms &dec)
 {
     destination()->set(ra, dec);
     destination()->EquatorialToHorizontal(data->lst(), data->geo()->lat());
-    emit destinationChanged();
+    Q_EMIT destinationChanged();
 }
 
 void SkyMap::setDestinationAltAz(const dms &alt, const dms &az, bool altIsRefracted)
@@ -1046,11 +1046,13 @@ void SkyMap::setDestinationAltAz(const dms &alt, const dms &az, bool altIsRefrac
     }
     destination()->setAz(az);
     destination()->HorizontalToEquatorialNow();
-    emit destinationChanged();
+    Q_EMIT destinationChanged();
 }
 
 void SkyMap::setClickedPoint(const SkyPoint *f)
 {
+    if (!f)
+        return;
     ClickedPoint = *f;
 }
 
@@ -1208,7 +1210,7 @@ void SkyMap::setZoomFactor(double factor)
 {
     Options::setZoomFactor(KSUtils::clamp(factor, MINZOOM, MAXZOOM));
     forceUpdate();
-    emit zoomChanged();
+    Q_EMIT zoomChanged();
 }
 
 // force a new calculation of the skymap (used instead of update(), which may skip the redraw)

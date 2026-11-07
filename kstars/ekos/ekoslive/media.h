@@ -42,7 +42,17 @@ class Media : public QObject
         // Convenience functions
         void sendDarkLibraryData(const QSharedPointer<FITSData> &data);
 
-    signals:
+        /**
+         * @brief Send an already-encoded JPEG over the same wsMedia binary channel
+         * @param jpegBytes already-encoded JPEG bytes, not re-scaled or re-encoded
+         * @param uuid the module tag, e.g. "+P" for post-process previews
+         * @param extraMetadata optional additional fields merged into the packet's
+         * metadata header (beyond the required "uuid"/"ext")
+         */
+        void uploadPreview(const QByteArray &jpegBytes, const QString &uuid,
+                           const QJsonObject &extraMetadata = QJsonObject());
+
+    Q_SIGNALS:
         void connected();
         void disconnected();
         void globalLogoutTriggered(const QUrl &url);
@@ -50,9 +60,15 @@ class Media : public QObject
         void newBoundingRect(QRect rect, QSize view, double currentZoom);
         void newImage(const QByteArray &image, const QString &uuid);
 
-    public slots:
+    public Q_SLOTS:
         // Capture
         void sendVideoFrame(const QSharedPointer<QImage> &frame);
+
+        // LiveStacking
+        void setLiveStackingActive(bool active)
+        {
+            m_liveStackingActive = active;
+        }
 
         // Correction Vector
         void setCorrectionVector(QLineF correctionVector)
@@ -65,7 +81,7 @@ class Media : public QObject
 
         void processNewBLOB(IBLOB *bp);
 
-    private slots:
+    private Q_SLOTS:
         // Connection
         void onConnected();
         void onDisconnected();
@@ -82,6 +98,11 @@ class Media : public QObject
         void upload(const QSharedPointer<FITSView> &view, const QString &uuid);
 
         void upload(const QSharedPointer<FITSData> &data, const QImage &image, const StretchParams &params, const QString &uuid);
+
+        // Returns true if at least one NodeManager has blob sending enabled.
+        // Used as a fast early-exit to avoid unnecessary processing when all
+        // destinations have blobs turned off.
+        bool anyBlobsEnabled() const;
         void stretch(const QSharedPointer<FITSData> &data, QImage &image, StretchParams &params) const;
 
         Ekos::Manager * m_Manager { nullptr };
@@ -90,7 +111,14 @@ class Media : public QObject
         QStringList temporaryFiles;
         QLineF correctionVector;
 
-        bool m_sendBlobs { true};
+        // Per-NodeManager blob sending state.
+        // The online server may toggle its blob flag to save bandwidth.
+        // The offline (StellarMate App) server always keeps blobs enabled.
+        QMap<NodeManager*, bool> m_BlobState;
+        // When the native KStars livestacker is active, raw capture frames are
+        // suppressed so only the stacked results (delivered via PictureMonitor)
+        // reach the App.
+        bool m_liveStackingActive { false };
 
         // Image width for high-bandwidth setting
         static const uint16_t HB_IMAGE_WIDTH = 1920;

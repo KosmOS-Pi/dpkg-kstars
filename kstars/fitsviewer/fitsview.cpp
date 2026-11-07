@@ -8,6 +8,8 @@
 #include "config-kstars.h"
 #include "fitsview.h"
 
+#include <algorithm>
+
 #include "fitsdata.h"
 #include "fitslabel.h"
 #include "hips/hipsfinder.h"
@@ -102,7 +104,7 @@ void FITSView::doStretch(QImage *outputImage)
     {
         // Compute new auto-stretch params.
         stretchParams = stretch.computeParams(m_ImageData->getImageBuffer(), m_AutoStretchPreset);
-        emit newStretch(stretchParams);
+        Q_EMIT newStretch(stretchParams);
         tempParams = stretchParams;
     }
     else
@@ -160,7 +162,8 @@ void FITSView::setAutoStretchParams()
     }
 }
 
-FITSView::FITSView(QWidget * parent, FITSMode fitsMode, FITSScale filterType) : QScrollArea(parent), m_ZoomFactor(1.2)
+FITSView::FITSView(QWidget * parent, FITSMode fitsMode, FITSScale filterType)
+    : QScrollArea(parent), m_ZoomFactor(1.2)
 {
     static const QRegularExpression re("[-{}]");
 
@@ -376,7 +379,7 @@ void FITSView::loadFile(const QString &inFilename)
 
     bool setBayerParams = false;
 
-    BayerParams param;
+    BayerParameters param;
     if ((m_ImageData != nullptr) && m_ImageData->hasDebayer())
     {
         setBayerParams = true;
@@ -432,14 +435,15 @@ void FITSView::initStack()
     fitsWatcher.setFuture(m_ImageData->loadFromFile(noImage));
 }
 
-void FITSView::loadStack(const QStringList &inDir, const LiveStackData &params)
+void FITSView::loadStack(const QStringList &inDir, const StackData &params)
 {
-#if !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
+#if !defined (KSTARS_LITE)
+    m_StackDir = (inDir.size() > 0) ?  inDir[0] : "";
     if (floatingToolBar != nullptr)
         floatingToolBar->setVisible(true);
 
     bool setBayerParams = false;
-    BayerParams param;
+    BayerParameters param;
     if ((m_ImageData != nullptr) && m_ImageData->hasDebayer())
     {
         setBayerParams = true;
@@ -461,27 +465,28 @@ void FITSView::loadStack(const QStringList &inDir, const LiveStackData &params)
         m_ImageData->setBayerParams(&param);
 
     connect(m_ImageData.data(), &FITSData::plateSolveSub, this, [this](const double ra, const double dec,
-            const double pixScale, const int index, const int healpix, const LiveStackFrameWeighting weighting)
+            const double pixScale, const int index, const int healpix, const StackFrameWeighting weighting)
     {
-        emit plateSolveSub(ra, dec, pixScale, index, healpix, weighting);
+        Q_EMIT plateSolveSub(ra, dec, pixScale, index, healpix, weighting);
     });
 
     connect(m_ImageData.data(), &FITSData::alignMasterChosen, this, [this](const QString alignMaster)
     {
-        emit alignMasterChosen(alignMaster);
+        Q_EMIT alignMasterChosen(alignMaster);
     });
 
     connect(m_ImageData.data(), &FITSData::stackInProgress, this, [this]()
     {
-        emit stackInProgress();
+        Q_EMIT stackInProgress();
     });
 
     connect(m_ImageData.data(), &FITSData::stackReady, this, &FITSView::stackReady);
+    connect(m_ImageData.data(), &FITSData::stackFailed, this, &FITSView::stackFailed);
 
     connect(m_ImageData.data(), &FITSData::stackUpdateStats, this, [this](const bool ok, const int sub,
             const int total, const double meanSNR, const double minSNR, const double maxSNR)
     {
-        emit stackUpdateStats(ok, sub, total, meanSNR, minSNR, maxSNR);
+        Q_EMIT stackUpdateStats(ok, sub, total, meanSNR, minSNR, maxSNR);
     });
 
     // Register the metatypes for use in signals to Stack Monitor
@@ -497,23 +502,30 @@ void FITSView::loadStack(const QStringList &inDir, const LiveStackData &params)
     QString noImage = ":/images/noimage.png";
     fitsWatcher.setFuture(m_ImageData->loadFromFile(noImage));
 
+    // Wait for the noimage.png placeholder to finish loading before starting the
+    // actual stacking pipeline. loadStack() may synchronously trigger stackReady()
+    // (when existing subs are present) which calls fitsWatcher.setFuture(loadStackBuffer()),
+    // launching a second background thread that writes fptr while the noimage.png thread
+    // is still inside calculateStats() — a race that corrupts fptr and crashes cfitsio.
+    fitsWatcher.waitForFinished();
+
     m_ImageData->loadStack(inDir, params);
 #else
     Q_UNUSED(inDir);
-#endif // !KSTARS_LITE, HAVE_WCSLIB, HAVE_OPENCV
+#endif // !KSTARS_LITE
 }
 
 void FITSView::cancelStack()
 {
-#if !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
+#if !defined (KSTARS_LITE)
     m_ImageData->cancelStack();
-#endif // !KSTARS_LITE, HAVE_WCSLIB, HAVE_OPENCV
+#endif // !KSTARS_LITE
 }
 
 // Called when post processing controls in Fitstab changed by the user.
-void FITSView::redoPostProcessStack(const LiveStackPPData &ppParams)
+void FITSView::redoPostProcessStack(const StackPPData &ppParams)
 {
-#if !defined(KSTARS_LITE) && defined(HAVE_WCSLIB) && defined(HAVE_OPENCV)
+#if !defined(KSTARS_LITE)
     if (m_ImageData)
         m_ImageData->redoPostProcessStack(ppParams);
 #endif
@@ -528,11 +540,25 @@ void FITSView::stackReady(const bool cancelled)
             fitsWatcher.setFuture(m_ImageData->loadFromFile(":/images/noimage.png"));
         else
         {
-            emit updateStackSNR(m_ImageData->getStackSNR());
+            Q_EMIT updateStackSNR(m_ImageData->getStackSNR());
             fitsWatcher.setFuture(m_ImageData->loadStackBuffer());
         }
     }
-    emit resetStack(cancelled);
+    Q_EMIT resetStack(cancelled);
+}
+
+void FITSView::stackFailed(const QString &reason)
+{
+    // Mirrors stackReady(false)'s "nothing usable" branch — FITSData::stackFailed()
+    // fires instead of stackReady() when a batch completed but produced no usable
+    // result (e.g. every sub failed calibration/alignment/plate-solving). Without
+    // this, resetStack() would never fire for that case, leaving the GUI's Start
+    // button/progress state stuck indefinitely with no indication anything went
+    // wrong — the exact same "stuck in Progressing" symptom a directory-matching
+    // bug elsewhere was found to also cause.
+    qCWarning(KSTARS_FITS) << "Live stack failed:" << reason;
+    fitsWatcher.setFuture(m_ImageData->loadFromFile(":/images/noimage.png"));
+    Q_EMIT resetStack(false);
 }
 
 void FITSView::clearData()
@@ -575,12 +601,12 @@ bool FITSView::loadData(const QSharedPointer<FITSData> &data)
 
     if (processData())
     {
-        emit loaded();
+        Q_EMIT loaded();
         return true;
     }
     else
     {
-        emit failed(m_LastError);
+        Q_EMIT failed(m_LastError);
         return false;
     }
 }
@@ -599,23 +625,23 @@ bool FITSView::processData()
 
     connect(m_ImageData.data(), &FITSData::headerChanged, this, [this]()
     {
-        emit headerChanged();
+        Q_EMIT headerChanged();
     });
 
     connect(m_ImageData.data(), &FITSData::loadingCatalogData, this, [this]()
     {
-        emit catQueried();
+        Q_EMIT catQueried();
     });
 
     connect(m_ImageData.data(), &FITSData::catalogQueryFailed, this, [this](QString text)
     {
-        emit catQueryFailed(text);
+        Q_EMIT catQueryFailed(text);
     });
 
     connect(m_ImageData.data(), &FITSData::loadedCatalogData, this, [this]()
     {
         // Signal FITSTab to load the new data in the table
-        emit catLoaded();
+        Q_EMIT catLoaded();
         // Reprocess FITSView
         rescale(ZOOM_KEEP_LEVEL);
         updateFrame();
@@ -711,7 +737,7 @@ bool FITSView::processData()
         syncWCSState();
 
     if (isVisible())
-        emit newStatus(QString("%1x%2").arg(image_width).arg(image_height), FITS_RESOLUTION);
+        Q_EMIT newStatus(QString("%1x%2").arg(image_width).arg(image_height), FITS_RESOLUTION);
 
     if (showStarProfile)
     {
@@ -724,6 +750,23 @@ bool FITSView::processData()
     // Fore immediate load of frame for first load.
     m_QueueUpdate = true;
     updateFrame(true);
+
+    // Broadcast if we are in Live Stacking mode and the server is active
+    if (mode == FITS_LIVESTACKING && m_LiveStackWebcast && m_LiveStackWebcast->isListening())
+    {
+        // Safety: check if it's the "no image" placeholder
+        if (m_ImageData && m_ImageData->filename() != ":/images/noimage.png")
+        {
+            // Pull the processed image - stretched, etc.
+            QImage liveView = getDisplayImage();
+
+            if (!liveView.isNull())
+            {
+                LiveStackMetadata meta = m_ImageData->getLiveStackMetadata();
+                m_LiveStackWebcast->processIncomingStack(m_StackDir, meta, liveView);
+            }
+        }
+    }
     return true;
 }
 
@@ -732,7 +775,7 @@ void FITSView::loadInFrame()
     // It can wind up being null if the file is manually deleted.
     if (m_ImageData.isNull())
     {
-        emit failed("No image file.");
+        Q_EMIT failed("No image file.");
         return;
     }
 
@@ -741,22 +784,47 @@ void FITSView::loadInFrame()
     // Check if the loading was OK
     if (fitsWatcher.result() == false)
     {
-        emit failed(m_LastError);
+        Q_EMIT failed(m_LastError);
         return;
     }
 
     // Notify if there is debayer data.
-    emit debayerToggled(m_ImageData->hasDebayer());
+    Q_EMIT debayerToggled(m_ImageData->hasDebayer());
 
     if (processData())
-        emit loaded();
+        Q_EMIT loaded();
     else
-        emit failed(m_LastError);
+        Q_EMIT failed(m_LastError);
 
     // If stack has just been processed, plate solve and check for more subs...
-#if !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
+#if !defined (KSTARS_LITE)
     if (mode == FITS_LIVESTACKING && !m_ImageData.isNull())
+    {
+        // EkosLive integration: save the stacked image to outputDirectory if set.
+        // This enables the EkosLive server to monitor the directory for new stacked frames.
+        const auto &lsd = m_ImageData->getLiveStackData();
+        if (!m_ImageData->isStackedImageEmpty() && !lsd.outputDirectory.isEmpty())
+        {
+            QDir outDir(lsd.outputDirectory);
+            outDir.mkpath(".");
+            const QString filename = QString("stacked_frame_%1.fits")
+                                     .arg(m_ImageData->getStackSavedFrameCount(), 4, 10, QChar('0'));
+            const QString fullPath = outDir.filePath(filename);
+            if (m_ImageData->saveImage(fullPath))
+            {
+                qCDebug(KSTARS_FITS) << "EkosLive: saved stacked frame" << m_ImageData->getStackSavedFrameCount()
+                                     << "to:" << fullPath;
+                const int savedIndex = m_ImageData->getStackSavedFrameCount();
+                m_ImageData->incrementStackSavedFrameCount();
+                Q_EMIT stackFrameSaved(savedIndex, fullPath);
+            }
+            else
+            {
+                qCWarning(KSTARS_FITS) << "EkosLive: failed to save stacked frame to:" << fullPath;
+            }
+        }
         m_ImageData->incrementalStack();
+    }
 #endif
 }
 
@@ -826,7 +894,7 @@ bool FITSView::rescale(FITSZoom type)
     currentHeight = image_height;
 
     if (isVisible())
-        emit newStatus(QString("%1x%2").arg(image_width).arg(image_height), FITS_RESOLUTION);
+        Q_EMIT newStatus(QString("%1x%2").arg(image_width).arg(image_height), FITS_RESOLUTION);
 
     switch (type)
     {
@@ -852,7 +920,7 @@ bool FITSView::rescale(FITSZoom type)
                 currentHeight = image_height * (currentZoom / ZOOM_DEFAULT);
 
                 if (currentZoom <= ZOOM_MIN)
-                    emit actionUpdated("view_zoom_out", false);
+                    Q_EMIT actionUpdated("view_zoom_out", false);
             }
             else
             {
@@ -889,7 +957,7 @@ void FITSView::emitZoom()
 {
     // Don't need to display full float precision. Limit to 2 decimal places at most.
     double zoom = std::round(currentZoom * 100.0) / 100.0;
-    emit newStatus(i18nc("%1 is the value, % is the percent sign", "%1%", zoom), FITS_ZOOM);
+    Q_EMIT newStatus(i18nc("%1 is the value, % is the percent sign", "%1%", zoom), FITS_ZOOM);
 }
 
 void FITSView::ZoomIn()
@@ -899,7 +967,7 @@ void FITSView::ZoomIn()
 
     if (currentZoom >= ZOOM_DEFAULT && Options::limitedResourcesMode())
     {
-        emit newStatus(i18n("Cannot zoom in further due to active limited resources mode."), FITS_MESSAGE);
+        Q_EMIT newStatus(i18n("Cannot zoom in further due to active limited resources mode."), FITS_MESSAGE);
         return;
     }
 
@@ -908,11 +976,11 @@ void FITSView::ZoomIn()
     else
         currentZoom += ZOOM_HIGH_INCR;
 
-    emit actionUpdated("view_zoom_out", true);
+    Q_EMIT actionUpdated("view_zoom_out", true);
     if (currentZoom >= zoomMax)
     {
         currentZoom = zoomMax;
-        emit actionUpdated("view_zoom_in", false);
+        Q_EMIT actionUpdated("view_zoom_in", false);
     }
 
     currentWidth  = m_ImageData->width() * (currentZoom / ZOOM_DEFAULT);
@@ -923,7 +991,7 @@ void FITSView::ZoomIn()
     updateFrame(true);
 
     emitZoom();
-    emit zoomRubberBand(getCurrentZoom() / ZOOM_DEFAULT);
+    Q_EMIT zoomRubberBand(getCurrentZoom() / ZOOM_DEFAULT);
 }
 
 void FITSView::ZoomOut()
@@ -939,10 +1007,10 @@ void FITSView::ZoomOut()
     if (currentZoom <= ZOOM_MIN)
     {
         currentZoom = ZOOM_MIN;
-        emit actionUpdated("view_zoom_out", false);
+        Q_EMIT actionUpdated("view_zoom_out", false);
     }
 
-    emit actionUpdated("view_zoom_in", true);
+    Q_EMIT actionUpdated("view_zoom_in", true);
 
     currentWidth  = m_ImageData->width() * (currentZoom / ZOOM_DEFAULT);
     currentHeight = m_ImageData->height() * (currentZoom / ZOOM_DEFAULT);
@@ -952,7 +1020,7 @@ void FITSView::ZoomOut()
     updateFrame(true);
 
     emitZoom();
-    emit zoomRubberBand(getCurrentZoom() / ZOOM_DEFAULT);
+    Q_EMIT zoomRubberBand(getCurrentZoom() / ZOOM_DEFAULT);
 }
 
 void FITSView::ZoomToFit()
@@ -965,7 +1033,7 @@ void FITSView::ZoomToFit()
         rescale(ZOOM_FIT_WINDOW);
         updateFrame(true);
     }
-    emit zoomRubberBand(getCurrentZoom() / ZOOM_DEFAULT);
+    Q_EMIT zoomRubberBand(getCurrentZoom() / ZOOM_DEFAULT);
 }
 
 
@@ -1045,7 +1113,7 @@ void FITSView::updateFrame(bool now)
         if (m_QueueUpdate && m_StretchingInProgress == false)
         {
             m_QueueUpdate = false;
-            emit updated();
+            Q_EMIT updated();
         }
     }
     else
@@ -1324,17 +1392,17 @@ void FITSView::drawClipping(QPainter *painter)
             break;
     }
     if (m_NumClipped < 0)
-        emit newStatus(QString("Clip:failed"), FITS_CLIP);
+        Q_EMIT newStatus(QString("Clip:failed"), FITS_CLIP);
     else
-        emit newStatus(QString("Clip:%1").arg(m_NumClipped), FITS_CLIP);
+        Q_EMIT newStatus(QString("Clip:%1").arg(m_NumClipped), FITS_CLIP);
 }
 
 void FITSView::ZoomDefault()
 {
     if (m_ImageFrame)
     {
-        emit actionUpdated("view_zoom_out", true);
-        emit actionUpdated("view_zoom_in", true);
+        Q_EMIT actionUpdated("view_zoom_out", true);
+        Q_EMIT actionUpdated("view_zoom_in", true);
 
         currentZoom   = ZOOM_DEFAULT;
         currentWidth  = m_ImageData->width();
@@ -1352,7 +1420,7 @@ void FITSView::drawOverlay(QPainter * painter, double scale)
 {
     painter->setRenderHint(QPainter::Antialiasing, Options::useAntialias());
 
-#if !defined(KSTARS_LITE) && defined(HAVE_WCSLIB)
+#if !defined(KSTARS_LITE)
     if (showHiPSOverlay)
         drawHiPSOverlay(painter, scale);
 #endif
@@ -1369,7 +1437,7 @@ void FITSView::drawOverlay(QPainter * painter, double scale)
     if (showObjects)
         drawObjectNames(painter, scale);
 
-#if !defined(KSTARS_LITE) && defined(HAVE_WCSLIB)
+#if !defined(KSTARS_LITE)
     if (showEQGrid)
         drawEQGrid(painter, scale);
 #endif
@@ -1526,6 +1594,11 @@ bool FITSView::drawHFR(QPainter * painter, const QString &hfr, int x, int y)
 
 void FITSView::drawStarCentroid(QPainter * painter, double scale)
 {
+    if( !m_ImageData )
+    {
+        return;
+    }
+
     QFont painterFont;
     double fontSize = painterFont.pointSizeF() * 2;
     painter->setRenderHint(QPainter::Antialiasing);
@@ -1740,21 +1813,83 @@ void FITSView::drawObjectNames(QPainter * painter, double scale)
 {
     if (Options::fitsCatalog() != CAT_SKYMAP)
     {
-#if !defined(KSTARS_LITE) && defined(HAVE_WCSLIB)
+#if !defined(KSTARS_LITE)
         drawCatObjectNames(painter, scale);
 #endif
         return;
     }
 
-    painter->setPen(QPen(QColor(KStarsData::Instance()->colorScheme()->colorNamed("FITSObjectLabelColor"))));
-    for (const auto &listObject : m_ImageData->getSkyObjects())
+    painter->setPen(QPen(QColor(KStarsData::Instance()->colorScheme()->colorNamed("FITSObjectLabelColor")), 2));
+
+    // Crowded fields (e.g. the Rosette Nebula's cluster of near-coincident NGC
+    // entries) can have several labels competing for the same screen space.
+    // Let the brightest/most prominent objects claim label space first, and
+    // skip drawing a label -- but still draw its marker -- if it would
+    // overlap one already placed by a higher-priority object.
+    QList<FITSSkyObject *> sortedObjects = m_ImageData->getSkyObjects();
+    std::sort(sortedObjects.begin(), sortedObjects.end(), [](FITSSkyObject * a, FITSSkyObject * b)
     {
-        painter->drawRect(listObject->x() * scale - 5, listObject->y() * scale - 5, 10, 10);
-        painter->drawText(listObject->x() * scale + 10, listObject->y() * scale + 10, listObject->skyObject()->name());
+        return a->skyObject()->mag() < b->skyObject()->mag();
+    });
+
+    const QFontMetrics fontMetrics(painter->font());
+    QList<QRectF> placedLabels;
+
+    for (const auto &listObject : sortedObjects)
+    {
+        SkyObject * so = listObject->skyObject();
+        const double px = listObject->x() * scale;
+        const double py = listObject->y() * scale;
+
+        // Extended objects (galaxies, clusters, nebulae, etc.) with a known angular
+        // size/rotation (derived by FITSData through the WCS solution) are drawn as
+        // an ellipse, so they read like astrometry.net-style annotations rather than
+        // a generic marker. Point sources (stars) get a small circle.
+        const double majorRadius = qMax(5.0, listObject->majorAxisPixels() * scale);
+        const double minorRadius = listObject->majorAxisPixels() > 0
+                                   ? qMax(5.0, listObject->minorAxisPixels() * scale)
+                                   : majorRadius;
+        const double rotation = listObject->rotationDegrees();
+
+        if (rotation != 0.0)
+        {
+            painter->save();
+            painter->translate(px, py);
+            painter->rotate(rotation);
+            painter->drawEllipse(QPointF(0, 0), majorRadius, minorRadius);
+            painter->restore();
+        }
+        else
+            painter->drawEllipse(QPointF(px, py), majorRadius, minorRadius);
+
+        // Prefer the object's common name when it has one (e.g. "Crescent Nebula"
+        // over "NGC 6888") -- it's what most users will recognize. Stars pulled
+        // from KStars' deep, on-demand-loaded catalogs have no proper name --
+        // StarObject already synthesizes "HD ####" as their name() in that case,
+        // so no special-casing is needed for them.
+        const QString label = so->hasLongName() ? so->longname() : so->name();
+
+        // Keep the label close to the marker even for huge objects (e.g. M31 spans
+        // hundreds of pixels) rather than offsetting it by the full radius.
+        const double labelOffset = qMin(majorRadius, 20.0) + 4;
+        const QPointF labelPos(px + labelOffset, py + 4);
+        const QRectF labelRect = fontMetrics.boundingRect(label).translated(labelPos.toPoint());
+
+        const bool collides = std::any_of(placedLabels.cbegin(), placedLabels.cend(),
+                                          [&labelRect](const QRectF & other)
+        {
+            return labelRect.intersects(other);
+        });
+
+        if (!collides)
+        {
+            painter->drawText(labelPos, label);
+            placedLabels.append(labelRect);
+        }
     }
 }
 
-#if !defined(KSTARS_LITE) && defined(HAVE_WCSLIB)
+#if !defined(KSTARS_LITE)
 void FITSView::drawCatObjectNames(QPainter * painter, double scale)
 {
     if (!m_ImageData)
@@ -1778,7 +1913,7 @@ void FITSView::drawCatObjectNames(QPainter * painter, double scale)
 }
 #endif
 
-#if !defined(KSTARS_LITE) && defined(HAVE_WCSLIB)
+#if !defined(KSTARS_LITE)
 void FITSView::drawCatROI(QPainter * painter, double scale)
 {
     Q_UNUSED(scale);
@@ -1792,7 +1927,7 @@ void FITSView::drawCatROI(QPainter * painter, double scale)
 }
 #endif
 
-#if !defined(KSTARS_LITE) && defined(HAVE_WCSLIB)
+#if !defined(KSTARS_LITE)
 void FITSView::drawHiPSOverlay(QPainter * painter, double scale)
 {
     if (m_HiPSOverlayPixmap.isNull())
@@ -1840,7 +1975,7 @@ judge which gridLines to draw.  Then it calls the drawEQGridlines methods below
 to draw gridlines at those specific RA and Dec values.
  */
 
-#if !defined(KSTARS_LITE) && defined(HAVE_WCSLIB)
+#if !defined(KSTARS_LITE)
 void FITSView::drawEQGrid(QPainter * painter, double scale)
 {
     const int image_width = m_ImageData->width();
@@ -2144,7 +2279,7 @@ void FITSView::processRectangleFixed(int s)
     topLeft = QPoint(c.x() - round(s / 2.0), c.y() - round(s / 2.0));
     botRight = QPoint(c.x() + round(s / 2.0), c.y() + round(s / 2.0));
 
-    emit setRubberBand(QRect(topLeft, botRight));
+    Q_EMIT setRubberBand(QRect(topLeft, botRight));
     processRectangle(topLeft, botRight, true);
 }
 
@@ -2177,7 +2312,7 @@ void FITSView::processRectangle(QPoint p1, QPoint p2, bool calculate)
         if(m_ImageData)
         {
             m_ImageData->makeRoiBuffer(selectionRectangleRaw);
-            emit rectangleUpdated(selectionRectangleRaw);
+            Q_EMIT rectangleUpdated(selectionRectangleRaw);
         }
     }
     //updateFrameRoi();
@@ -2282,14 +2417,14 @@ void FITSView::toggleSelectionMode()
 {
     showSelectionRect = !showSelectionRect;
     if (!showSelectionRect)
-        emit rectangleUpdated(QRect());
+        Q_EMIT rectangleUpdated(QRect());
     else if (m_ImageData)
     {
         m_ImageData->makeRoiBuffer(selectionRectangleRaw);
-        emit rectangleUpdated(selectionRectangleRaw);
+        Q_EMIT rectangleUpdated(selectionRectangleRaw);
     }
 
-    emit showRubberBand(showSelectionRect);
+    Q_EMIT showRubberBand(showSelectionRect);
     if (m_ImageFrame)
         updateFrame();
 
@@ -2311,12 +2446,13 @@ void FITSView::toggleObjects()
 
     if (m_ImageFrame)
     {
-#if !defined(KSTARS_LITE) && defined(HAVE_WCSLIB)
+#if !defined(KSTARS_LITE)
         if (showObjects)
             m_ImageData->searchObjects();
         else
-            emit catReset();
+            Q_EMIT catReset();
 #endif
+        m_QueueUpdate = true;
         updateFrame();
     }
 }
@@ -2337,7 +2473,7 @@ void FITSView::toggleStretch()
 
 void FITSView::toggleStarProfile()
 {
-#ifdef HAVE_DATAVISUALIZATION
+#ifdef HAVE_QTGRAPHS
     showStarProfile = !showStarProfile;
     if(showStarProfile && trackingBoxEnabled)
         viewStarProfile();
@@ -2379,7 +2515,7 @@ void FITSView::toggleStarProfile()
             starProfileWidget->close();
             starProfileWidget = nullptr;
         }
-        emit starProfileWindowClosed();
+        Q_EMIT starProfileWindowClosed();
     }
     updateFrame();
 #endif
@@ -2394,7 +2530,7 @@ void FITSView::move3DTrackingBox(int x, int y)
 
 void FITSView::viewStarProfile()
 {
-#ifdef HAVE_DATAVISUALIZATION
+#ifdef HAVE_QTGRAPHS
     if(!trackingBoxEnabled)
     {
         setTrackingBoxEnabled(true);
@@ -2470,7 +2606,7 @@ void FITSView::searchStars()
         return;
 
     QApplication::setOverrideCursor(Qt::WaitCursor);
-    emit newStatus(i18n("Finding stars..."), FITS_MESSAGE);
+    Q_EMIT newStatus(i18n("Finding stars..."), FITS_MESSAGE);
     qApp->processEvents();
 
 #ifdef HAVE_STELLARSOLVER
@@ -2484,14 +2620,14 @@ void FITSView::searchStars()
     result.waitForFinished();
     if (result.result() && isVisible())
     {
-        emit newStatus("", FITS_MESSAGE);
+        Q_EMIT newStatus("", FITS_MESSAGE);
     }
     QApplication::restoreOverrideCursor();
 }
 
 void FITSView::processPointSelection(int x, int y)
 {
-    emit trackingStarSelected(x, y);
+    Q_EMIT trackingStarSelected(x, y);
 }
 
 void FITSView::processMarkerSelection(int x, int y)
@@ -2541,14 +2677,14 @@ void FITSView::processHighlight(int x, int y)
     if (candidate >= 0)
     {
         m_ImageData->highlightCatObject(candidate, -1);
-        emit catHighlightChanged(candidate);
+        Q_EMIT catHighlightChanged(candidate);
         updateFrame();
     }
 }
 
 void FITSView::processCircle(QPoint p1, QPoint p2)
 {
-#if !defined(KSTARS_LITE) && defined(HAVE_WCSLIB)
+#if !defined(KSTARS_LITE)
     const double x = p1.x() - p2.x();
     const double y = p1.y() - p2.y();
     const int radius = std::hypot(x, y);
@@ -2592,7 +2728,7 @@ void FITSView::wheelEvent(QWheelEvent * event)
         event->accept();
         cleanUpZoom(mouseCenter);
     }
-    emit zoomRubberBand(getCurrentZoom() / ZOOM_DEFAULT);
+    Q_EMIT zoomRubberBand(getCurrentZoom() / ZOOM_DEFAULT);
 }
 
 /**
@@ -2720,7 +2856,7 @@ void FITSView::pinchTriggered(QPinchGesture * gesture)
     //bool hasWCS = wcsWatcher.result();
     if(m_ImageData->hasWCS())
         this->updateFrame();
-    emit wcsToggled(m_ImageData->hasWCS());
+    Q_EMIT wcsToggled(m_ImageData->hasWCS());
 }*/
 
 void FITSView::syncWCSState()
@@ -2728,7 +2864,7 @@ void FITSView::syncWCSState()
     bool hasWCS    = m_ImageData->hasWCS();
     bool wcsLoaded = m_ImageData->getWCSState() == FITSData::Success;
 
-#if !defined(KSTARS_LITE) && defined(HAVE_WCSLIB)
+#if !defined(KSTARS_LITE)
     if (showObjects)
         m_ImageData->searchObjects();
 #endif
@@ -2736,7 +2872,7 @@ void FITSView::syncWCSState()
     if (hasWCS && wcsLoaded)
         this->updateFrame();
 
-    emit wcsToggled(hasWCS);
+    Q_EMIT wcsToggled(hasWCS);
 
     if (toggleEQGridAction != nullptr)
         toggleEQGridAction->setEnabled(hasWCS);
@@ -2802,7 +2938,7 @@ void FITSView::createFloatingToolBar()
                                    i18n("Detect Stars in Image"), this, SLOT(toggleStars()));
     toggleStarsAction->setCheckable(true);
 
-#ifdef HAVE_DATAVISUALIZATION
+#ifdef HAVE_QTGRAPHS
     toggleProfileAction =
         floatingToolBar->addAction(QIcon::fromTheme("star-profile", QIcon(":/icons/star_profile.svg")),
                                    i18n("View Star Profile..."), this, SLOT(toggleStarProfile()));
@@ -2906,7 +3042,7 @@ void FITSView::setStarsEnabled(bool enable)
     markStars = enable;
     if (floatingToolBar != nullptr)
     {
-        foreach (QAction * action, floatingToolBar->actions())
+        for (auto action : floatingToolBar->actions())
         {
             if (action->text() == i18n("Detect Stars in Image"))
             {
@@ -2937,4 +3073,3 @@ void FITSView::setAutoStretch()
     if (!getAutoStretch())
         setAutoStretchParams();
 }
-

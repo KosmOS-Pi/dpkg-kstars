@@ -137,7 +137,7 @@ void Camera::setRotatorReversed(bool toggled)
 
 void Camera::updateCCDTemperature(double value)
 {
-    if (cameraTemperatureS->isEnabled() == false && devices()->getActiveCamera())
+    if (cameraTemperatureN->isEnabled() == false && devices()->getActiveCamera())
     {
         if (devices()->getActiveCamera()->getPermission("CCD_TEMPERATURE") != IP_RO)
             process()->checkCamera();
@@ -270,7 +270,7 @@ void Camera::createDSLRDialog()
 
     m_DSLRInfoDialog->show();
 
-    emit dslrInfoRequested(devices()->getActiveCamera()->getDeviceName());
+    Q_EMIT dslrInfoRequested(devices()->getActiveCamera()->getDeviceName());
 }
 
 void Camera::cullToDSLRLimits()
@@ -556,11 +556,11 @@ void Camera::updateCamera(bool isValid)
     {
         auto name = activeCamera()->getDeviceName();
         opticalTrainCombo->setToolTip(QString("%1 @ %2").arg(name, currentScope()["name"].toString()));
-        emit settingsUpdated(getAllSettings());
-        emit refreshCamera(m_cameraId, true);
+        Q_EMIT settingsUpdated(getAllSettings());
+        Q_EMIT refreshCamera(m_cameraId, true);
     }
     else
-        emit refreshCamera(m_cameraId, false);
+        Q_EMIT refreshCamera(m_cameraId, false);
 
 }
 
@@ -603,6 +603,19 @@ void Camera::refreshCameraSettings()
         setVideoStreamEnabled(camera->isStreamingEnabled());
     else
         liveVideoB->setIcon(QIcon::fromTheme("camera-off"));
+
+    if (m_lastConnectedCamera && m_lastConnectedCamera != camera)
+    {
+        // The active camera changed (e.g. optical train reselection). Sever the signals
+        // connected below from the previous camera, otherwise this tab keeps reacting to
+        // the old device's state changes (e.g. its cooler toggling) alongside the new one.
+        disconnect(m_lastConnectedCamera, &ISD::Camera::propertyUpdated, this, &Camera::processCameraNumber);
+        disconnect(m_lastConnectedCamera, &ISD::Camera::coolerToggled, this, &Camera::setCoolerToggled);
+        disconnect(m_lastConnectedCamera, &ISD::Camera::videoStreamToggled, this, &Camera::setVideoStreamEnabled);
+        disconnect(m_lastConnectedCamera, &ISD::Camera::ready, this, &Camera::ready);
+        disconnect(m_lastConnectedCamera, &ISD::Camera::error, m_cameraProcess.data(), &CameraProcess::processCaptureError);
+    }
+    m_lastConnectedCamera = camera;
 
     connect(camera, &ISD::Camera::propertyUpdated, this, &Camera::processCameraNumber, Qt::UniqueConnection);
     connect(camera, &ISD::Camera::coolerToggled, this, &Camera::setCoolerToggled, Qt::UniqueConnection);
@@ -784,55 +797,52 @@ void Camera::syncCameraInfo()
 
     if (activeCamera()->hasCooler())
     {
-        cameraTemperatureS->setEnabled(true);
         cameraTemperatureN->setEnabled(true);
+
+        double min = -50, max = 50, step = 1;
+        activeCamera()->getMinMaxStep("CCD_TEMPERATURE", "CCD_TEMPERATURE_VALUE", &min, &max, &step);
+
+        // Allow the possibility of no target temperature at all, also for cameras that only report a
+        // temperature but cannot regulate it (CCD_TEMPERATURE read-only, no CCD_COOLER). The field then
+        // shows "--", which means "ignore" and carries no target temperature.
+        TemperatureSpinSpecialValue = min - step;
+        cameraTemperatureN->setRange(TemperatureSpinSpecialValue, max);
+        cameraTemperatureN->setSpecialValueText(i18n("--"));
+        cameraTemperatureN->setSingleStep(1);
 
         if (activeCamera()->getPermission("CCD_TEMPERATURE") != IP_RO)
         {
-            double min, max, step;
             setTemperatureB->setEnabled(true);
             cameraTemperatureN->setReadOnly(false);
-            cameraTemperatureS->setEnabled(true);
             temperatureRegulationB->setEnabled(true);
-            activeCamera()->getMinMaxStep("CCD_TEMPERATURE", "CCD_TEMPERATURE_VALUE", &min, &max, &step);
-            cameraTemperatureN->setMinimum(min);
-            cameraTemperatureN->setMaximum(max);
-            cameraTemperatureN->setSingleStep(1);
-            bool isChecked = activeCamera()->getDriverInfo()->getAuxInfo().value(QString("%1_TC").arg(activeCamera()->getDeviceName()),
-                             false).toBool();
-            cameraTemperatureS->setChecked(isChecked);
 
             // Save the camera's temperature parameters for the stand-alone editor.
             const QStringList temperatureList =
-                QStringList( { QString::number(min),
-                               QString::number(max),
-                               isChecked ? "1" : "0" } );
+                QStringList( { QString::number(min), QString::number(max) } );
             storeTrainKey(KEY_TEMPERATURE, temperatureList);
         }
         else
         {
             setTemperatureB->setEnabled(false);
             cameraTemperatureN->setReadOnly(true);
-            cameraTemperatureS->setEnabled(false);
-            cameraTemperatureS->setChecked(false);
             temperatureRegulationB->setEnabled(false);
 
             // Save default camera temperature parameters for the stand-alone editor.
-            const QStringList temperatureList = QStringList( { "-50", "50", "0" } );
+            const QStringList temperatureList = QStringList( { "-50", "50" } );
             storeTrainKey(KEY_TEMPERATURE, temperatureList);
         }
 
         double temperature = 0;
         if (activeCamera()->getTemperature(&temperature))
-        {
             temperatureOUT->setText(QString("%L1º").arg(temperature, 0, 'f', 1));
-            if (cameraTemperatureN->cleanText().isEmpty())
-                cameraTemperatureN->setValue(temperature);
-        }
+
+        // A read-only temperature field cannot be set by the user, and an empty one has no value yet:
+        // in both cases the target is "--" (ignore) instead of the widget's default 0°C.
+        if (cameraTemperatureN->isReadOnly() || cameraTemperatureN->cleanText().isEmpty())
+            cameraTemperatureN->setValue(TemperatureSpinSpecialValue);
     }
     else
     {
-        cameraTemperatureS->setEnabled(false);
         cameraTemperatureN->setEnabled(false);
         temperatureRegulationB->setEnabled(false);
         cameraTemperatureN->clear();

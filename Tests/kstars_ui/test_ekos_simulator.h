@@ -68,22 +68,34 @@
 
 class TestEkosSimulator : public QObject
 {
-    Q_OBJECT
-public:
-    explicit TestEkosSimulator(QObject *parent = nullptr);
+        Q_OBJECT
+    public:
+        explicit TestEkosSimulator(QObject *parent = nullptr);
 
-private slots:
-    void initTestCase();
-    void cleanupTestCase();
+    private Q_SLOTS:
+        void initTestCase();
+        void cleanupTestCase();
 
-    void init();
-    void cleanup();
+        void init();
+        void cleanup();
 
-    void testMountSlew_data();
-    void testMountSlew();
+        void testMountSlew_data();
+        void testMountSlew();
 
-    void testColorSchemes_data();
-    void testColorSchemes();
+        void testColorSchemes_data();
+        void testColorSchemes();
+
+        /** Regression test for crash in INDIListener::removeClient -> QObject::disconnect
+         *  when DriverInfo::clientManager held a stale pointer after cleanup.
+         *  Calling Manager::stop() directly (as EkosLive does) a second time must not crash. */
+        void testProfileStopClearsDriverManager();
+
+        /** Regression test for crash in ServerManager::~ServerManager() (SIGSEGV in
+         *  std::__atomic_base<T>::fetch_sub) when a QtConcurrent-dispatched
+         *  startDriver()/stopDriver() call was still in flight while the
+         *  ServerManager was destroyed. Reproduced by calling Manager::start()
+         *  then immediately Manager::stop(), before the drivers finish connecting. */
+        void testRapidProfileStartStop();
 };
 
 #endif // HAVE_INDI

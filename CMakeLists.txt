@@ -1,7 +1,7 @@
 cmake_minimum_required (VERSION 3.16.0 FATAL_ERROR)
 
 PROJECT(kstars
-        VERSION 3.8.0
+        VERSION 3.8.5
         DESCRIPTION "A Desktop Planetarium for KDE"
         HOMEPAGE_URL "https://edu.kde.org/kstars"
         LANGUAGES CXX C)
@@ -80,6 +80,7 @@ set(CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake/modules" ${CMAKE_MODULE
 include(ExternalProject)
 include(ECMInstallIcons)
 include(ECMAddAppIcon)
+include(ECMGenerateDBusServiceFile)
 if(NOT BUILD_WITH_QT6)
     include(KDEInstallDirs)
 else()
@@ -154,7 +155,9 @@ else(BUILD_KSTARS_LITE)
 
        find_package(KF5 ${KF5_MIN_VERSION} REQUIRED COMPONENTS
          Config
+         ConfigWidgets
          Crash
+         DBusAddons
          WidgetsAddons
          NewStuff
          I18n
@@ -171,7 +174,9 @@ else(BUILD_KSTARS_LITE)
 
         find_package(KF6 ${KF5_MIN_VERSION} REQUIRED COMPONENTS
           Config
+          ConfigWidgets
           Crash
+          DBusAddons
           WidgetsAddons
           NewStuff
           I18n
@@ -222,7 +227,7 @@ set_package_properties(CFitsio PROPERTIES DESCRIPTION "FITS IO Library" URL "htt
 ## cfitsio cURL dependency
 if(CFITSIO_FOUND)
     find_package(CURL)
-    set(CFITSIO_LIBRARIES ${CFITSIO_LIBRARIE} CURL::libcurl)
+    set(CFITSIO_LIBRARIES ${CFITSIO_LIBRARIES} CURL::libcurl)
 endif(CFITSIO_FOUND)
 
 ## INDI Library
@@ -293,20 +298,27 @@ set_package_properties(LibRaw PROPERTIES DESCRIPTION "Library for reading RAW fi
 
 ## WCS Library
 find_package(WCSLIB)
-MACRO_BOOL_TO_01(WCSLIB_FOUND HAVE_WCSLIB)
-set_package_properties(WCSLIB PROPERTIES DESCRIPTION "World Coordinate System library" URL "https://www.atnf.csiro.au/people/mcalabre/WCS" TYPE OPTIONAL PURPOSE "WCS enables KStars to read and process world coordinate systems in FITS header.")
+set_package_properties(WCSLIB PROPERTIES DESCRIPTION "World Coordinate System library" URL "https://www.atnf.csiro.au/people/mcalabre/WCS" TYPE REQUIRED PURPOSE "WCS enables KStars to read and process world coordinate systems in FITS header.")
 
 ## XPlanet
 find_package(Xplanet)
 set_package_properties(Xplanet PROPERTIES DESCRIPTION "Renders an image of all the major planets and most satellites" URL "http://xplanet.sourceforge.net" TYPE RUNTIME PURPOSE "Gives KStars support for xplanet.")
 
-# Qt5/6 Data Visualization
-if (NOT BUILD_WITH_QT6)
-   find_package(Qt5DataVisualization)
-   MACRO_BOOL_TO_01(Qt5DataVisualization_FOUND HAVE_DATAVISUALIZATION)
+# Qt Graphs (successor to the deprecated Qt Data Visualization module; Qt6-only, no Qt5 port exists)
+if (BUILD_WITH_QT6)
+   find_package(Qt6Graphs)
+   find_package(Qt6GraphsWidgets)
+endif()
+set_package_properties(Qt6Graphs PROPERTIES
+    DESCRIPTION "Qt Graphs 3D module (successor to the deprecated Qt Data Visualization)"
+    URL "https://doc.qt.io/qt-6/qtgraphs-index.html"
+    TYPE OPTIONAL
+    PURPOSE "Enables the Ekos Aberration Inspector and the FITS Viewer 3D star profile viewer.")
+if (Qt6Graphs_FOUND AND Qt6GraphsWidgets_FOUND)
+    set(HAVE_QTGRAPHS 1)
 else()
-   find_package(Qt6DataVisualization)
-   MACRO_BOOL_TO_01(Qt6DataVisualization_FOUND HAVE_DATAVISUALIZATION)
+    set(HAVE_QTGRAPHS 0)
+    message(STATUS "Qt6Graphs/Qt6GraphsWidgets not found - Aberration Inspector and 3D star profile viewer will be disabled.")
 endif()
 
 # LibXISF
@@ -328,13 +340,16 @@ else()
 endif()
 
 ## OpenCV
-# Disable OpenCV on Windows until KDE's Craft fixes the OpenCV package.
-find_package(OpenCV COMPONENTS core imgcodecs calib3d photo)
-MACRO_BOOL_TO_01(OpenCV_FOUND HAVE_OPENCV)
-if (OpenCV_FOUND)
-    set_package_properties(OpenCV PROPERTIES DESCRIPTION "OpenCV library" URL "https://opencv.org" TYPE OPTIONAL PURPOSE "Standard library of image processing functions.")
-    include_directories(SYSTEM ${OpenCV_INCLUDE_DIR})
+find_package(OpenCV 5 QUIET COMPONENTS core imgcodecs calib photo)
+if(NOT OpenCV_FOUND)
+    find_package(OpenCV 4.6.0...<5.0 QUIET COMPONENTS core imgcodecs calib3d photo)
 endif()
+if(NOT OpenCV_FOUND)
+    message(FATAL_ERROR "OpenCV >= 4.6.0 (4.x or 5.x) is required but was not found.")
+endif()
+
+set_package_properties(OpenCV PROPERTIES DESCRIPTION "OpenCV library" URL "https://opencv.org" TYPE REQUIRED PURPOSE "Standard library of image processing functions.")
+include_directories(SYSTEM ${OpenCV_INCLUDE_DIRS})
 
 ## OpenGL
 find_package(OpenGL)
@@ -353,15 +368,14 @@ if (CMAKE_BUILD_TYPE STREQUAL "Debug" AND NOT WIN32)
   add_definitions(-DQT_STRICT_ITERATORS)
 endif()
 add_definitions(-DQT_NO_CAST_TO_ASCII)
+if (BUILD_TESTING)
+  add_definitions(-DKSTARS_BUILD_TESTING=1)
+endif()
 
 # Needed for htmesh, and libraw
 kde_enable_exceptions()
 
 if (UNIX)
-
-  # TEMPORARY: To disable QCustomPlot warning until 2.0.0 is released which fixes these warnings
-  SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-non-virtual-dtor")
-
   # Optimize binary size by dropping unneeded symbols at linking stage
   if (${CMAKE_SYSTEM_NAME} MATCHES "Linux")
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fdata-sections -ffunction-sections")
@@ -405,26 +419,6 @@ IF (UNIX OR APPLE OR ANDROID)
     ENDIF ()
     SET(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${SEC_LINK_FLAGS}")
     SET(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${SEC_LINK_FLAGS}")
-ENDIF ()
-
-# Clang Format support
-IF (UNIX OR APPLE)
-    SET(FORMAT_CODE OFF CACHE BOOL "Enable Clang Format")
-    IF (FORMAT_CODE MATCHES ON)
-        FILE(GLOB_RECURSE ALL_SOURCE_FILES *.c *.cpp *.h)
-
-        FOREACH(SOURCE_FILE ${ALL_SOURCE_FILES})
-            STRING(FIND ${SOURCE_FILE} ${CMAKE_SOURCE_DIR} DIR_FOUND)
-            IF (NOT ${DIR_FOUND} EQUAL 0)
-                LIST(REMOVE_ITEM ALL_SOURCE_FILES ${SOURCE_FILE})
-            ENDIF ()
-        ENDFOREACH ()
-
-        FIND_PROGRAM(CLANGFORMAT_EXE NAMES clang-format-5.0)
-        IF (CLANGFORMAT_EXE)
-            ADD_CUSTOM_TARGET(clang-format COMMAND ${CLANGFORMAT_EXE} -style=file -i ${ALL_SOURCE_FILES})
-        ENDIF ()
-    ENDIF ()
 ENDIF ()
 
 SET(FIX_WARNINGS OFF CACHE BOOL "Enable strict compilation mode to turn compiler warnings to errors")
@@ -536,6 +530,22 @@ if(NOT APPLE) #This is not used on MacOS
 endif(NOT APPLE)
 
 feature_summary(WHAT ALL FATAL_ON_MISSING_REQUIRED_PACKAGES)
+
+# Code formatting helper (see README.md "Code Style")
+find_program(ASTYLE_EXECUTABLE astyle)
+if(ASTYLE_EXECUTABLE)
+    add_custom_target(astyle
+        COMMAND bash ${CMAKE_SOURCE_DIR}/tools/run_astyle.sh
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        COMMENT "Formatting sources with astyle"
+        VERBATIM
+    )
+else()
+    add_custom_target(astyle
+        COMMAND ${CMAKE_COMMAND} -E echo "astyle not found; install Artistic Style to use this target."
+        VERBATIM
+    )
+endif()
 
 # Only build k5auth for Linux
 # JM 2018-09-26: KAuth is disabled due to reliability issues.

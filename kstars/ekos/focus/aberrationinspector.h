@@ -6,16 +6,22 @@
 
 #pragma once
 
-#include <Q3DSurface>
-#include <QCustom3DLabel>
+#include <QtGraphsWidgets/Q3DSurfaceWidgetItem>
+#include <QtGraphs/QCustom3DLabel>
+#include <QtQuickWidgets/QQuickWidget>
+
+#include <cstdint>
 
 #include "curvefit.h"
 #include "ui_aberrationinspector.h"
 #include "aberrationinspectorutils.h"
+#include "tiltcorrectionwidget.h"
 
 // The AberrationInspector class manages the Aberration Inspector dialog.
-// Settings are managed in a global way, rather than per Optical Train which would be overkill. The approach is the same as Focus
-// using loadSettings, connectSettings & syncSettings.
+// The inspector's own settings (tile selection, labels, CFZ, ...) are managed in a global way, rather than per Optical Train
+// which would be overkill. The approach is the same as Focus using loadSettings, connectSettings & syncSettings.
+// Exception: the embedded Tilt Correction Advisory (TiltCorrectionWidget) persists its plate settings PER optical train
+// (they genuinely differ per camera + tilt plate), keyed by the optical train id passed in via abInsData::opticalTrainID.
 //
 // Aberration Inspector uses focus position of different parts of the sensor to examine backfocus and tilt. A single Autofocus run can
 // be used as the basis for the analysis.
@@ -60,10 +66,6 @@
 //    Petzval surface.
 //
 
-#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
-using namespace QtDataVisualization;
-#endif
-
 namespace Ekos
 {
 
@@ -77,7 +79,7 @@ class AberrationInspector : public QDialog, public Ui::aberrationInspectorDialog
     public:
 
         typedef enum { TILES_ALL, TILES_OUTER_CORNERS, TILES_INNER_DIAMOND } TileSelection;
-        typedef struct
+        struct abInsData
         {
             int run;
             CurveFitting::CurveFit curveFit;
@@ -92,7 +94,10 @@ class AberrationInspector : public QDialog, public Ui::aberrationInspectorDialog
             double starUnits;
             double cfzSteps;
             bool isPositionBased;
-        } abInsData;
+            // Optical train id, so the Tilt Correction Advisory can persist its settings
+            // per train (0 = unknown → falls back to global settings).
+            uint32_t opticalTrainID = 0;
+        };
 
         /**
          * @brief create an AberrationInspector with the associated data
@@ -101,12 +106,12 @@ class AberrationInspector : public QDialog, public Ui::aberrationInspectorDialog
          * @param measures datapoints for each tile
          * @param weights datapoints for each tile
          */
-        AberrationInspector(const abInsData &data, const QVector<int> &positions, const QVector<QVector<double>> &measures,
-                            const QVector<QVector<double>> &weights, const QVector<QVector<int>> &numStars,
-                            const QVector<QPoint> &tileCenterOffset);
+        AberrationInspector(const abInsData &data, const QVector < int > &positions, const QVector < QVector<double >> &measures,
+                            const QVector < QVector < double>> &weights, const QVector<QVector < int >> &numStars,
+                            const QVector < QPoint > &tileCenterOffset);
         ~AberrationInspector();
 
-    private slots:
+    private Q_SLOTS:
         /**
          * @brief mouse moved into table event. Used to show sensor graphic widget
          * @param row
@@ -328,11 +333,11 @@ class AberrationInspector : public QDialog, public Ui::aberrationInspectorDialog
         void simTBTiltChanged(int value);
 
         abInsData m_data;
-        QVector<int> m_positions;
-        QVector<QVector<double>> m_measures;
-        QVector<QVector<double>> m_weights;
-        QVector<QVector<int>> m_numStars;
-        QVector<QPoint> m_tileOffsets;
+        QVector < int > m_positions;
+        QVector < QVector < double>> m_measures;
+        QVector < QVector < double>> m_weights;
+        QVector < QVector < int>> m_numStars;
+        QVector < QPoint > m_tileOffsets;
 
         // Which tiles to use
         bool m_useTile[NUM_TILES] = { false, false, false, false, false, false, false, false, false };
@@ -343,15 +348,15 @@ class AberrationInspector : public QDialog, public Ui::aberrationInspectorDialog
         int m_HighlightedRow { -1 };
 
         // Curve fitting
-        std::unique_ptr<CurveFitting> curveFitting;
-        QVector<int> m_minimum;
-        QVector<double> m_minMeasure;
-        QVector<bool> m_fit;
-        QVector<double> m_R2;
+        std::unique_ptr < CurveFitting > curveFitting;
+        QVector < int > m_minimum;
+        QVector < double > m_minMeasure;
+        QVector < bool > m_fit;
+        QVector < double > m_R2;
 
         // Analysis - the following members are in microns
         double m_backfocus = 0.0;
-        QVector<double> m_deltas;
+        QVector < double > m_deltas;
         double m_LRMicrons = 0.0;
         double m_TBMicrons = 0.0;
         double m_diagonalMicrons = 0.0;
@@ -374,8 +379,11 @@ class AberrationInspector : public QDialog, public Ui::aberrationInspectorDialog
         // Plot widget
         AberrationInspectorPlot *m_plot;
 
+        // Tilt Correction Advisory widget
+        TiltCorrectionWidget *m_tiltCorrection { nullptr };
+
         // Graphic
-        Q3DSurface *m_graphic = nullptr;
+        Q3DSurfaceWidgetItem *m_graphic = nullptr;
         QSurface3DSeries *m_sensor = nullptr;
         QSurface3DSeries *m_petzval = nullptr;
         QSurfaceDataProxy *m_sensorProxy = nullptr;

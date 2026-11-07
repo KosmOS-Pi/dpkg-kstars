@@ -29,7 +29,6 @@
 #include "fitscommon.h"
 #include <QDesktopServices>
 #include <QUrl>
-#include <QDialog>
 
 #include <KLocalizedString>
 
@@ -56,6 +55,9 @@ FITSTab::FITSTab(FITSViewer *parent) : QWidget(parent)
     {
         undoStack->push(command);
     });
+    // Setup the default stack filter for file choosers
+    const QStringList allPatterns = STACK_FITS_FILTER + STACK_XISF_FILTER;
+    m_StackLastFilter = QString("All (%1)").arg(allPatterns.join(' '));
 }
 
 FITSTab::~FITSTab()
@@ -116,7 +118,7 @@ bool FITSTab::setupView(FITSMode mode, FITSScale filter)
 {
     if (m_View.isNull())
     {
-        m_View.reset(new FITSView(nullptr, mode, filter));
+        m_View.reset(new FITSView(this, mode, filter));
         m_View->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
         QVBoxLayout *vlayout = new QVBoxLayout();
 
@@ -219,7 +221,7 @@ void FITSTab::loadFile(const QUrl &imageURL, FITSMode mode, FITSScale filter)
     // check if the address points to an appropriate address
     if (imageURL.isEmpty() || !imageURL.isValid() || !QFileInfo::exists(imageURL.toLocalFile()))
     {
-        emit failed(i18nc("File not found: %1", imageURL.toString().toLatin1()));
+        Q_EMIT failed(i18nc("File not found: %1", imageURL.toString().toLatin1()));
         return;
     }
 
@@ -230,7 +232,7 @@ void FITSTab::loadFile(const QUrl &imageURL, FITSMode mode, FITSScale filter)
         connect(m_View.get(), &FITSView::loaded, this, [&]()
         {
             processData();
-            emit loaded();
+            Q_EMIT loaded();
         });
 
         connect(m_View.get(), &FITSView::updated, this, &FITSTab::updated);
@@ -252,7 +254,7 @@ void FITSTab::initStack(const QString &dir, FITSMode mode, FITSScale filter)
     // check if the address points to an appropriate address
     if (dir.isEmpty() || !QFileInfo(dir).isDir())
     {
-        emit failed(i18nc("Invalid directory: %1", dir.toLatin1()));
+        Q_EMIT failed(i18nc("Invalid directory: %1", dir.toLatin1()));
         return;
     }
 
@@ -262,7 +264,7 @@ void FITSTab::initStack(const QString &dir, FITSMode mode, FITSScale filter)
         connect(m_View.get(), &FITSView::loaded, this, [&]()
         {
             processData();
-            emit loaded();
+            Q_EMIT loaded();
         });
 
         connect(m_View.get(), &FITSView::updated, this, &FITSTab::updated);
@@ -316,7 +318,17 @@ void FITSTab::processData()
         qCDebug(KSTARS_FITS) << "FITS HFR:" << imageData->getHFR();
     }
 
-    displayStats();
+    // If the selection rectangle is active, recalculate ROI statistics
+    // for the new image data and display ROI stats instead of full-image stats.
+    if (m_View->isSelectionRectShown())
+    {
+        QRect roiRect = m_View->getSelectionRegion();
+        if (roiRect.isValid())
+            imageData->makeRoiBuffer(roiRect);
+        displayStats(true);
+    }
+    else
+        displayStats();
 
     loadFITSHeader();
 
@@ -349,6 +361,26 @@ void FITSTab::processData()
     //        m_HistogramEditor->createNonLinearHistogram();
 
     stretchUI->generateHistogram();
+
+    // If the FITS header contains plate-solve hints, pre-populate the PlateSolve widget.
+    // SCALE keyword: pixel scale in arcseconds per pixel (double).
+    // RA keyword:    J2000 Right Ascension in degrees (double).
+    // DEC keyword:   J2000 Declination in degrees (double).
+    QVariant scaleVal;
+    if (imageData->getRecordValue("SCALE", scaleVal) && scaleVal.toDouble() > 0)
+    {
+        m_PlateSolve->setScale(scaleVal.toDouble());
+        m_PlateSolve->setScaleUnits(SSolver::ARCSEC_PER_PIX);
+        m_PlateSolve->setUseScale(true);
+    }
+
+    QVariant raVal, decVal;
+    if (imageData->getRecordValue("RA", raVal) && imageData->getRecordValue("DEC", decVal))
+    {
+        const SkyPoint point(dms(raVal.toDouble()), dms(decVal.toDouble()));
+        m_PlateSolve->setPosition(point);
+        m_PlateSolve->setUsePosition(true);
+    }
 }
 
 bool FITSTab::loadData(const QSharedPointer<FITSData> &data, FITSMode mode, FITSScale filter)
@@ -389,7 +421,7 @@ void FITSTab::modifyFITSState(bool clean, const QUrl &imageURL)
     else
         mDirty = true;
 
-    emit changeStatus(clean, imageURL);
+    Q_EMIT changeStatus(clean, imageURL);
 }
 
 bool FITSTab::saveImage(const QString &filename)
@@ -469,7 +501,7 @@ void FITSTab::statFITS()
         fitsSplitter->setSizes(QList<int>() << 200 << m_View->width() - 200);
     else
         fitsSplitter->setSizes(QList<int>() << 50 << 50);
-    displayStats();
+    displayStats(m_View->isSelectionRectShown());
 }
 
 void FITSTab::loadFITSHeader()
@@ -901,7 +933,7 @@ void FITSTab::setupCatObjTypeFilter()
 
 void FITSTab::initLiveStacking()
 {
-#if !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
+#if !defined (KSTARS_LITE)
     // Setup the memory monitor widget
     m_LiveStackingUI.MemMonitor->setUpdateInterval(1000);
     QString label = i18n("RAM");
@@ -918,15 +950,30 @@ void FITSTab::initLiveStacking()
     connect(m_LiveStackingUI.StackMultiCB1, &QToolButton::clicked, this, &FITSTab::toggleMultiC);
     connect(m_LiveStackingUI.StackMultiCB2, &QToolButton::clicked, this, &FITSTab::toggleMultiC);
     connect(m_LiveStackingUI.StackDirB, &QPushButton::clicked, this,
-            [this]() { selectLiveStack(m_LiveStackingUI.Stack, "Select Stack Directory"); });
+            [this]()
+    {
+        selectLiveStack(m_LiveStackingUI.Stack, "Select Stack Directory");
+    });
     connect(m_LiveStackingUI.RedDirB, &QPushButton::clicked, this,
-            [this]() { selectLiveStack(m_LiveStackingUI.Red, "Select Red Stack Directory"); });
+            [this]()
+    {
+        selectLiveStack(m_LiveStackingUI.Red, "Select Red Stack Directory");
+    });
     connect(m_LiveStackingUI.GreenDirB, &QPushButton::clicked, this,
-            [this]() { selectLiveStack(m_LiveStackingUI.Green, "Select Green Stack Directory"); });
+            [this]()
+    {
+        selectLiveStack(m_LiveStackingUI.Green, "Select Green Stack Directory");
+    });
     connect(m_LiveStackingUI.BlueDirB, &QPushButton::clicked, this,
-            [this]() { selectLiveStack(m_LiveStackingUI.Blue, "Select Blue Stack Directory"); });
+            [this]()
+    {
+        selectLiveStack(m_LiveStackingUI.Blue, "Select Blue Stack Directory");
+    });
     connect(m_LiveStackingUI.LumDirB, &QPushButton::clicked, this,
-            [this]() { selectLiveStack(m_LiveStackingUI.Lum, "Select Lum Stack Directory"); });
+            [this]()
+    {
+        selectLiveStack(m_LiveStackingUI.Lum, "Select Lum Stack Directory");
+    });
 
     connect(m_LiveStackingUI.Stack, &QLineEdit::textChanged, this, &FITSTab::stackDirChanged);
     connect(m_LiveStackingUI.Red, &QLineEdit::textChanged, this, &FITSTab::stackDirChanged);
@@ -944,37 +991,69 @@ void FITSTab::initLiveStacking()
         }
     });
 
+    connect(m_LiveStackingUI.WebcastB, &QPushButton::clicked, this, &FITSTab::launchLiveStackWebcast);
+
     connect(m_LiveStackingUI.StartB, &QPushButton::clicked, this, &FITSTab::liveStack);
     connect(m_LiveStackingUI.SaveB, &QPushButton::clicked, this, &FITSTab::saveSettings);
     connect(m_LiveStackingUI.ReprocessB, &QPushButton::clicked, this, &FITSTab::redoPostProcessing);
 
     connect(m_LiveStackingUI.CalcSNR, &QGroupBox::toggled, this, &FITSTab::calcSNRChanged);
     connect(m_LiveStackingUI.MasterDarkB, &QPushButton::clicked, this,
-            [this]() { selectLiveStackMaster(m_LiveStackingUI.MasterDark, "Select Master Dark"); });
+            [this]()
+    {
+        selectLiveStackMaster(m_LiveStackingUI.MasterDark, "Select Master Dark");
+    });
     connect(m_LiveStackingUI.MasterDarkRedB, &QPushButton::clicked, this,
-            [this]() { selectLiveStackMaster(m_LiveStackingUI.MasterDarkRed, "Select Master Dark (Red)"); });
+            [this]()
+    {
+        selectLiveStackMaster(m_LiveStackingUI.MasterDarkRed, "Select Master Dark (Red)");
+    });
     connect(m_LiveStackingUI.MasterDarkGreenB, &QPushButton::clicked, this,
-            [this]() { selectLiveStackMaster(m_LiveStackingUI.MasterDarkGreen, "Select Master Dark (Green)"); });
+            [this]()
+    {
+        selectLiveStackMaster(m_LiveStackingUI.MasterDarkGreen, "Select Master Dark (Green)");
+    });
     connect(m_LiveStackingUI.MasterDarkBlueB, &QPushButton::clicked, this,
-            [this]() { selectLiveStackMaster(m_LiveStackingUI.MasterDarkBlue, "Select Master Dark (Blue)"); });
+            [this]()
+    {
+        selectLiveStackMaster(m_LiveStackingUI.MasterDarkBlue, "Select Master Dark (Blue)");
+    });
     connect(m_LiveStackingUI.MasterDarkLumB, &QPushButton::clicked, this,
-            [this]() { selectLiveStackMaster(m_LiveStackingUI.MasterDarkLum, "Select Master Dark (Lum)"); });
+            [this]()
+    {
+        selectLiveStackMaster(m_LiveStackingUI.MasterDarkLum, "Select Master Dark (Lum)");
+    });
 
     connect(m_LiveStackingUI.MasterFlatB, &QPushButton::clicked, this,
-            [this]() { selectLiveStackMaster(m_LiveStackingUI.MasterFlat, "Select Master Flat"); });
+            [this]()
+    {
+        selectLiveStackMaster(m_LiveStackingUI.MasterFlat, "Select Master Flat");
+    });
     connect(m_LiveStackingUI.MasterFlatRedB, &QPushButton::clicked, this,
-            [this]() { selectLiveStackMaster(m_LiveStackingUI.MasterFlatRed, "Select Master Flat (Red)"); });
+            [this]()
+    {
+        selectLiveStackMaster(m_LiveStackingUI.MasterFlatRed, "Select Master Flat (Red)");
+    });
     connect(m_LiveStackingUI.MasterFlatGreenB, &QPushButton::clicked, this,
-            [this]() { selectLiveStackMaster(m_LiveStackingUI.MasterFlatGreen, "Select Master Flat (Green)"); });
+            [this]()
+    {
+        selectLiveStackMaster(m_LiveStackingUI.MasterFlatGreen, "Select Master Flat (Green)");
+    });
     connect(m_LiveStackingUI.MasterFlatBlueB, &QPushButton::clicked, this,
-            [this]() { selectLiveStackMaster(m_LiveStackingUI.MasterFlatBlue, "Select Master Flat (Blue)"); });
+            [this]()
+    {
+        selectLiveStackMaster(m_LiveStackingUI.MasterFlatBlue, "Select Master Flat (Blue)");
+    });
     connect(m_LiveStackingUI.MasterFlatLumB, &QPushButton::clicked, this,
-            [this]() { selectLiveStackMaster(m_LiveStackingUI.MasterFlatLum, "Select Master Flat (Lum)"); });
+            [this]()
+    {
+        selectLiveStackMaster(m_LiveStackingUI.MasterFlatLum, "Select Master Flat (Lum)");
+    });
 
     connect(m_LiveStackingUI.AlignMasterB, &QPushButton::clicked, this, &FITSTab::selectLiveStackAlignSub);
     connect(m_LiveStackingUI.PostProcGroupBox, &QGroupBox::toggled, this, &FITSTab::redoPostProcessing);
     connect(m_LiveStackingUI.StackingMethod, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-                                        &FITSTab::stackMethodChanged);
+            &FITSTab::stackMethodChanged);
 
     // Other connections used by Live Stacking
     connect(m_View.get(), &FITSView::plateSolveSub, this, &FITSTab::plateSolveSub);
@@ -983,7 +1062,12 @@ void FITSTab::initLiveStacking()
     connect(m_View.get(), &FITSView::stackUpdateStats, this, &FITSTab::stackUpdateStats);
     connect(m_View.get(), &FITSView::updateStackSNR, this, &FITSTab::updateStackSNR);
     connect(m_View.get(), &FITSView::resetStack, this, &FITSTab::resetStack);
-#endif // !KSTARS_LITE, HAVE_WCSLIB, HAVE_OPENCV
+
+    // Sync slider and associated spinbox bidirectionally
+    connect(m_LiveStackingUI.GradientAmt, &QSlider::valueChanged, m_LiveStackingUI.GradientSpin, &QSpinBox::setValue);
+    connect(m_LiveStackingUI.GradientSpin, QOverload<int>::of(&QSpinBox::valueChanged),
+            m_LiveStackingUI.GradientAmt, &QSlider::setValue);
+#endif // !KSTARS_LITE
 }
 
 void FITSTab::initSettings()
@@ -991,10 +1075,13 @@ void FITSTab::initSettings()
     m_LiveStackingUI.CalcSNR->setChecked(Options::fitsLSCalcSNR());
     m_LiveStackingUI.MasterDark->setText(Options::fitsLSMasterDark());
     m_LiveStackingUI.MasterFlat->setText(Options::fitsLSMasterFlat());
+    m_LiveStackingUI.HotPixels->setChecked(Options::fitsLSHotPixels());
+    m_LiveStackingUI.ColdPixels->setChecked(Options::fitsLSColdPixels());
     m_LiveStackingUI.AlignMethod->setCurrentIndex(Options::fitsLSAlignMethod());
     m_LiveStackingUI.NumInMem->setValue(Options::fitsLSNumInMem());
     m_LiveStackingUI.LSDownscale->setCurrentIndex(Options::fitsLSDownscale());
     m_LiveStackingUI.Weighting->setCurrentIndex(Options::fitsLSWeighting());
+    m_LiveStackingUI.Normalization->setCurrentIndex(Options::fitsLSNormalization());
     m_LiveStackingUI.StackingMethod->setCurrentIndex(Options::fitsLSStackingMethod());
     m_LiveStackingUI.LowSigma->setValue(Options::fitsLSLowSigma());
     m_LiveStackingUI.HighSigma->setValue(Options::fitsLSHighSigma());
@@ -1005,6 +1092,7 @@ void FITSTab::initSettings()
     m_LiveStackingUI.Sigma->setValue(Options::fitsLSSigma());
     m_LiveStackingUI.PSFUpdate->setValue(Options::fitsPSFUpdate());
     m_LiveStackingUI.PostProcGroupBox->setChecked(Options::fitsLSPostProc());
+    m_LiveStackingUI.GradientAmt->setValue(Options::fitsLSGradientAmt() * 100.0);
     m_LiveStackingUI.DeconvAmt->setValue(Options::fitsLSDeconvAmt());
     m_LiveStackingUI.PSFSigma->setValue(Options::fitsLSPSFSigma());
     m_LiveStackingUI.DenoiseAmt->setValue(Options::fitsLSDenoiseAmt());
@@ -1020,10 +1108,13 @@ void FITSTab::saveSettings()
     Options::setFitsLSCalcSNR(m_LiveStackingUI.CalcSNR->isChecked());
     Options::setFitsLSMasterDark(m_LiveStackingUI.MasterDark->text());
     Options::setFitsLSMasterFlat(m_LiveStackingUI.MasterFlat->text());
+    Options::setFitsLSHotPixels(m_LiveStackingUI.HotPixels->isChecked());
+    Options::setFitsLSColdPixels(m_LiveStackingUI.ColdPixels->isChecked());
     Options::setFitsLSAlignMethod(m_LiveStackingUI.AlignMethod->currentIndex());
     Options::setFitsLSNumInMem(m_LiveStackingUI.NumInMem->value());
     Options::setFitsLSDownscale(m_LiveStackingUI.LSDownscale->currentIndex());
     Options::setFitsLSWeighting(m_LiveStackingUI.Weighting->currentIndex());
+    Options::setFitsLSNormalization(m_LiveStackingUI.Normalization->currentIndex());
     Options::setFitsLSStackingMethod(m_LiveStackingUI.StackingMethod->currentIndex());
     Options::setFitsLSLowSigma(m_LiveStackingUI.LowSigma->value());
     Options::setFitsLSHighSigma(m_LiveStackingUI.HighSigma->value());
@@ -1035,6 +1126,7 @@ void FITSTab::saveSettings()
     Options::setFitsPSFUpdate(m_LiveStackingUI.PSFUpdate->value());
 
     Options::setFitsLSPostProc(m_LiveStackingUI.PostProcGroupBox->isChecked());
+    Options::setFitsLSGradientAmt(m_LiveStackingUI.GradientAmt->value() / 100.0);
     Options::setFitsLSDeconvAmt(m_LiveStackingUI.DeconvAmt->value());
     Options::setFitsLSPSFSigma(m_LiveStackingUI.PSFSigma->value());
     Options::setFitsLSDenoiseAmt(m_LiveStackingUI.DenoiseAmt->value());
@@ -1051,9 +1143,9 @@ void FITSTab::saveSettings()
     qCDebug(KSTARS_FITS) << "Live Stacker settings saved";
 }
 
-LiveStackData FITSTab::getAllSettings()
+StackData FITSTab::getAllSettings()
 {
-    LiveStackData data;
+    StackData data;
     data.calcSNR = m_LiveStackingUI.CalcSNR->isChecked();
     if (!m_StackMultiC)
     {
@@ -1072,12 +1164,15 @@ LiveStackData FITSTab::getAllSettings()
         data.masterFlat.push_back(m_LiveStackingUI.MasterFlatBlue->text());
         data.masterFlat.push_back(m_LiveStackingUI.MasterFlatLum->text());
     }
+    data.hotPixels = m_LiveStackingUI.HotPixels->isChecked();
+    data.coldPixels = m_LiveStackingUI.ColdPixels->isChecked();
     data.alignMaster = m_LiveStackingUI.AlignMaster->text();
-    data.alignMethod = static_cast<LiveStackAlignMethod>(m_LiveStackingUI.AlignMethod->currentIndex());
+    data.alignMethod = static_cast<StackAlignMethod>(m_LiveStackingUI.AlignMethod->currentIndex());
     data.numInMem = m_LiveStackingUI.NumInMem->value();
-    data.downscale = static_cast<LiveStackDownscale>(m_LiveStackingUI.LSDownscale->currentIndex());
-    data.weighting = static_cast<LiveStackFrameWeighting>(m_LiveStackingUI.Weighting->currentIndex());
-    data.stackingMethod = static_cast<LiveStackStackingMethod>(m_LiveStackingUI.StackingMethod->currentIndex());
+    data.downscale = static_cast<StackDownscale>(m_LiveStackingUI.LSDownscale->currentIndex());
+    data.weighting = static_cast<StackFrameWeighting>(m_LiveStackingUI.Weighting->currentIndex());
+    data.normalization = static_cast<StackNormalization>(m_LiveStackingUI.Normalization->currentIndex());
+    data.stackingMethod = static_cast<StackingMethod>(m_LiveStackingUI.StackingMethod->currentIndex());
     data.lowSigma = m_LiveStackingUI.LowSigma->value();
     data.highSigma = m_LiveStackingUI.HighSigma->value();
     data.windsorCutoff = m_LiveStackingUI.WinsorCutoff->value();
@@ -1090,10 +1185,11 @@ LiveStackData FITSTab::getAllSettings()
     return data;
 }
 
-LiveStackPPData FITSTab::getPPSettings()
+StackPPData FITSTab::getPPSettings()
 {
-    LiveStackPPData data;
+    StackPPData data;
     data.postProcess = m_LiveStackingUI.PostProcGroupBox->isChecked();
+    data.gradientAmt = m_LiveStackingUI.GradientAmt->value() / 100.0;
     data.deconvAmt = m_LiveStackingUI.DeconvAmt->value();
     data.PSFSigma = m_LiveStackingUI.PSFSigma->value();
     data.denoiseAmt = m_LiveStackingUI.DenoiseAmt->value();
@@ -1105,47 +1201,79 @@ LiveStackPPData FITSTab::getPPSettings()
 
 void FITSTab::stackMethodChanged(int index)
 {
-    switch (static_cast<LiveStackStackingMethod>(index))
+    switch (static_cast<StackingMethod>(index))
     {
-        case LiveStackStackingMethod::MEAN:
-            m_LiveStackingUI.LowSigma->hide(); m_LiveStackingUI.LowSigmaLabel->hide();
-            m_LiveStackingUI.HighSigma->hide(); m_LiveStackingUI.HighSigmaLabel->hide();
-            m_LiveStackingUI.WinsorCutoff->hide(); m_LiveStackingUI.WinsorCutoffLabel->hide();
-            m_LiveStackingUI.Iterations->hide(); m_LiveStackingUI.IterationsLabel->hide();
-            m_LiveStackingUI.Kappa->hide(); m_LiveStackingUI.KappaLabel->hide();
-            m_LiveStackingUI.Alpha->hide(); m_LiveStackingUI.AlphaLabel->hide();
-            m_LiveStackingUI.Sigma->hide(); m_LiveStackingUI.SigmaLabel->hide();
-            m_LiveStackingUI.PSFUpdate->hide(); m_LiveStackingUI.PSFUpdateLabel->hide();
+        case StackingMethod::MEAN:
+            m_LiveStackingUI.LowSigma->hide();
+            m_LiveStackingUI.LowSigmaLabel->hide();
+            m_LiveStackingUI.HighSigma->hide();
+            m_LiveStackingUI.HighSigmaLabel->hide();
+            m_LiveStackingUI.WinsorCutoff->hide();
+            m_LiveStackingUI.WinsorCutoffLabel->hide();
+            m_LiveStackingUI.Iterations->hide();
+            m_LiveStackingUI.IterationsLabel->hide();
+            m_LiveStackingUI.Kappa->hide();
+            m_LiveStackingUI.KappaLabel->hide();
+            m_LiveStackingUI.Alpha->hide();
+            m_LiveStackingUI.AlphaLabel->hide();
+            m_LiveStackingUI.Sigma->hide();
+            m_LiveStackingUI.SigmaLabel->hide();
+            m_LiveStackingUI.PSFUpdate->hide();
+            m_LiveStackingUI.PSFUpdateLabel->hide();
             break;
-        case LiveStackStackingMethod::SIGMA:
-            m_LiveStackingUI.LowSigma->show(); m_LiveStackingUI.LowSigmaLabel->show();
-            m_LiveStackingUI.HighSigma->show(); m_LiveStackingUI.HighSigmaLabel->show();
-            m_LiveStackingUI.WinsorCutoff->hide(); m_LiveStackingUI.WinsorCutoffLabel->hide();
-            m_LiveStackingUI.Iterations->hide(); m_LiveStackingUI.IterationsLabel->hide();
-            m_LiveStackingUI.Kappa->hide(); m_LiveStackingUI.KappaLabel->hide();
-            m_LiveStackingUI.Alpha->hide(); m_LiveStackingUI.AlphaLabel->hide();
-            m_LiveStackingUI.Sigma->hide(); m_LiveStackingUI.SigmaLabel->hide();
-            m_LiveStackingUI.PSFUpdate->hide(); m_LiveStackingUI.PSFUpdateLabel->hide();
+        case StackingMethod::SIGMA:
+            m_LiveStackingUI.LowSigma->show();
+            m_LiveStackingUI.LowSigmaLabel->show();
+            m_LiveStackingUI.HighSigma->show();
+            m_LiveStackingUI.HighSigmaLabel->show();
+            m_LiveStackingUI.WinsorCutoff->hide();
+            m_LiveStackingUI.WinsorCutoffLabel->hide();
+            m_LiveStackingUI.Iterations->hide();
+            m_LiveStackingUI.IterationsLabel->hide();
+            m_LiveStackingUI.Kappa->hide();
+            m_LiveStackingUI.KappaLabel->hide();
+            m_LiveStackingUI.Alpha->hide();
+            m_LiveStackingUI.AlphaLabel->hide();
+            m_LiveStackingUI.Sigma->hide();
+            m_LiveStackingUI.SigmaLabel->hide();
+            m_LiveStackingUI.PSFUpdate->hide();
+            m_LiveStackingUI.PSFUpdateLabel->hide();
             break;
-        case LiveStackStackingMethod::WINDSOR:
-            m_LiveStackingUI.LowSigma->show(); m_LiveStackingUI.LowSigmaLabel->show();
-            m_LiveStackingUI.HighSigma->show(); m_LiveStackingUI.HighSigmaLabel->show();
-            m_LiveStackingUI.WinsorCutoff->show(); m_LiveStackingUI.WinsorCutoffLabel->show();
-            m_LiveStackingUI.Iterations->hide(); m_LiveStackingUI.IterationsLabel->hide();
-            m_LiveStackingUI.Kappa->hide(); m_LiveStackingUI.KappaLabel->hide();
-            m_LiveStackingUI.Alpha->hide(); m_LiveStackingUI.AlphaLabel->hide();
-            m_LiveStackingUI.Sigma->hide(); m_LiveStackingUI.SigmaLabel->hide();
-            m_LiveStackingUI.PSFUpdate->hide(); m_LiveStackingUI.PSFUpdateLabel->hide();
+        case StackingMethod::WINDSOR:
+            m_LiveStackingUI.LowSigma->show();
+            m_LiveStackingUI.LowSigmaLabel->show();
+            m_LiveStackingUI.HighSigma->show();
+            m_LiveStackingUI.HighSigmaLabel->show();
+            m_LiveStackingUI.WinsorCutoff->show();
+            m_LiveStackingUI.WinsorCutoffLabel->show();
+            m_LiveStackingUI.Iterations->hide();
+            m_LiveStackingUI.IterationsLabel->hide();
+            m_LiveStackingUI.Kappa->hide();
+            m_LiveStackingUI.KappaLabel->hide();
+            m_LiveStackingUI.Alpha->hide();
+            m_LiveStackingUI.AlphaLabel->hide();
+            m_LiveStackingUI.Sigma->hide();
+            m_LiveStackingUI.SigmaLabel->hide();
+            m_LiveStackingUI.PSFUpdate->hide();
+            m_LiveStackingUI.PSFUpdateLabel->hide();
             break;
-        case LiveStackStackingMethod::IMAGEMM:
-            m_LiveStackingUI.LowSigma->hide(); m_LiveStackingUI.LowSigmaLabel->hide();
-            m_LiveStackingUI.HighSigma->hide(); m_LiveStackingUI.HighSigmaLabel->hide();
-            m_LiveStackingUI.WinsorCutoff->hide(); m_LiveStackingUI.WinsorCutoffLabel->hide();
-            m_LiveStackingUI.Iterations->show(); m_LiveStackingUI.IterationsLabel->show();
-            m_LiveStackingUI.Kappa->show(); m_LiveStackingUI.KappaLabel->show();
-            m_LiveStackingUI.Alpha->show(); m_LiveStackingUI.AlphaLabel->show();
-            m_LiveStackingUI.Sigma->show(); m_LiveStackingUI.SigmaLabel->show();
-            m_LiveStackingUI.PSFUpdate->show(); m_LiveStackingUI.PSFUpdateLabel->show();
+        case StackingMethod::IMAGEMM:
+            m_LiveStackingUI.LowSigma->hide();
+            m_LiveStackingUI.LowSigmaLabel->hide();
+            m_LiveStackingUI.HighSigma->hide();
+            m_LiveStackingUI.HighSigmaLabel->hide();
+            m_LiveStackingUI.WinsorCutoff->hide();
+            m_LiveStackingUI.WinsorCutoffLabel->hide();
+            m_LiveStackingUI.Iterations->show();
+            m_LiveStackingUI.IterationsLabel->show();
+            m_LiveStackingUI.Kappa->show();
+            m_LiveStackingUI.KappaLabel->show();
+            m_LiveStackingUI.Alpha->show();
+            m_LiveStackingUI.AlphaLabel->show();
+            m_LiveStackingUI.Sigma->show();
+            m_LiveStackingUI.SigmaLabel->show();
+            m_LiveStackingUI.PSFUpdate->show();
+            m_LiveStackingUI.PSFUpdateLabel->show();
             break;
         default:
             break;
@@ -1154,14 +1282,14 @@ void FITSTab::stackMethodChanged(int index)
 
 void FITSTab::redoPostProcessing()
 {
-#if !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
+#if !defined (KSTARS_LITE)
     if(m_View)
     {
         m_LiveStackingUI.PostProcGroupBox->setEnabled(false);
         viewer->restack(getUID());
         m_View->redoPostProcessStack(getPPSettings());
     }
-#endif // !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
+#endif // !defined (KSTARS_LITE)
 }
 
 void FITSTab::calcSNRChanged()
@@ -1175,6 +1303,22 @@ void FITSTab::launchLiveStackingHelp()
     const QUrl url("https://kstars-docs.kde.org/en/user_manual/fits-viewer-livestacker.html");
     if (!url.isEmpty())
         QDesktopServices::openUrl(url);
+}
+
+void FITSTab::launchLiveStackWebcast()
+{
+    // If the viewer already has a server/widget instance
+    LiveStackWebcast *webcast = viewer->getLiveStackWebcast();
+
+    if (webcast)
+    {
+        // Pass the webcast to FITSView
+        if (m_View)
+            m_View->setLiveStackWebcast(webcast);
+        webcast->show();
+        webcast->raise();
+        webcast->activateWindow();
+    }
 }
 
 void FITSTab::selectLiveStack(QLineEdit *targetEdit, const QString &title)
@@ -1298,11 +1442,21 @@ void FITSTab::stackDirChanged(const QString &text)
     m_LiveStackingUI.StartB->setEnabled(!cantStack);
 }
 
+QString FITSTab::getStackDialogFilters()
+{
+    QStringList allFilters = STACK_FITS_FILTER + STACK_XISF_FILTER;
+    QString allFilter = QString("All (%1)").arg(allFilters.join(' '));
+    QString FITSFilter = QString("FITS (%1)").arg(STACK_FITS_FILTER.join(' '));
+    QString XISFFilter = QString("XISF (%1)").arg(STACK_XISF_FILTER.join(' '));
+    QString filter = allFilter + ";;" + FITSFilter + ";;" + XISFFilter;
+    return allFilter + ";;" + FITSFilter + ";;" + XISFFilter;
+}
+
 void FITSTab::selectLiveStackAlignSub()
 {
-    QString selectedFilter;
     QString file = QFileDialog::getOpenFileName(this, i18nc("@title:window", "Select Alignment Sub"),
-                   m_CurrentStackDir, "FITS (*.fits *.fits.fz *.fit *.fts)", &selectedFilter);
+                   m_CurrentStackDir, getStackDialogFilters(), &m_StackLastFilter);
+
     if (!file.isNull())
     {
         QUrl sequenceURL = QUrl::fromLocalFile(file);
@@ -1314,9 +1468,8 @@ void FITSTab::selectLiveStackAlignSub()
 
 void FITSTab::selectLiveStackMaster(QLineEdit *targetEdit, const QString &title)
 {
-    QString selectedFilter;
     QString file = QFileDialog::getOpenFileName(this, i18nc("@title:window", "%1", title),
-                   m_CurrentStackDir, "FITS (*.fits *.fits.gz *.fit);;XISF (*.xisf)", &selectedFilter);
+                   m_CurrentStackDir, getStackDialogFilters(), &m_StackLastFilter);
     if (!file.isNull())
     {
         QUrl sequenceURL = QUrl::fromLocalFile(file);
@@ -1406,7 +1559,7 @@ bool FITSTab::saveFile()
     QUrl currentDir(Options::fitsDir());
     currentDir.setScheme("file");
 
-    if (currentURL.toLocalFile().startsWith(QLatin1String("/tmp/")) || currentURL.toLocalFile().contains("/Temp"))
+    if (currentURL.toLocalFile().startsWith(QDir::tempPath()))
         currentURL.clear();
 
     // If no changes made, return.
@@ -1458,7 +1611,7 @@ bool FITSTab::saveFile()
             return false;
         }
 
-        emit newStatus(i18n("File saved to %1", currentURL.url()), FITS_MESSAGE);
+        Q_EMIT newStatus(i18n("File saved to %1", currentURL.url()), FITS_MESSAGE);
         modifyFITSState();
         return true;
     }
@@ -1501,8 +1654,8 @@ void FITSTab::tabPositionUpdated()
 {
     undoStack->setActive(true);
     m_View->emitZoom();
-    emit newStatus(QString("%1x%2").arg(m_View->imageData()->width()).arg(m_View->imageData()->height()),
-                   FITS_RESOLUTION);
+    Q_EMIT newStatus(QString("%1x%2").arg(m_View->imageData()->width()).arg(m_View->imageData()->height()),
+                     FITS_RESOLUTION);
 }
 
 void FITSTab::setStretchValues(double shadows, double midtones, double highlights)
@@ -1587,37 +1740,45 @@ void FITSTab::liveStack()
         m_LiveStackingUI.SubsSNR->setText("0 / 0 / 0");
         m_LiveStackingUI.ImageSNR->setText("0");
         viewer->restack(getUID());
-        LiveStackData lsd = getAllSettings();
+        StackData lsd = getAllSettings();
         m_View->loadStack(m_liveStackDir, lsd);
 
+        LiveStackWebcast *LSWebcast = viewer->getLiveStackWebcast();
+        if (LSWebcast)
+            LSWebcast->setStackingActive(true, m_liveStackDir[0]);
+
         qCInfo(KSTARS_FITS).nospace()
-            << "Starting Live Stacker (" << (m_StackMultiC ? "Multi" : "Single") << " channel) on "
-            << " | Dir(s): " << m_liveStackDir.join(", ")
-            << " | Calc SNR: " << (lsd.calcSNR ? "On" : "Off")
-            << " | AlignMaster: " << (lsd.alignMaster.isEmpty() ? "None" : lsd.alignMaster)
-            << " | AlignMethod: " << LiveStackAlignMethodNames.value(lsd.alignMethod)
-            << " | MasterDark(s): " << (lsd.masterDark.isEmpty() ? "None" :
-                                                                QStringList::fromVector(lsd.masterDark).join(", "))
-            << " | MasterFlat(s): " << (lsd.masterFlat.isEmpty() ? "None" :
-                                                                QStringList::fromVector(lsd.masterFlat).join(", "))
-            << " | Downscale: " << LiveStackDownscaleNames.value(lsd.downscale)
-            << " | Weighting: " << LiveStackFrameWeightingNames.value(lsd.weighting)
-            << " | StackMethod: " << LiveStackStackingMethodNames.value(lsd.stackingMethod)
-            << " | Sigma(low/high): " << lsd.lowSigma << "/" << lsd.highSigma
-            << " | WindsorCutoff: " << lsd.windsorCutoff
-            << " | Iterations: " << lsd.iterations
-            << " | Kappa: " << lsd.kappa
-            << " | Alpha: " << lsd.alpha
-            << " | Sigma: " << lsd.sigma
-            << " | PSF Update: " << lsd.PSFUpdate
-            << " | NumInMem: " << lsd.numInMem
-            << " | PostProc: " << (lsd.postProcessing.postProcess ? "On" : "Off")
-            << " [Deconv=" << lsd.postProcessing.deconvAmt
-            << ", PSFSigma=" << lsd.postProcessing.PSFSigma
-            << ", Denoise=" << lsd.postProcessing.denoiseAmt
-            << ", Sharpen=" << lsd.postProcessing.sharpenAmt
-            << ", Kernel=" << lsd.postProcessing.sharpenKernal
-            << ", Sigma=" << lsd.postProcessing.sharpenSigma << "]";
+                << "Starting Live Stacker (" << (m_StackMultiC ? "Multi" : "Single") << " channel) on "
+                << " | Dir(s): " << m_liveStackDir.join(", ")
+                << " | Calc SNR: " << (lsd.calcSNR ? "On" : "Off")
+                << " | AlignMaster: " << (lsd.alignMaster.isEmpty() ? "None" : lsd.alignMaster)
+                << " | AlignMethod: " << StackAlignMethodNames.value(lsd.alignMethod)
+                << " | MasterDark(s): " << (lsd.masterDark.isEmpty() ? "None" :
+                                            QStringList::fromVector(lsd.masterDark).join(", "))
+                << " | MasterFlat(s): " << (lsd.masterFlat.isEmpty() ? "None" :
+                                            QStringList::fromVector(lsd.masterFlat).join(", "))
+                << " | Hot Pixels: " << (lsd.hotPixels ? "On" : "Off")
+                << " | Cold Pixels: " << (lsd.coldPixels ? "On" : "Off")
+                << " | Downscale: " << StackDownscaleNames.value(lsd.downscale)
+                << " | Weighting: " << StackFrameWeightingNames.value(lsd.weighting)
+                << " | Normalization: " << StackNormalizationNames.value(lsd.normalization)
+                << " | StackMethod: " << StackingMethodNames.value(lsd.stackingMethod)
+                << " | Sigma(low/high): " << lsd.lowSigma << "/" << lsd.highSigma
+                << " | WindsorCutoff: " << lsd.windsorCutoff
+                << " | Iterations: " << lsd.iterations
+                << " | Kappa: " << lsd.kappa
+                << " | Alpha: " << lsd.alpha
+                << " | Sigma: " << lsd.sigma
+                << " | PSF Update: " << lsd.PSFUpdate
+                << " | NumInMem: " << lsd.numInMem
+                << " | PostProc: " << (lsd.postProcessing.postProcess ? "On" : "Off")
+                << " [Gradient=" << lsd.postProcessing.gradientAmt
+                << ", Deconv=" << lsd.postProcessing.deconvAmt
+                << ", PSFSigma=" << lsd.postProcessing.PSFSigma
+                << ", Denoise=" << lsd.postProcessing.denoiseAmt
+                << ", Sharpen=" << lsd.postProcessing.sharpenAmt
+                << ", Kernel=" << lsd.postProcessing.sharpenKernal
+                << ", Sigma=" << lsd.postProcessing.sharpenSigma << "]";
     }
     else if (text == TEXT_STOP.toString())
     {
@@ -1625,6 +1786,10 @@ void FITSTab::liveStack()
         m_LiveStackingUI.StartB->setEnabled(false);
         m_LiveStackingUI.PostProcGroupBox->setEnabled(false);
         m_View->cancelStack();
+
+        LiveStackWebcast *LSWebcast = viewer->getLiveStackWebcast();
+        if (LSWebcast)
+            LSWebcast->setStackingActive(false, m_liveStackDir[0]);
         qCInfo(KSTARS_FITS).nospace() << "Stopping Live Stacker";
     }
 }
@@ -1633,9 +1798,9 @@ void FITSTab::liveStack()
 // Also, we assume that once the first sub is solved subsequent subs can be solved on just the same index and HEALPix
 // This significantly speeds up plate solving but if that solve fails... we widen the criteria and try again
 // before completely giving up on the sub
-#if !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
+#if !defined (KSTARS_LITE)
 void FITSTab::plateSolveSub(const double ra, const double dec, const double pixScale, const int index,
-                            const int healpix, const LiveStackFrameWeighting &weighting)
+                            const int healpix, const StackFrameWeighting &weighting)
 {
     connect(m_PlateSolve.data(), &PlateSolve::subExtractorSuccess, this, [this, ra, dec, pixScale, index, healpix]
             (double medianHFR, int numStars)
@@ -1693,9 +1858,9 @@ void FITSTab::plateSolveSub(const double ra, const double dec, const double pixS
 
     SSolver::ProcessType solveType;
 
-    if (weighting == LiveStackFrameWeighting::HFR)
+    if (weighting == StackFrameWeighting::HFR)
         solveType = SSolver::EXTRACT_WITH_HFR;
-    else if (weighting == LiveStackFrameWeighting::NUM_STARS)
+    else if (weighting == StackFrameWeighting::NUM_STARS)
         solveType = SSolver::EXTRACT;
     else
         solveType = SSolver::SOLVE;
@@ -1703,7 +1868,7 @@ void FITSTab::plateSolveSub(const double ra, const double dec, const double pixS
     m_StackExtendedPlateSolve = (index == -1);
     m_PlateSolve->plateSolveSub(m_View->imageData(), ra, dec, pixScale, index, healpix, solveType);
 }
-#endif // !KSTARS_LITE, HAVE_WCSLIB, HAVE_OPENCV
+#endif // !KSTARS_LITE
 
 void FITSTab::stackInProgress()
 {
@@ -1770,4 +1935,77 @@ void FITSTab::resetStack(const bool cancelled)
         m_LiveStackingUI.StartB->setEnabled(true);
         m_LiveStackingUI.PostProcGroupBox->setEnabled(true);
     }
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////
+///
+///////////////////////////////////////////////////////////////////////////////////////////
+void FITSTab::startProgrammatically(const QString &dir, const StackData &params)
+{
+    // Update the stacking directory field in the GUI so it is visible to the user
+    m_LiveStackingUI.Stack->setText(dir);
+    m_liveStackDir.clear();
+    m_liveStackDir.push_back(dir);
+    m_StackDefTabName = dir;
+
+    // Sync ALL programmatic params back to the UI so that:
+    // (a) the user can see the active settings (e.g. downscale=3 → "4x4" in the combo), and
+    // (b) getAllSettings() (called by redoPostProcessing and the manual Start button)
+    //     returns the correct values rather than stale / empty Options-loaded defaults.
+
+    // Calibration frames
+    if (!params.masterDark.isEmpty())
+        m_LiveStackingUI.MasterDark->setText(params.masterDark.first());
+    if (!params.masterFlat.isEmpty())
+        m_LiveStackingUI.MasterFlat->setText(params.masterFlat.first());
+
+    // General / stacking settings
+    m_LiveStackingUI.CalcSNR->setChecked(params.calcSNR);
+    m_LiveStackingUI.LSDownscale->setCurrentIndex(static_cast<int>(params.downscale));
+    m_LiveStackingUI.NumInMem->setValue(params.numInMem);
+    m_LiveStackingUI.Weighting->setCurrentIndex(static_cast<int>(params.weighting));
+    m_LiveStackingUI.AlignMethod->setCurrentIndex(static_cast<int>(params.alignMethod));
+    m_LiveStackingUI.StackingMethod->setCurrentIndex(static_cast<int>(params.stackingMethod));
+    m_LiveStackingUI.LowSigma->setValue(params.lowSigma);
+    m_LiveStackingUI.HighSigma->setValue(params.highSigma);
+
+    // Post-processing
+    m_LiveStackingUI.PostProcGroupBox->setChecked(params.postProcessing.postProcess);
+    m_LiveStackingUI.SharpenAmt->setValue(params.postProcessing.sharpenAmt);
+    m_LiveStackingUI.DenoiseAmt->setValue(params.postProcessing.denoiseAmt);
+    m_LiveStackingUI.DeconvAmt->setValue(params.postProcessing.deconvAmt);
+
+    m_StackStarted   = true;
+    m_StackCancelled = false;
+
+    // Flip the Start/Stop button into "running" state
+    m_LiveStackingUI.StartB->setText(TEXT_STOP.toString());
+    m_LiveStackingUI.StartB->setEnabled(true);
+    m_LiveStackingUI.PostProcGroupBox->setEnabled(false);
+
+    // Reset per-session counters and stat displays
+    m_StackSubsTotal     = 0;
+    m_StackSubsProcessed = 0;
+    m_StackSubsFailed    = 0;
+    m_LiveStackingUI.SubsProcessed->setText("0 / 0 / 0");
+    m_LiveStackingUI.SubsSNR->setText("0 / 0 / 0");
+    m_LiveStackingUI.ImageSNR->setText("0");
+
+    // Notify the viewer so its status bar shows "Stacking..."
+    if (viewer)
+        viewer->restack(getUID());
+
+    // Start the actual stacking pipeline
+    m_View->loadStack(m_liveStackDir, params);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////
+///
+///////////////////////////////////////////////////////////////////////////////////////////
+void FITSTab::stopProgrammatically()
+{
+    m_LiveStackingUI.StartB->setText(TEXT_STOPPING.toString());
+    m_LiveStackingUI.StartB->setEnabled(false);
+    m_LiveStackingUI.PostProcGroupBox->setEnabled(false);
+    m_View->cancelStack();
 }

@@ -18,14 +18,79 @@
 #include "test_ekos_simulator.h"
 #include "ekos/mount/mount.h"
 
+#include <QLineEdit>
+#include <QMetaObject>
+
+namespace
+{
+bool g_mountTestDisabled = false;
+QString g_mountTestDisabledReason;
+
+QAbstractButton *asButton(QObject *object)
+{
+    return qobject_cast<QAbstractButton *>(object);
+}
+
+QLineEdit *asLineEdit(QObject *object)
+{
+    return qobject_cast<QLineEdit *>(object);
+}
+
+void clickControl(QObject *object)
+{
+    if (auto button = asButton(object))
+        QTest::mouseClick(button, Qt::LeftButton);
+    else
+        object->setProperty("checked", true);
+    QTest::qWait(20);
+}
+
+void clickButton(QObject *object)
+{
+    if (auto button = asButton(object))
+        QTest::mouseClick(button, Qt::LeftButton);
+    else
+        QMetaObject::invokeMethod(object, "click", Qt::DirectConnection);
+    QTest::qWait(20);
+}
+
+void setLineEditText(QObject *object, const QString &value)
+{
+    if (auto lineEdit = asLineEdit(object))
+    {
+        lineEdit->setText(value);
+        QMetaObject::invokeMethod(lineEdit, "editingFinished", Qt::DirectConnection);
+    }
+    else
+    {
+        object->setProperty("text", value);
+    }
+    QTest::qWait(20);
+}
+}
+
+#define SKIP_IF_MOUNT_TEST_DISABLED() \
+    do \
+    { \
+        if (g_mountTestDisabled) \
+            QSKIP(qPrintable(g_mountTestDisabledReason)); \
+    } while (false)
+
 TestEkosMount::TestEkosMount(QObject *parent) : QObject(parent)
 {
 }
 
 void TestEkosMount::initTestCase()
 {
-    if (!qgetenv("CI").isEmpty())
-        QSKIP("Skipping mount control test until QML/GL mixed window issue is resolved under EGLFS.");
+    if (qEnvironmentVariableIsSet("CI") || !kstarsTestRequiresActiveWindow())
+    {
+        g_mountTestDisabled = true;
+        g_mountTestDisabledReason = qEnvironmentVariableIsSet("CI")
+                                    ? QStringLiteral("Mount control tests are skipped in CI because the active-window/GL setup is not reliable there.")
+                                    : QStringLiteral("Mount control tests require an active window and cannot run headless/offscreen.");
+        QWARN(qPrintable(g_mountTestDisabledReason));
+        return;
+    }
 
     KVERIFY_EKOS_IS_HIDDEN();
     KTRY_OPEN_EKOS();
@@ -48,25 +113,39 @@ void TestEkosMount::initTestCase()
     KTRY_MOUNT_CLICK(mountToolBoxB);
 
     // Get Mount Control window object
-    QWindow *mountControl = nullptr;
-    for (QWindow *window : qApp->topLevelWindows())
+    auto findMountControl = []() -> QWidget *
     {
-        if (window->title() != "Mount Control")
-            mountControl = nullptr;
-        else
+        for (QWidget *widget : QApplication::topLevelWidgets())
         {
-            mountControl = window;
-            break;
+            if (!widget)
+                continue;
+            const QString title = widget->windowTitle();
+            if (widget->objectName() == QStringLiteral("MountControlPanel") ||
+                    title == QStringLiteral("Mount Control Panel") ||
+                    title == QStringLiteral("Mount Control"))
+            {
+                return widget;
+            }
         }
-    }
-    QVERIFY(mountControl != nullptr);
+        return nullptr;
+    };
+
+    QTRY_VERIFY_WITH_TIMEOUT((mountControl = findMountControl()) != nullptr, 5000);
     QTRY_VERIFY_WITH_TIMEOUT(mountControl->isVisible(), 1000);
 
     // get access to Mount Control widgets
 
-    raLabel = mountControl->findChild<QObject*>("targetRALabelObject");
+    auto findObject = [&](const char *primary, const char *fallback) -> QObject *
+    {
+        QObject *object = mountControl->findChild<QObject*>(primary);
+        if (!object && fallback)
+            object = mountControl->findChild<QObject * >(fallback);
+        return object;
+    };
+
+    raLabel = findObject("targetRALabel", "targetRALabelObject");
     QVERIFY(raLabel != nullptr);
-    deLabel = mountControl->findChild<QObject*>("targetDELabelObject");
+    deLabel = findObject("targetDECLabel", "targetDELabelObject");
     QVERIFY(deLabel != nullptr);
 
     coordRaDe = mountControl->findChild<QObject*>("equatorialCheckObject");
@@ -102,6 +181,9 @@ void TestEkosMount::initTestCase()
 
 void TestEkosMount::cleanupTestCase()
 {
+    if (g_mountTestDisabled)
+        return;
+
     KTRY_EKOS_STOP_SIMULATORS();
     KTRY_CLOSE_EKOS();
     KVERIFY_EKOS_IS_HIDDEN();
@@ -120,6 +202,7 @@ void TestEkosMount::testMountCtrlCoordLabels()
 #if QT_VERSION < 0x050900
     QSKIP("Skipping fixture-based test on old QT version.");
 #else
+    SKIP_IF_MOUNT_TEST_DISABLED();
     // Test proper setting of input coord label widget according to
     // type radio button selection
 
@@ -161,6 +244,7 @@ void TestEkosMount::testMountCtrlCoordLabels()
 
 void TestEkosMount::testMountCtrlCoordConversion()
 {
+    SKIP_IF_MOUNT_TEST_DISABLED();
     //  Test coord calculator with cyclic transform chain driven by
     //  cyclic changes of selection of coord type radiobutton
 
@@ -182,73 +266,74 @@ void TestEkosMount::testMountCtrlCoordConversion()
                 KStars::Instance()->data()->clock()->setUTC(JD);
 
         // set coord input text boxes to random coord
-        coordRaDe->setProperty("checked", true);
-        raText->setProperty("text", QVariant(RA.toHMSString()));
-        deText->setProperty("text", QVariant(Dec.toDMSString()));
+        clickControl(coordRaDe);
+        setLineEditText(raText, RA.toHMSString());
+        setLineEditText(deText, Dec.toDMSString());
 
         // forward chain RA/Dec -> Az/Alt -> HA/Dec -> RA/Dec
 
         // RA/Dec -> Az/Alt
         QVariant RAText = raText->property("text");
-        QVariant DEText = raText->property("text");
-        coordAzAl->setProperty("checked", true);
+        QVariant DEText = deText->property("text");
+        clickControl(coordAzAl);
         QTest::qWait(20);
         QTRY_VERIFY_WITH_TIMEOUT(RAText != raText->property("text"), 1000);
         QTRY_VERIFY_WITH_TIMEOUT(DEText != deText->property("text"), 1000);
 
         // Az/Alt -> HA/Dec
         RAText = raText->property("text");
-        DEText = raText->property("text");
-        coordHaDe->setProperty("checked", true);
+        DEText = deText->property("text");
+        clickControl(coordHaDe);
         QTest::qWait(20);
         QTRY_VERIFY_WITH_TIMEOUT(RAText != raText->property("text"), 1000);
         QTRY_VERIFY_WITH_TIMEOUT(DEText != deText->property("text"), 1000);
 
         // HA/Dec -> RA/Dec
-        coordRaDe->setProperty("checked", true);
+        clickControl(coordRaDe);
         QTest::qWait(20);
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(RA.Hours() -  dms::fromString(raText->property("text").toString(),
-                                      false).Hours()) < hourPrecision, 1000);
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(Dec.Degrees() -  dms::fromString(deText->property("text").toString(),
-                                      true).Degrees()) < degreePrecision, 1000);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(RA.Hours() -  dms::fromString(raText->property("text").toString(),
+                                          false).Hours()) < hourPrecision, 1000);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(Dec.Degrees() -  dms::fromString(deText->property("text").toString(),
+                                          true).Degrees()) < degreePrecision, 1000);
 
         // backward chain RA/Dec -> HA/Dec -> Az/Alt -> RA/Dec
 
         // RA/Dec -> HA/Dec
         RAText = raText->property("text");
-        DEText = raText->property("text");
-        coordHaDe->setProperty("checked", true);
+        DEText = deText->property("text");
+        clickControl(coordHaDe);
         QTest::qWait(20);
         QTRY_VERIFY_WITH_TIMEOUT(RAText != raText->property("text"), 1000);
         QTRY_VERIFY_WITH_TIMEOUT(DEText != deText->property("text"), 1000);
 
         // HA/Dec -> Az/Alt
         RAText = raText->property("text");
-        DEText = raText->property("text");
-        coordAzAl->setProperty("checked", true);
+        DEText = deText->property("text");
+        clickControl(coordAzAl);
         QTest::qWait(20);
         QTRY_VERIFY_WITH_TIMEOUT(RAText != raText->property("text"), 1000);
         QTRY_VERIFY_WITH_TIMEOUT(DEText != deText->property("text"), 1000);
 
         // Az/Alt -> RA/Dec
         RAText = raText->property("text");
-        DEText = raText->property("text");
-        coordRaDe->setProperty("checked", true);
+        DEText = deText->property("text");
+        clickControl(coordRaDe);
         QTest::qWait(20);
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(RA.Hours() -  dms::fromString(raText->property("text").toString(),
-                                      false).Hours()) < hourPrecision, 1000);
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(Dec.Degrees() -  dms::fromString(deText->property("text").toString(),
-                                      true).Degrees()) < degreePrecision, 1000);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(RA.Hours() -  dms::fromString(raText->property("text").toString(),
+                                          false).Hours()) < hourPrecision, 1000);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(Dec.Degrees() -  dms::fromString(deText->property("text").toString(),
+                                          true).Degrees()) < degreePrecision, 1000);
     }
 }
 
 void TestEkosMount::testMountCtrlGoto()
 {
+    SKIP_IF_MOUNT_TEST_DISABLED();
     int i;
 
     // montecarlo test of GOTO with RA/Dec coordinate
     srand(1);
-    coordRaDe->setProperty("checked", true);
+    clickControl(coordRaDe);
     for (i = 0; i < 3; i++)
     {
         // random coordinates above horizon
@@ -272,25 +357,23 @@ void TestEkosMount::testMountCtrlGoto()
         // set coord input text boxes to random coord
         QTest::qWait(20);
         QVariant RAText = raText->property("text");
-        QVariant DEText = raText->property("text");
-        raText->setProperty("text", QVariant(RA.toHMSString()));
-        deText->setProperty("text", QVariant(Dec.toDMSString()));
+        QVariant DEText = deText->property("text");
+        setLineEditText(raText, RA.toHMSString());
+        setLineEditText(deText, Dec.toDMSString());
         QTRY_VERIFY_WITH_TIMEOUT(RAText != raText->property("text"), 1000);
         QTRY_VERIFY_WITH_TIMEOUT(DEText != deText->property("text"), 1000);
 
         // check GOTO RA/Dec
-        dms ra = dms::fromString(raText->property("text").toString(), false);
-        auto de = dms::fromString(deText->property("text").toString(), true);
-        ekos->mountModule()->slew(ra.Hours(), de.Degrees());
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(RA.Hours() -  dms::fromString(raValue->property("text").toString(),
-                                      false).Hours()) < hourPrecision, 30000);
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(Dec.Degrees() -  dms::fromString(deValue->property("text").toString(),
-                                      true).Degrees()) < degreePrecision, 30000);
+        clickButton(gotoButton);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(RA.Hours() -  dms::fromString(raValue->property("text").toString(),
+                                          false).Hours()) < hourPrecision, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(Dec.Degrees() -  dms::fromString(deValue->property("text").toString(),
+                                          true).Degrees()) < degreePrecision, 30000);
     }
 
     // montecarlo test of GOTO with Az/alt coordinate
     srand(1);
-    coordAzAl->setProperty("checked", true);
+    clickControl(coordAzAl);
     for (i = 0; i < 3; i++)
     {
         // random coordinates above horizon
@@ -299,22 +382,20 @@ void TestEkosMount::testMountCtrlGoto()
 
         // set coord input text boxes to random coord
         QTest::qWait(20);
-        raText->setProperty("text", QVariant(Az.toDMSString()));
-        deText->setProperty("text", QVariant(Alt.toDMSString()));
+        setLineEditText(raText, Alt.toDMSString());
+        setLineEditText(deText, Az.toDMSString());
 
         // check GOTO Az/Alt
-        dms ra = dms::fromString(raText->property("text").toString(), false);
-        auto de = dms::fromString(deText->property("text").toString(), true);
-        ekos->mountModule()->slew(ra.Hours(), de.Degrees());
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(Az.Degrees() -  dms::fromString(azValue->property("text").toString(),
-                                      true).Degrees()) < degreePrecision * 120.0, 30000);
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(Alt.Degrees() -  dms::fromString(altValue->property("text").toString(),
-                                      true).Degrees()) < degreePrecision * 120.0, 30000);
+        clickButton(gotoButton);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(Az.Degrees() -  dms::fromString(azValue->property("text").toString(),
+                                          true).Degrees()) < degreePrecision * 120.0, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(Alt.Degrees() -  dms::fromString(altValue->property("text").toString(),
+                                          true).Degrees()) < degreePrecision * 120.0, 30000);
     }
 
     // montecarlo test of GOTO with HA/Dec coordinate
     srand(1);
-    coordHaDe->setProperty("checked", true);
+    clickControl(coordHaDe);
     for (i = 0; i < 3; i++)
     {
         // random coordinates above horizon
@@ -334,36 +415,35 @@ void TestEkosMount::testMountCtrlGoto()
         // set coord input text boxes to random coord
         QTest::qWait(20);
         QVariant RAText = raText->property("text");
-        QVariant DEText = raText->property("text");
+        QVariant DEText = deText->property("text");
         QChar sgn('+');
         if (HA.Hours() > 12.0)
         {
             HA.setH(24.0 - HA.Hours());
             sgn = '-';
         }
-        raText->setProperty("text", QString("%1%2").arg(sgn).arg(HA.toHMSString()));
-        deText->setProperty("text", QVariant(Dec.toDMSString()));
+        setLineEditText(raText, QString("%1%2").arg(sgn).arg(HA.toHMSString()));
+        setLineEditText(deText, Dec.toDMSString());
         QTRY_VERIFY_WITH_TIMEOUT(RAText != raText->property("text"), 1000);
         QTRY_VERIFY_WITH_TIMEOUT(DEText != deText->property("text"), 1000);
 
         // check GOTO RA/Dec
-        dms ra = dms::fromString(raText->property("text").toString(), false);
-        auto de = dms::fromString(deText->property("text").toString(), true);
-        ekos->mountModule()->slew(ra.Hours(), de.Degrees());
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(HA.Hours() -  dms::fromString(haValue->property("text").toString(),
-                                      false).Hours()) < hourPrecision * 120, 30000);
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(Dec.Degrees() -  dms::fromString(deValue->property("text").toString(),
-                                      true).Degrees()) < degreePrecision, 30000);
+        clickButton(gotoButton);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(HA.Hours() -  dms::fromString(haValue->property("text").toString(),
+                                          false).Hours()) < hourPrecision * 120, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(Dec.Degrees() -  dms::fromString(deValue->property("text").toString(),
+                                          true).Degrees()) < degreePrecision, 30000);
     }
 }
 
 void TestEkosMount::testMountCtrlSync()
 {
+    SKIP_IF_MOUNT_TEST_DISABLED();
     int i;
 
     // montecarlo test of SYNC with RA/Dec coordinate
     srand(1);
-    coordRaDe->setProperty("checked", true);
+    clickControl(coordRaDe);
     for (i = 0; i < 3; i++)
     {
         // random coordinates above horizon
@@ -387,49 +467,46 @@ void TestEkosMount::testMountCtrlSync()
         // set coord input text boxes to random coord
         QTest::qWait(20);
         QVariant RAText = raText->property("text");
-        QVariant DEText = raText->property("text");
-        raText->setProperty("text", QVariant(RA.toHMSString()));
-        deText->setProperty("text", QVariant(Dec.toDMSString()));
+        QVariant DEText = deText->property("text");
+        setLineEditText(raText, RA.toHMSString());
+        setLineEditText(deText, Dec.toDMSString());
         QTRY_VERIFY_WITH_TIMEOUT(RAText != raText->property("text"), 1000);
         QTRY_VERIFY_WITH_TIMEOUT(DEText != deText->property("text"), 1000);
 
         // check SYNC RA/Dec
-        dms ra = dms::fromString(raText->property("text").toString(), false);
-        auto de = dms::fromString(deText->property("text").toString(), true);
-        ekos->mountModule()->sync(ra.Hours(), de.Degrees());
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(RA.Hours() -  dms::fromString(raValue->property("text").toString(),
-                                      false).Hours()) < hourPrecision, 30000);
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(Dec.Degrees() -  dms::fromString(deValue->property("text").toString(),
-                                      true).Degrees()) < degreePrecision, 30000);
+        clickButton(syncButton);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(RA.Hours() -  dms::fromString(raValue->property("text").toString(),
+                                          false).Hours()) < hourPrecision, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(Dec.Degrees() -  dms::fromString(deValue->property("text").toString(),
+                                          true).Degrees()) < degreePrecision, 30000);
     }
 
     // montecarlo test of SYNC with Az/alt coordinate
     srand(1);
-    coordAzAl->setProperty("checked", true);
+    clickControl(coordAzAl);
     for (i = 0; i < 3; i++)
     {
         // random coordinates above horizon
         dms Az(rand() * 359.999999999 / RAND_MAX);
         dms Alt(rand() * 89.0 / RAND_MAX + 1.0);
+        KTELL("Using Alt = " + Alt.toDMSString() + " Az = " + Az.toDMSString());
 
         // set coord input text boxes to random coord
         QTest::qWait(20);
-        raText->setProperty("text", QVariant(Az.toDMSString()));
-        deText->setProperty("text", QVariant(Alt.toDMSString()));
+        setLineEditText(raText, Alt.toDMSString());
+        setLineEditText(deText, Az.toDMSString());
 
         // check SYNC Az/Alt
-        dms ra = dms::fromString(raText->property("text").toString(), false);
-        auto de = dms::fromString(deText->property("text").toString(), true);
-        ekos->mountModule()->sync(ra.Hours(), de.Degrees());
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(Az.Degrees() -  dms::fromString(azValue->property("text").toString(),
-                                      true).Degrees()) < degreePrecision * 20, 20000);
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(Alt.Degrees() -  dms::fromString(altValue->property("text").toString(),
-                                      true).Degrees()) < degreePrecision * 20, 20000);
+        clickButton(syncButton);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(Az.Degrees() -  dms::fromString(azValue->property("text").toString(),
+                                          true).Degrees()) < degreePrecision * 20, 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(Alt.Degrees() -  dms::fromString(altValue->property("text").toString(),
+                                          true).Degrees()) < degreePrecision * 20, 20000);
     }
 
     // montecarlo test of SYNC with HA/Dec coordinate
     srand(1);
-    coordHaDe->setProperty("checked", true);
+    clickControl(coordHaDe);
     for (i = 0; i < 3; i++)
     {
         // random coordinates above horizon
@@ -449,26 +526,24 @@ void TestEkosMount::testMountCtrlSync()
         // set coord input text boxes to random coord
         QTest::qWait(20);
         QVariant RAText = raText->property("text");
-        QVariant DEText = raText->property("text");
+        QVariant DEText = deText->property("text");
         QChar sgn('+');
         if (HA.Hours() > 12.0)
         {
             HA.setH(24.0 - HA.Hours());
             sgn = '-';
         }
-        raText->setProperty("text", QString("%1%2").arg(sgn).arg(HA.toHMSString()));
-        deText->setProperty("text", QVariant(Dec.toDMSString()));
+        setLineEditText(raText, QString("%1%2").arg(sgn).arg(HA.toHMSString()));
+        setLineEditText(deText, Dec.toDMSString());
         QTRY_VERIFY_WITH_TIMEOUT(RAText != raText->property("text"), 1000);
         QTRY_VERIFY_WITH_TIMEOUT(DEText != deText->property("text"), 1000);
 
         // check SYNC RA/Dec
-        dms ra = dms::fromString(raText->property("text").toString(), false);
-        auto de = dms::fromString(deText->property("text").toString(), true);
-        ekos->mountModule()->sync(ra.Hours(), de.Degrees());
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(HA.Hours() -  dms::fromString(haValue->property("text").toString(),
-                                      false).Hours()) < hourPrecision * 2, 30000);
-        QTRY_VERIFY_WITH_TIMEOUT(fabs(Dec.Degrees() -  dms::fromString(deValue->property("text").toString(),
-                                      true).Degrees()) < degreePrecision, 30000);
+        clickButton(syncButton);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(HA.Hours() -  dms::fromString(haValue->property("text").toString(),
+                                          false).Hours()) < hourPrecision * 2, 30000);
+        QTRY_VERIFY_WITH_TIMEOUT(std::abs(Dec.Degrees() -  dms::fromString(deValue->property("text").toString(),
+                                          true).Degrees()) < degreePrecision, 30000);
     }
 
     // close Mount Control

@@ -174,7 +174,7 @@ class FITSTab : public QWidget
         void setPreviewText(const QString &value);
         bool shouldComputeHFR() const;
 
-    public slots:
+    public Q_SLOTS:
         void modifyFITSState(bool clean = true, const QUrl &imageURL = QUrl());
         void ZoomIn();
         void ZoomOut();
@@ -182,6 +182,18 @@ class FITSTab : public QWidget
         void displayStats(bool roi = false);
         void extractImage();
         void liveStack();
+
+        /**
+         * @brief Start live stacking programmatically, bypassing the UI input fields.
+         * Updates the GUI (directory field, Start/Stop button, stats) to reflect the
+         * running state and then starts the stacking pipeline with the given parameters.
+         */
+        void startProgrammatically(const QString &dir, const StackData &params);
+
+        /**
+         * @brief Stop live stacking programmatically, updating the GUI button state.
+         */
+        void stopProgrammatically();
 
     protected:
         virtual void closeEvent(QCloseEvent *ev) override;
@@ -269,6 +281,8 @@ class FITSTab : public QWidget
         void toggleMultiC();
         void stackDirChanged(const QString &text);
         void launchLiveStackingHelp();
+        void launchLiveStackWebcast();
+        QString getStackDialogFilters();
         void selectLiveStackMaster(QLineEdit *targetEdit, const QString &title);
         void selectLiveStackAlignSub();
         void applyTypeFilter();
@@ -287,7 +301,7 @@ class FITSTab : public QWidget
 
         // Live Stacking
         void plateSolveSub(const double ra, const double dec, const double pixScale, const int index,
-                           const int healpix, const LiveStackFrameWeighting &weighting);
+                           const int healpix, const StackFrameWeighting &weighting);
         void stackInProgress();
         void alignMasterChosen(const QString &alignMaster);
         void stackUpdateStats(const bool ok, const int sub, const int total, const double meanSNR, const double minSNR,
@@ -296,8 +310,8 @@ class FITSTab : public QWidget
         void resetStack(const bool cancelled);
         void saveSettings();
         void initSettings();
-        LiveStackData getAllSettings();
-        LiveStackPPData getPPSettings();
+        StackData getAllSettings();
+        StackPPData getPPSettings();
         void stackMethodChanged(int index);
         void redoPostProcessing();
         void calcSNRChanged();
@@ -316,11 +330,12 @@ class FITSTab : public QWidget
         bool m_StackExtendedPlateSolve { false };
         bool m_StackMultiC { true };
         QString m_StackDefTabName;
+        QString m_StackLastFilter;
 
         // Stack Monitor
         StackMonitor *m_StackMonitor = nullptr;
 
-    signals:
+    Q_SIGNALS:
         void debayerToggled(bool);
         void newStatus(const QString &msg, FITSBar id);
         void changeStatus(bool clean, const QUrl &imageUrl);

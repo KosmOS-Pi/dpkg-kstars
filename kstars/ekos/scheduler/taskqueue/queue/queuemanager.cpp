@@ -8,6 +8,7 @@
 #include "../task.h"
 #include "../tasktemplate.h"
 #include "../templatemanager.h"
+#include "Options.h"
 
 #include <QFile>
 #include <QJsonDocument>
@@ -34,7 +35,7 @@ void QueueManager::addItem(QueueItem *item)
 
     item->setParent(this);
     m_items.append(item);
-    emit itemAdded(item, m_items.size() - 1);
+    Q_EMIT itemAdded(item, m_items.size() - 1);
 }
 
 void QueueManager::insertItem(int index, QueueItem *item)
@@ -44,7 +45,7 @@ void QueueManager::insertItem(int index, QueueItem *item)
 
     item->setParent(this);
     m_items.insert(index, item);
-    emit itemAdded(item, index);
+    Q_EMIT itemAdded(item, index);
 }
 
 bool QueueManager::removeItem(int index)
@@ -59,7 +60,7 @@ bool QueueManager::removeItem(int index)
         return false;
 
     m_items.removeAt(index);
-    emit itemRemoved(item, index);
+    Q_EMIT itemRemoved(item, index);
 
     // Delete the item
     item->deleteLater();
@@ -93,7 +94,7 @@ void QueueManager::clear()
     m_items.clear();
     m_currentItem = nullptr;
 
-    emit queueCleared();
+    Q_EMIT queueCleared();
 }
 
 bool QueueManager::moveItem(int fromIndex, int toIndex)
@@ -110,7 +111,7 @@ bool QueueManager::moveItem(int fromIndex, int toIndex)
         return false;
 
     m_items.move(fromIndex, toIndex);
-    emit itemMoved(fromIndex, toIndex);
+    Q_EMIT itemMoved(fromIndex, toIndex);
 
     return true;
 }
@@ -149,7 +150,7 @@ void QueueManager::setState(QueueState state)
     if (m_state != state)
     {
         m_state = state;
-        emit stateChanged(state);
+        Q_EMIT stateChanged(state);
     }
 }
 
@@ -158,7 +159,7 @@ void QueueManager::setCurrentItem(QueueItem *item)
     if (m_currentItem != item)
     {
         m_currentItem = item;
-        emit currentItemChanged(item);
+        Q_EMIT currentItemChanged(item);
     }
 }
 
@@ -315,6 +316,29 @@ int QueueManager::pendingCount() const
     return count;
 }
 
+void QueueManager::resetAllItems()
+{
+    // Don't reset while running
+    if (m_state == RUNNING)
+        return;
+
+    for (QueueItem *item : m_items)
+    {
+        if (item)
+        {
+            // This resets status, progress, error message, timestamps,
+            // and also resets the underlying task and all its actions
+            item->reset();
+        }
+    }
+
+    // Reset queue state to IDLE
+    m_state = IDLE;
+    m_currentItem = nullptr;
+
+    Q_EMIT itemsReset();
+}
+
 Task *QueueManager::createTaskFromTemplate(const QString &templateId, const QMap<QString, QVariant> &parameters)
 {
     // Get the template manager instance
@@ -330,8 +354,9 @@ Task *QueueManager::createTaskFromTemplate(const QString &templateId, const QMap
     // Create a new task instance
     Task *task = new Task(this);
 
-    // Instantiate the task from template with "Mount" device and provided parameters
-    if (!task->instantiateFromTemplate(tmpl, "Mount", parameters))
+    // Pass an empty device name so QueueExecutor will dynamically discover
+    // the correct INDI device by its interface type at runtime (same as collection files).
+    if (!task->instantiateFromTemplate(tmpl, "", parameters))
     {
         delete task;
         return nullptr;
@@ -443,6 +468,51 @@ bool QueueManager::loadCollectionFromJson(const QJsonObject &json)
         else
         {
             delete task;
+        }
+    }
+
+    // If camera warmup is enabled and this is the Observatory Shutdown collection,
+    // ensure a warmup task is appended at the end
+    if (Options::cameraWarmupEnabled() &&
+            json["name"].toString() == "Observatory Shutdown Tasks")
+    {
+        // Check if a warmup task already exists in the queue
+        bool hasWarmup = false;
+        for (QueueItem *item : m_items)
+        {
+            Task *existingTask = item->task();
+            if (existingTask && (existingTask->templateId() == "camera_warm" ||
+                                 existingTask->templateId() == "camera_warm_passive"))
+            {
+                hasWarmup = true;
+                break;
+            }
+        }
+
+        if (!hasWarmup)
+        {
+            TaskTemplate *warmTmpl = templateMgr->getTemplate("camera_warm");
+            if (warmTmpl)
+            {
+                QMap<QString, QVariant> parameters;
+                parameters["target_temperature"] = 20;
+                parameters["ramp_slope"] = static_cast<int>(Options::cameraWarmupRamp());
+                parameters["tolerance"] = 2.0;
+                parameters["ramp_threshold"] = 0.5;
+                parameters["max_wait_time"] = 600;
+
+                Task *warmTask = new Task(this);
+                if (warmTask->instantiateFromTemplate(warmTmpl, "", parameters))
+                {
+                    QueueItem *warmItem = new QueueItem(warmTask, this);
+                    // Append at the end so warmup runs after all parking tasks
+                    m_items.append(warmItem);
+                }
+                else
+                {
+                    delete warmTask;
+                }
+            }
         }
     }
 

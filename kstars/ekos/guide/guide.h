@@ -14,6 +14,7 @@
 
 #include <QTime>
 #include <QTimer>
+#include <QJsonObject>
 
 #include <random>
 
@@ -29,6 +30,9 @@ namespace Ekos
 {
 class OpsCalibration;
 class OpsGuide;
+class AIGuideProtocol;
+class AIGuideWizard;
+class OpsAIConfig;
 class OpsDither;
 class OpsGPG;
 class InternalGuider;
@@ -96,6 +100,15 @@ class Guide : public QWidget, public Ui::Guide
              */
         Q_SCRIPTABLE QString guider();
 
+        Q_SCRIPTABLE double focalLength() const
+        {
+            return m_FocalLength;
+        }
+        Q_SCRIPTABLE double pixelSizeX() const
+        {
+            return ccdPixelSizeX;
+        }
+
         /** DBUS interface function.
          * @brief connectGuider Establish connection to guider application. For internal guider, this always returns true.
          * @return True if successfully connected, false otherwise.
@@ -131,7 +144,7 @@ class Guide : public QWidget, public Ui::Guide
              * Set calibration dark frame option. The options must be set before starting the calibration operation. If no options are set, the options loaded from the user configuration are used.
              * @param enable if true, a dark frame will be captured to subtract from the light frame.
              */
-        Q_SCRIPTABLE Q_NOREPLY void setDarkFrameEnabled(bool enable);        
+        Q_SCRIPTABLE Q_NOREPLY void setDarkFrameEnabled(bool enable);
 
         /** @}*/
 
@@ -149,6 +162,10 @@ class Guide : public QWidget, public Ui::Guide
          * @return True if added successfully, false if duplicate or failed to add.
         */
         bool setMount(ISD::Mount *device);
+        ISD::Mount *mount() const
+        {
+            return m_Mount;
+        }
 
         /**
          * @brief Add new Guider
@@ -208,17 +225,47 @@ class Guide : public QWidget, public Ui::Guide
             return m_GuiderInstance;
         }
 
+        /**
+         * @brief getAIGuide Access the AIGuideWizard wizard. Creates it if it doesn't exist.
+         * @return pointer to AIGuideWizard
+         */
+        AIGuideWizard *getAIGuide();
+
         // Settings
         QVariantMap getAllSettings() const;
         void setAllSettings(const QVariantMap &settings);
 
-    public slots:
+    public Q_SLOTS:
+
+        // Result of an EkosLive cloud training request: on success, save the returned weights and set
+        // them as the active AI weights file so they auto-load on the next guide session.
+        void updateTrainingWeight(bool success, const QJsonObject &result);
 
         /** DBUS interface function.
              * Start the autoguiding operation.
              * @return Returns true if guiding started successfully, false otherwise.
              */
         Q_SCRIPTABLE bool guide();
+
+        // Used by AIGuideProtocol to disable pulses but keep the tracking loop (Free Drift)
+        void setAIFreeDrift(bool enable)
+        {
+            m_AIFreeDrift = enable;
+        }
+        bool isAIFreeDrift() const
+        {
+            return m_AIFreeDrift;
+        }
+
+        // Used by AIGuideProtocol to pick the correct CaptureAfterPulses mode when firing
+        // pulse-response test pulses: DontCaptureAfterPulses in streaming mode (frames
+        // arrive automatically), StartCaptureAfterPulses otherwise (an explicit new
+        // exposure must be requested) — matching the convention InternalGuider already
+        // uses for regular guiding pulses.
+        bool isStreamingGuide() const
+        {
+            return m_StreamingGuide;
+        }
 
         /** DBUS interface function.
              * Stop any active calibration, guiding, or dithering operation
@@ -236,6 +283,15 @@ class Guide : public QWidget, public Ui::Guide
              * Clear calibration data. Next time any guide operation is performed, a calibration is first started.
              */
         Q_SCRIPTABLE Q_NOREPLY void clearCalibration();
+
+        /** DBUS interface function.
+             * @brief Hot-reload the AI Guider weights file from disk into the currently running
+             *        guide session, without stopping guiding or recalibrating. Only effective
+             *        when the Internal Guider is active and the AI algorithm (or Shadow Mode) is
+             *        selected; otherwise a log message explains why nothing happened. Progress
+             *        and failures are reported via the Guide log.
+             */
+        Q_SCRIPTABLE Q_NOREPLY void reloadAIWeights();
 
         /** DBUS interface function.
              * @brief dither Starts dithering process in a random direction restricted by the number of pixels specified in dither options
@@ -344,6 +400,22 @@ class Guide : public QWidget, public Ui::Guide
         // Update Pier Side
         void setPierSide(ISD::Mount::PierSide newSide);
 
+        /**
+         * @brief Receive plate-solved results from the Align module and, if the field has rotated
+         * beyond the noise floor since the current guide calibration, clear that calibration so a
+         * fresh one is measured on the next guide start. Works for both electronic rotator moves and
+         * manual camera rotation, since both change the solved position angle.
+         *
+         * Scope: WITHIN-SESSION only. The baseline PA is established from plate solves during the
+         * current session and is not persisted. Reusing a calibration stored in a previous session and
+         * rotating between sessions is therefore NOT detected here (it re-baselines to the current
+         * orientation on restore) - this matches the existing blind reuse behaviour and is a documented
+         * follow-up (persist the calibration PA to cover it). The check always fails safe: with no
+         * baseline/solve it does nothing.
+         * @param orientation solved position angle (degrees). Other parameters are unused here.
+         */
+        void checkCalibrationRotation(double orientation, double ra, double dec, double pixscale);
+
         // Star Position
         void setStarPosition(const QVector3D &newCenter, bool updateNow);
 
@@ -351,7 +423,8 @@ class Guide : public QWidget, public Ui::Guide
         void setCaptureComplete();
 
         // Pulse both RA and DEC axes
-        bool sendMultiPulse(GuideDirection ra_dir, int ra_msecs, GuideDirection dec_dir, int dec_msecs, CaptureAfterPulses followWithCapture);
+        bool sendMultiPulse(GuideDirection ra_dir, int ra_msecs, GuideDirection dec_dir, int dec_msecs,
+                            CaptureAfterPulses followWithCapture);
         // Pulse for one of the mount axes
         bool sendSinglePulse(GuideDirection dir, int msecs, CaptureAfterPulses followWithCapture);
 
@@ -370,6 +443,14 @@ class Guide : public QWidget, public Ui::Guide
          * and to disk immediately.
          */
         void updateSetting(const QString &key, const QVariant &value);
+
+        /**
+         * @brief saveGPGPeriod Persist the Predictive Guiding (GPG) periodic-error period length
+         * learned during the current session into the active optical train, so it is retained
+         * per mount/gear across sessions. No-op unless the internal guider is used with the GPG
+         * algorithm and automatic period estimation enabled.
+         */
+        void saveGPGPeriod();
 
         //plot slots
         void handleVerticalPlotSizeChange();
@@ -395,7 +476,7 @@ class Guide : public QWidget, public Ui::Guide
             opticalTrainCombo->setCurrentText(value);
         }
 
-    protected slots:
+    protected Q_SLOTS:
         void updateCCDBin(int index);
 
         /**
@@ -435,6 +516,9 @@ class Guide : public QWidget, public Ui::Guide
 
         void onControlDirectionChanged();
 
+        // Opens a file dialog to pick a trained AI weights JSON; applied at next guide start.
+        void loadAIWeights();
+
         void showFITSViewer();
 
         void displayGuideView(bool enabled);
@@ -443,7 +527,7 @@ class Guide : public QWidget, public Ui::Guide
 
         void nonGuidedDither();
 
-    signals:
+    Q_SIGNALS:
         void newLog(const QString &text);
         void newStatus(Ekos::GuideState status);
 
@@ -451,6 +535,9 @@ class Guide : public QWidget, public Ui::Guide
         void newStarPixmap(QPixmap &);
 
         void trainChanged();
+
+        // Sysid data ready to upload to EkosLive Cloud for training (forwarded from the AI wizard).
+        void newTrainingData(const QJsonObject &sysidData);
 
         // Immediate deviations in arcsecs
         void newAxisDelta(double ra, double de);
@@ -463,6 +550,16 @@ class Guide : public QWidget, public Ui::Guide
         void guideChipUpdated(ISD::CameraChip *);
         void settingsUpdated(const QVariantMap &settings);
         void driverTimedout(const QString &deviceName);
+
+        // AI Guider signals mirrored from AIGuideWizard
+        void newAIGuideProgress(int current, int total, const QString &status);
+        void newAIGuideLog(const QString &message);
+        void newAIGuideComplete();
+
+        // AI Guider training signals
+        void newAIGuideTrainingProgress(const QString &message);
+        void newAIGuideTrainingComplete();
+        void newAIGuideTrainingError(const QString &error);
 
     private:
 
@@ -481,7 +578,7 @@ class Guide : public QWidget, public Ui::Guide
         /**
              * @brief syncTrackingBoxPosition Sync the tracking box to the current selected star center
              */
-        void syncTrackingBoxPosition();   
+        void syncTrackingBoxPosition();
 
         /**
              * @brief setBusy Indicate whether guiding id running or not to disable buttons which should not be
@@ -493,7 +590,8 @@ class Guide : public QWidget, public Ui::Guide
         /**
          * @brief isGuiderActive Indicate if the guider is active (i.e. calibrating, guiding, dithering, ...)
          */
-        static bool isGuiderActive(const GuideState state) {
+        static bool isGuiderActive(const GuideState state)
+        {
             return  state == GUIDE_CAPTURE ||
                     state == GUIDE_LOOPING ||
                     state == GUIDE_DARK ||
@@ -576,8 +674,22 @@ class Guide : public QWidget, public Ui::Guide
 
         bool captureOneFrame();
 
+        /**
+         * @brief startGuideStreaming Start the camera video stream for guide mode.
+         *        Sets the camera chip to FITS_GUIDE mode so incoming stream BLOBs are
+         *        routed through the guide pipeline (latest-frame-wins dispatch).
+         * @return True if stream was started successfully, false otherwise.
+         */
+        bool startGuideStreaming();
+
+        /**
+         * @brief stopGuideStreaming Stop the camera video stream and restore the chip
+         *        capture mode to FITS_GUIDE (single-capture mode).
+         */
+        void stopGuideStreaming();
+
         void setupOpticalTrainManager();
-        void refreshOpticalTrain();        
+        void refreshOpticalTrain();
 
         // Driver
         void reconnectDriver(const QString &camera, QVariantMap settings);
@@ -645,6 +757,34 @@ class Guide : public QWidget, public Ui::Guide
         // Misc
         bool useGuideHead { false };
 
+        // When true, guide frames arrive via continuous camera streaming rather than
+        // single captures. The camera chip stays in FITS_GUIDE mode and the latest-frame-wins
+        // dispatch in ISD::Camera::processStream() feeds processData() directly.
+        bool m_StreamingGuide { false };
+
+        // Re-entrancy guard for processData() in streaming mode.
+        // StellarSolver::extract() runs its own QEventLoop while detecting stars;
+        // queued newImage signals can fire during that nested loop and call
+        // processData() a second time before the first cycle has finished.
+        // Setting this flag causes those re-entrant calls to be silently dropped.
+        bool m_isProcessingFrame { false };
+
+        // Streaming-mode dark/defect-map handling. The GUIDE_DARK operation step is
+        // skipped in streaming (no single-capture lifecycle), so dark subtraction is
+        // applied inline per stream frame in processData(). If no matching dark/defect
+        // map is found, this latches true so we stop retrying (and logging) every frame.
+        // Reset when streaming (re)starts or the dark checkbox is re-enabled.
+        bool m_streamDarkUnavailable { false };
+
+        // Single-shot timer used as a "pulse in-flight" gate in streaming mode.
+        // After a guide pulse is sent the timer is started for the pulse duration
+        // plus the configured guide delay.  While it is active, processData() discards
+        // incoming stream frames so we never compute a new correction from a star
+        // position that is still mid-correction from the previous pulse.
+        // This is the streaming-mode equivalent of the m_PulseTimer gate used in
+        // single-capture mode (where the camera is simply not exposing during the pulse).
+        QTimer m_streamingPulseGuard;
+
         // Progress Activity Indicator
         QProgressIndicator *m_ProgressIndicator { nullptr };
 
@@ -653,12 +793,25 @@ class Guide : public QWidget, public Ui::Guide
         OpsGuide *opsGuide { nullptr };
         OpsDither *opsDither { nullptr };
         OpsGPG *opsGPG { nullptr };
+        OpsAIConfig *opsAIConfig { nullptr };
+        AIGuideProtocol *m_AIGuideProtocol { nullptr };
+        AIGuideWizard *aIGuideWizard { nullptr };
 
         // Guide Frame
         QSharedPointer<GuideView> m_GuideView;
 
         // Calibration done already?
         bool calibrationComplete { false };
+
+        // Field position angle (degrees) reported by the last plate solve, and the value captured
+        // at the time the current calibration completed. Sentinel < -900 means "not yet known".
+        // Used by checkCalibrationRotation() to reset a stale calibration after the field rotates.
+        double m_LastSolvedPA { -1000.0 };
+        double m_CalibrationPA { -1000.0 };
+        // Pier side reported by the mount (most recent, and at calibration time). Used to tell a
+        // genuine rotation from a meridian flip in checkCalibrationRotation().
+        ISD::Mount::PierSide m_LastPierSide { ISD::Mount::PIER_UNKNOWN };
+        ISD::Mount::PierSide m_CalibrationPierSide { ISD::Mount::PIER_UNKNOWN };
 
         // Was the modified frame subFramed?
         bool subFramed { false };
@@ -700,6 +853,9 @@ class Guide : public QWidget, public Ui::Guide
         //autostar is not selected, and the user has chosen a star.
         //This connection storage is so that the connection can be disconnected after enforcement
         QMetaObject::Connection guideConnect;
+
+        // AI Guider Free Drift override
+        bool m_AIFreeDrift { false };
 
         // Some layer items
         QCPItemText *calLabel { nullptr }; // Title

@@ -1,4 +1,9 @@
+# Shared test infrastructure (header-only: kstars_test_macros.h, etc.)
+# This must come first so all subdirectories can find the headers.
+add_subdirectory(shared)
+
 include_directories(
+    ${kstars_SOURCE_DIR}/Tests/shared
     ${kstars_SOURCE_DIR}/kstars/tools
     ${kstars_SOURCE_DIR}/kstars/skyobjects
     ${kstars_SOURCE_DIR}/kstars/skycomponents
@@ -7,6 +12,9 @@ include_directories(
     ${kstars_SOURCE_DIR}/kstars/catalogsdb
     ${kstars_SOURCE_DIR}/datahandlers
     )
+
+# Provide the source tree to the test helpers so they can locate and install runtime data files.
+add_compile_definitions(KSTARS_TEST_SOURCEDIR="${kstars_SOURCE_DIR}")
 
 if(StellarSolver_FOUND)
 include_directories(${STELLARSOLVER_INCLUDE_DIR})
@@ -59,9 +67,21 @@ if(StellarSolver_FOUND)
     )
 endif(StellarSolver_FOUND)
 
+# testksuserdb (in the auxiliary subdir) transitively includes indicommon.h via
+# profileinfo.h -> ksuserdb.h.  That header needs indiversion.h from libindi.
+# The ${INDI_INCLUDE_DIR} guard must come *before* add_subdirectory(auxiliary)
+# because CMake's include_directories() only applies to targets defined after the call.
+IF (INDI_FOUND)
+    include_directories(${INDI_INCLUDE_DIR})
+ENDIF(INDI_FOUND)
+
 add_subdirectory(auxiliary)
 add_subdirectory(tools)
 add_subdirectory(skyobjects)
+add_subdirectory(skycomponents)
+add_subdirectory(hips)
+add_subdirectory(time)
+add_subdirectory(projections)
 
 IF (CFITSIO_FOUND)
     add_subdirectory(fitsviewer)
@@ -73,15 +93,9 @@ include_directories(
     ${kstars_SOURCE_DIR}/kstars/focus
     ${kstars_SOURCE_DIR}/kstars/scheduler
     )
-add_subdirectory(scheduler)
-add_subdirectory(focus)
-add_subdirectory(polaralign)
+# ekos/ is the parent for all Ekos module tests (scheduler, capture, focus,
+# guide, align, mount, observatory, analyze, auxiliary).
 add_subdirectory(ekos)
-# FIXME
-# Disable this test for Windows since it fails for now
-if (NOT WIN32)
-add_subdirectory(internalguide)
-endif(NOT WIN32)
 ENDIF(INDI_FOUND)
 ENDIF(CFITSIO_FOUND)
 
@@ -92,5 +106,4 @@ IF (UNIX AND NOT APPLE AND CFITSIO_FOUND)
     add_subdirectory(kstars_ui)
 ENDIF ()
 
-add_subdirectory(capture)
 add_subdirectory(datahandlers)

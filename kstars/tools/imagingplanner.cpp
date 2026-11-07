@@ -5,6 +5,7 @@
 */
 
 #include "imagingplanner.h"
+#include "qtcompat.h"
 
 #include <kio_version.h>
 #include <KLocalizedString>
@@ -635,7 +636,7 @@ bool downsampleImageFiles(const QString &baseDir, int maxHeight)
 
     int numSaved = 0;
     QStringList files = directory.entryList(QStringList() << "*.jpg" << "*.JPG" << "*.png", QDir::Files);
-    foreach (QString filename, files)
+    for (auto filename : files)
     {
         QString fullPath = QString("%1%2%3").arg(baseDir).arg(QDir::separator()).arg(filename);
         QImage img(fullPath);
@@ -741,7 +742,7 @@ QString creativeCommonsTooltipString(const QString &astrobinAbbrev)
 QString shortCoordString(const dms &ra, const dms &dec)
 {
     return QString("%1h%2' %3%4°%5'").arg(ra.hour()).arg(ra.minute())
-           .arg(dec.Degrees() < 0 ? "-" : "").arg(abs(dec.degree())).arg(abs(dec.arcmin()));
+           .arg(dec.Degrees() < 0 ? "-" : "").arg(std::abs(dec.degree())).arg(std::abs(dec.arcmin()));
 }
 
 double getAltitude(GeoLocation *geo, SkyPoint &p, const QDateTime &time)
@@ -1259,7 +1260,7 @@ void ImagingPlanner::initialize()
     // Initialize image and catalog section
     m_NoImagePixmap =
         QPixmap(":/images/noimage.png").scaled(ui->ImagePreview->width(), ui->ImagePreview->height(), Qt::KeepAspectRatio,
-                Qt::FastTransformation);
+            Qt::FastTransformation);
     setDefaultImage();
     connect(ui->LoadCatalogButton, &QPushButton::clicked, this, &ImagingPlanner::loadCatalogViaMenu);
     connect(ui->LoadCatalogButton2, &QPushButton::clicked, this, &ImagingPlanner::loadCatalogViaMenu);
@@ -1980,7 +1981,7 @@ bool ImagingPlanner::addCatalogItem(const KSAlmanac &ksal, const QString &name, 
     }
 
     // Can't do UI in this thread, must move back to the UI thread.
-    emit addRow(itemList);
+    Q_EMIT addRow(itemList);
     return true;
 }
 
@@ -2210,7 +2211,6 @@ void ImagingPlanner::checkTargets(bool justCheckCurrentCatalog)
         }
         targets.push_back(name);
     }
-    fprintf(stderr, "********** %d/%d targets found. %d unique test objects\n", good, count, newObjects.size());
 
     // First we add all the new objects that aren't already existing, and that can be found by KStars, to a
     // list. This is done so we can find distances to the nearest other one.
@@ -2394,8 +2394,8 @@ void ImagingPlanner::loadInitialCatalog()
     {
         KSNotification::sorry(
             i18n("You need to load a catalog to start using this tool.\n"
-                 "Use the Load Catalog button if you have one.\n"
-                 "See Data -> Download New Data if not..."));
+             "Use the Load Catalog button if you have one.\n"
+             "See Data -> Download New Data if not..."));
         setStatus(i18n("No Catalog!"));
     }
     else
@@ -2801,7 +2801,7 @@ bool ImagingPlanner::eventFilter(QObject * obj, QEvent * event)
                           (numImaged > 0 && numNotImaged > 0) ? nullptr : &imaged,
                           (numPicked > 0 && numNotPicked > 0) ? nullptr : &picked,
                           (numIgnored > 0 && numNotIgnored > 0) ? nullptr : &ignored);
-        QPoint pos(mouseEvent->globalX(), mouseEvent->globalY());
+        QPoint pos(QtCompat::mouseGlobalX(mouseEvent), QtCompat::mouseGlobalY(mouseEvent));
         m_PopupMenu->popup(pos);
     }
 
@@ -3778,7 +3778,7 @@ void ImagingPlanner::loadCatalogFromFile(QString path, bool reset)
     int numMissingImage = 0, numWithImage = 0;
     if (!inputFile.exists())
     {
-        emit popupSorry(i18n("Sorry, catalog file doesn't exist: \"%1\"", path));
+        Q_EMIT popupSorry(i18n("Sorry, catalog file doesn't exist: \"%1\"", path));
         return;
     }
     QStringList objectNames;
@@ -3914,7 +3914,7 @@ void ImagingPlanner::loadCatalogFromFile(QString path, bool reset)
     }
     else
     {
-        emit popupSorry(i18n("Sorry, couldn't open file: \"%1\"", path));
+        Q_EMIT popupSorry(i18n("Sorry, couldn't open file: \"%1\"", path));
     }
 }
 
@@ -3965,19 +3965,19 @@ void ImagingPlanner::takeScreenshot()
     const QString messageID = "ImagingPlannerScreenShotInfo";
     const QString screenshotInfo =
         QString("<p><b>Taking a screenshot of %1 for the SkyMap</b></p>"
-                "<p>This allows you to screenshot/copy a good example image of %1 from another application, "
-                "such as a browser viewing %1 on Astrobin. It then plate-solves that screenshot and overlays "
-                "it temporarily on the SkyMap.</p>"
-                "<p>You can use this to help you frame your future %1 capture. "
-                "The SkyMap overlay will only be visible in the current KStars session.</p>"
-                "<p>In order to do this, you should make the image you wish to copy visible "
-                "on your screen now, before clicking OK. After you click OK you will see the mouse pointer change "
-                "to the screenshot pointer. You then drag your mouse over the part of the %1 image "
-                "you wish to copy. If you check do-not-ask-again, then you must make sure that your desired image "
-                "is already visible before you run this.</p>"
-                "<p>After you take your screenshot, the system will bring up a menu to help plate-solve the image. "
-                "Click SOLVE on that menu to start the process, unless it is automatically started. "
-                "Once successfully plate-solved, your image will be overlayed onto the SkyMap.").arg(currentObjectName());
+            "<p>This allows you to screenshot/copy a good example image of %1 from another application, "
+            "such as a browser viewing %1 on Astrobin. It then plate-solves that screenshot and overlays "
+            "it temporarily on the SkyMap.</p>"
+            "<p>You can use this to help you frame your future %1 capture. "
+            "The SkyMap overlay will only be visible in the current KStars session.</p>"
+            "<p>In order to do this, you should make the image you wish to copy visible "
+            "on your screen now, before clicking OK. After you click OK you will see the mouse pointer change "
+            "to the screenshot pointer. You then drag your mouse over the part of the %1 image "
+            "you wish to copy. If you check do-not-ask-again, then you must make sure that your desired image "
+            "is already visible before you run this.</p>"
+            "<p>After you take your screenshot, the system will bring up a menu to help plate-solve the image. "
+            "Click SOLVE on that menu to start the process, unless it is automatically started. "
+            "Once successfully plate-solved, your image will be overlayed onto the SkyMap.").arg(currentObjectName());
 #if KIO_VERSION >= QT_VERSION_CHECK(5, 100, 0)
     if (KMessageBox::questionTwoActions(KStars::Instance(),
                                         screenshotInfo,
@@ -4041,7 +4041,8 @@ void ImagingPlanner::extractImage()
         const int scaleWidth = std::min(m_ScreenShotImage.width(), Options::imageOverlayMaxDimension());
         QImage *processedImg = new QImage;
         if (mirror)
-            *processedImg = m_ScreenShotImage.mirrored(true, false).scaledToWidth(scaleWidth); // It's reflected horizontally.
+            *processedImg = QtCompat::mirrored(m_ScreenShotImage, true,
+                                               false).scaledToWidth(scaleWidth); // It's reflected horizontally.
         else
             *processedImg = m_ScreenShotImage.scaledToWidth(scaleWidth);
         overlay.m_Img.reset(processedImg);

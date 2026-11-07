@@ -7,6 +7,7 @@
 #pragma once
 
 #include "indi/indicommon.h"
+#include "indi/indilightbox.h"
 #include "skypoint.h"
 #include "camerastate.h"
 #include "ekos/auxiliary/filtermanager.h"
@@ -166,7 +167,7 @@ class SequenceJobState: public QObject
             m_status = status;
         }
 
-    public slots:
+    public Q_SLOTS:
         //////////////////////////////////////////////////////////////////////
         // Slots for device events that change the state.
         //////////////////////////////////////////////////////////////////////
@@ -223,6 +224,10 @@ class SequenceJobState: public QObject
          */
         void dustCapStateChanged(ISD::DustCap::Status status);
         /**
+         * @brief light box status change
+         */
+        void lightBoxStateChanged(ISD::LightBox::LightStatus status);
+        /**
          * @brief telescope status change
          */
         void scopeStatusChanged(ISD::Mount::Status status);
@@ -243,7 +248,7 @@ class SequenceJobState: public QObject
          */
         void hasShutter(bool present);
 
-    signals:
+    Q_SIGNALS:
         // communicate that a preparation step needs to be executed
         void prepareState(Ekos::CaptureState state);
         // ask for the current device state
@@ -317,6 +322,10 @@ class SequenceJobState: public QObject
         bool m_enforceTemperature { false };
         // flag if auto focus has been completed for the selected filter
         bool autoFocusReady;
+        // flag tracking whether FilterManager has triggered autofocus (FILTER_AUTOFOCUS received)
+        // but focus has not yet completed. While true, FILTER_IDLE must NOT clear AUTOFOCUS because
+        // it is only the intermediate lock-filter change completing, not the final "done" signal.
+        bool m_filterAutofocusTriggered { false };
         // Capturing mode, necessary for the display in the FITS viewer
         FITSMode m_fitsMode;
         // Capture Operations Timeout
@@ -350,7 +359,20 @@ class SequenceJobState: public QObject
         bool areActionsReady();
 
         /**
-         * @brief preparationCompleted helper function for checking, if the preparation has been completed
+         * @brief preparationCompleted helper function for checking if the preparation has been
+         *        completed (PREP_COMPLETED). When true, incoming filter/focus/temperature events
+         *        must be silently ignored.
+         *
+         *        Post-capture guard: after initCaptureComplete() fires, the state is set to
+         *        PREP_COMPLETED (not PREP_NONE) so that FilterManager signals emitted while the
+         *        camera is exposing (e.g. restoring the science filter after autofocus) are
+         *        correctly ignored here.
+         *
+         *        Pre-preparation window: when a new job begins, initPreparation() resets the
+         *        state to PREP_NONE before any signals are emitted. During that brief window
+         *        preparationCompleted() returns false, allowing temperature/rotator callbacks
+         *        to be processed. checkAllActionsReady() harmlessly falls through the
+         *        "case PREP_NONE: break" branch so no premature prepareComplete() can fire.
          */
         bool preparationCompleted()
         {

@@ -10,13 +10,13 @@ Included with KStars is Ekos astrophotography suite, a complete astrophotography
 
 ## Copyright
 
-Copyright (c) 2001 - 2025 by The KStars Team:
+Copyright (c) 2001 - 2026 by The KStars Team:
 
 KStars is Free Software, released under the GNU Public License. See COPYING for GPL license information.
 
 ## Downloads
 
-KStars is available for Windows, MacOS, and Linux. You can download the latest version from [KStars official website](https://kstars.kde.org).
+KStars is available for [Windows](https://apps.microsoft.com/detail/9pprz2qhlxtg), [MacOS](https://apps.apple.com/app/kstars-desktop-planetarium/id6759097263), and [Linux](https://kstars.kde.org/download/linux). You can download the latest version from [KStars official website](https://kstars.kde.org). Under Linux, it is recommened to use the official [KStars Flatpak](https://flathub.org/en/apps/org.kde.kstars).
 
 ## Important URLs and files.
 
@@ -49,6 +49,35 @@ Note: Previously KStars used Phabricator for its merge requests. That system is 
 If you plan to develop KStars, it is highly recommended to utilize an Integrated Development Environment (IDE) You can use any IDE of your choice, but [Visual Studio Code](https://code.visualstudio.com/),  [Qt Creator](https://www.qt.io/product/development-tools) or [KDevelop](https://www.kdevelop.org) are recommended as they are more suited for Qt/KDE development.
 
 To open KStars in QtCreator, select the CMakeLists.txt file in the KStars source folder and then configure the build location and type.
+
+### Debugging with Visual Studio Code
+
+If you are using Visual Studio Code for development, KStars includes pre-configured debug configurations for both GDB and LLDB debuggers.
+
+#### Installing LLDB (Recommended)
+
+For the best debugging experience with custom formatters for KStars astronomy types (like `dms`, `SkyPoint`, `SkyObject`), we recommend using LLDB:
+
+**Debian/Ubuntu:**
+```bash
+sudo apt-get install lldb
+```
+
+**Arch Linux:**
+```bash
+sudo pacman -S lldb
+```
+
+**Other distributions:** Install the `lldb` package using your distribution's package manager.
+
+#### Visual Studio Code Setup
+
+1. Install the recommended VS Code extensions (the editor will prompt you when opening the project)
+2. The CodeLLDB extension (`vadimcn.vscode-lldb`) is recommended for LLDB debugging
+3. Select the "Debug KStars" configuration from the Run and Debug panel
+4. Custom formatters in `.lldb/formatters/` will automatically display KStars types in human-readable format
+
+For more information about the custom formatters, see `.lldb/formatters/README.md`.
 
 ### Building
 
@@ -85,7 +114,7 @@ Debian/Ubuntu
 The apt-add-respository command is needed for the apt-get's libstellarsolver-dev. Alternatively, you can skip the apt-add-repository, remove the libstellarsolver-dev from the apt-get, and build & install stellarsolver from https://github.com/rlancaste/stellarsolver.
 ```
 sudo apt-add-repository ppa:mutlaqja/ppa
-sudo apt-get -y install build-essential cmake git libstellarsolver-dev libxisf-dev libeigen3-dev libcfitsio-dev zlib1g-dev libindi-dev extra-cmake-modules libkf5plotting-dev libqt5svg5-dev libkf5xmlgui-dev libkf5kio-dev kinit-dev libkf5newstuff-dev libkf5notifications-dev qtdeclarative5-dev libkf5crash-dev gettext libnova-dev libgsl-dev libraw-dev libkf5notifyconfig-dev wcslib-dev libqt5websockets5-dev xplanet xplanet-images qt5keychain-dev libsecret-1-dev breeze-icon-theme libqt5datavisualization5-dev
+sudo apt-get -y install build-essential cmake ninja-build git libstellarsolver-dev libxisf-dev libeigen3-dev libcfitsio-dev zlib1g-dev libindi-dev extra-cmake-modules libkf5plotting-dev libqt5svg5-dev libkf5xmlgui-dev libkf5kio-dev kinit-dev libkf5newstuff-dev libkf5notifications-dev qtdeclarative5-dev libkf5crash-dev gettext libnova-dev libgsl-dev libraw-dev libkf5notifyconfig-dev wcslib-dev libqt5websockets5-dev xplanet xplanet-images qt5keychain-dev libsecret-1-dev breeze-icon-theme libcurl4-gnutls-dev
 ```
 
 Fedora
@@ -94,7 +123,7 @@ Note: the current version of stellarsolver included in fedora is QT6 based and d
 QT5 based version of stellarsolver after installing other dependencies.
 
 ```
-sudo dnf install -y cfitsio-devel eigen3-devel cmake extra-cmake-modules.noarch libXISF-devel kf5-kconfig-devel kf5-kdbusaddons-devel kf5-kguiaddons-devel kf5-ki18n-devel kf5-kiconthemes-devel kf5-kinit-devel kf5-kio-devel kf5-kjobwidgets-devel kf5-knewstuff-devel kf5-kplotting-devel kf5-ktexteditor-devel kf5-kwidgetsaddons-devel kf5-kwindowsystem-devel kf5-kxmlgui-devel libindi-devel libindi-static qt5-qtdeclarative-devel qt5-qtmultimedia-devel qt5-qtdatavis3d-devel qt5-qtsvg-devel wcslib-devel xplanet zlib-devel qt5-qtwebsockets-devel kf5-kcrash-devel kf5-knotifications-devel gsl-devel libnoval-devel libcurl-devel
+sudo dnf install -y cfitsio-devel eigen3-devel cmake ninja-build extra-cmake-modules.noarch libXISF-devel kf5-kconfig-devel kf5-kdbusaddons-devel kf5-kguiaddons-devel kf5-ki18n-devel kf5-kiconthemes-devel kf5-kinit-devel kf5-kio-devel kf5-kjobwidgets-devel kf5-knewstuff-devel kf5-kplotting-devel kf5-ktexteditor-devel kf5-kwidgetsaddons-devel kf5-kwindowsystem-devel kf5-kxmlgui-devel libindi-devel libindi-static qt5-qtdeclarative-devel qt5-qtmultimedia-devel qt5-qtsvg-devel wcslib-devel xplanet zlib-devel qt5-qtwebsockets-devel kf5-kcrash-devel kf5-knotifications-devel gsl-devel libnoval-devel libcurl-devel
 
 cd /tmp
 git clone --branch 2.6 https://github.com/rlancaste/stellarsolver.git
@@ -108,7 +137,7 @@ We recommend using Qt6 for building KStars as we phase out Qt5 support. For opti
 
 Arch Linux packages for Qt6:
 ```
-sudo pacman -S base-devel cmake git eigen cfitsio zlib extra-cmake-modules kplotting qt6-svg kxmlgui kio knewstuff kdoctools knotifications qt6-declarative kcrash gettext libxisf libnova gsl libraw knotifyconfig wcslib qt6-websockets xplanet qtkeychain-qt6 libsecret breeze-icons qt6-quick3d curl stellarsolver
+sudo pacman -S base-devel cmake ninja git eigen cfitsio zlib extra-cmake-modules kplotting qt6-svg kxmlgui kio knewstuff kdoctools knotifications qt6-declarative kcrash gettext libxisf libnova gsl libraw knotifyconfig wcslib qt6-websockets xplanet qtkeychain-qt6 libsecret breeze-icons qt6-quick3d qt6-graphs curl stellarsolver
 ```
 
 3. Compiling
@@ -152,6 +181,24 @@ KStars uses [Artistic Style](http://astyle.sourceforge.net) to format all the C+
 --indent-col1-comments
 --lineend=linux
 --max-code-length=124
+```
+This repository also includes a matching `./.astylerc` and a helper script `tools/run_astyle.sh` you can run from the repo root.
+The pinned formatter version is stored in `./.astyle-version`.
+
+`tools/run_astyle.sh` uses `uvx` by default (to run the pinned `astyle` version). If `uvx` is not available, it falls back to `astyle` found in `PATH`.
+If the available `astyle` version does not match `./.astyle-version`, it exits with an error.
+
+Examples:
+
+```sh
+# Format sources (changed files: pass paths, otherwise formats all tracked sources)
+bash tools/run_astyle.sh
+
+# Fail CI/local checks if formatting would change files
+bash tools/run_astyle.sh --check
+
+# Format only files changed since a ref/sha (e.g. for merge requests)
+bash tools/run_astyle.sh --changed-since origin/master
 ```
 Some IDEs (e.g. QtCreator) support automatic formatting for the code every time you save the file to disk.
 

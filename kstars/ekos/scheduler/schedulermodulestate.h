@@ -15,6 +15,7 @@
 #include "schedulertypes.h"
 #include "ekos/capture/capturetypes.h"
 #include <QDateTime>
+#include <QTimer>
 #include <QUrl>
 
 class SchedulerJob;
@@ -137,6 +138,7 @@ class SchedulerModuleState : public QObject
             return m_currentPosition;
         }
         void setCurrentPosition(int newCurrentPosition);
+        void emitCurrentPosition();
 
         void setStartupState(StartupState state);
 
@@ -149,7 +151,7 @@ class SchedulerModuleState : public QObject
             if (newURL != m_preStartupScriptURL)
             {
                 m_preStartupScriptURL = newURL;
-                emit scriptsChanged();
+                Q_EMIT scriptsChanged();
             }
         }
 
@@ -162,7 +164,7 @@ class SchedulerModuleState : public QObject
             if (newURL != m_postStartupScriptURL)
             {
                 m_postStartupScriptURL = newURL;
-                emit scriptsChanged();
+                Q_EMIT scriptsChanged();
             }
         }
 
@@ -181,7 +183,7 @@ class SchedulerModuleState : public QObject
             if (newURL != m_preShutdownScriptURL)
             {
                 m_preShutdownScriptURL = newURL;
-                emit scriptsChanged();
+                Q_EMIT scriptsChanged();
             }
         }
 
@@ -194,7 +196,7 @@ class SchedulerModuleState : public QObject
             if (newURL != m_postShutdownScriptURL)
             {
                 m_postShutdownScriptURL = newURL;
-                emit scriptsChanged();
+                Q_EMIT scriptsChanged();
             }
         }
 
@@ -355,7 +357,7 @@ class SchedulerModuleState : public QObject
         void setIndiCommunicationStatus(CommunicationStatus newINDICommunicationStatus)
         {
             m_INDICommunicationStatus = newINDICommunicationStatus;
-            emit indiCommunicationStatusChanged(m_INDICommunicationStatus);
+            Q_EMIT indiCommunicationStatusChanged(m_INDICommunicationStatus);
         }
         // counters for failed INDI connection attempts
         void resetIndiConnectFailureCount(uint8_t newIndiConnectFailureCount = 0)
@@ -510,6 +512,23 @@ class SchedulerModuleState : public QObject
         void cancelGuidingTimer();
         bool isGuidingTimerActive();
         void startGuidingTimer(int milliseconds);
+
+        /**
+         * @brief startGuidingStageTimer Records the wall-clock time when the guiding stage
+         * was first entered for the current target. Unlike the restart timer, this is NOT
+         * reset on retries — it tracks total elapsed time in the guiding phase.
+         */
+        void startGuidingStageTimer();
+        /**
+         * @brief resetGuidingStageTimer Clears the guiding stage timer (called when moving
+         * to next job or when guiding succeeds and capture starts).
+         */
+        void resetGuidingStageTimer();
+        /**
+         * @brief guidingStageTotalMsec Returns milliseconds since the guiding stage was
+         * first entered for this target. Returns 0 if timer not started.
+         */
+        qint64 guidingStageTotalMsec() const;
 
         /** @brief Setter used in testing to fix the local time. Otherwise getter gets from KStars instance. */
         /** @{ */
@@ -675,7 +694,7 @@ class SchedulerModuleState : public QObject
             return ++m_solverIteration;
         }
 
-    signals:
+    Q_SIGNALS:
         // ////////////////////////////////////////////////////////////////////
         // communication with the UI
         // ////////////////////////////////////////////////////////////////////
@@ -734,6 +753,7 @@ class SchedulerModuleState : public QObject
         // current position on the job list - necessary if there is no line selected in the
         // UI, for example after deleting a row.
         int m_currentPosition { -1 };
+        QTimer m_currentPositionDebouncer;
         // Pre-shutdown script URL (before Ekos/INDI stop)
         QUrl m_preShutdownScriptURL;
         // Post-shutdown script URL (after Ekos/INDI stopped)
@@ -850,6 +870,11 @@ class SchedulerModuleState : public QObject
         // Delay for restarting the guider
         int m_restartGuidingInterval { -1 };
         KStarsDateTime m_restartGuidingTime;
+        // Wall-clock timestamp for when guiding was first attempted on the current target.
+        // Unlike currentOperationTime (which resets on each retry), this tracks the absolute
+        // start to detect infinite guide-retry loops (e.g. PHD2 calibration timeout cycles).
+        KStarsDateTime m_guidingStageStartTime;
+        bool m_guidingStageStarted { false };
         // Used in testing, instead of KStars::Instance() resources
         static KStarsDateTime *storedLocalTime;
         // The various preemptiveShutdown states are controlled by this one variable.

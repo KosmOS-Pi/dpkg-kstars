@@ -31,7 +31,7 @@ Task::~Task()
             action->clearDevicePointer();
         }
     }
-    
+
     // Now safe to delete all actions
     qDeleteAll(m_actions);
     m_actions.clear();
@@ -102,7 +102,7 @@ bool Task::instantiateFromTemplate(TaskTemplate *tmpl,
 void Task::setDevice(const QString &deviceName)
 {
     m_device = deviceName;
-    
+
     // Update device name for all actions
     for (TaskAction *action : m_actions)
     {
@@ -111,7 +111,7 @@ void Task::setDevice(const QString &deviceName)
             action->setDevice(deviceName);
         }
     }
-    
+
     // Update task name to reflect new device
     if (!m_templateId.isEmpty())
     {
@@ -124,7 +124,24 @@ void Task::setStatus(Status status)
     if (m_status != status)
     {
         m_status = status;
-        emit statusChanged(status);
+        Q_EMIT statusChanged(status);
+    }
+}
+
+void Task::reset()
+{
+    // Reset task status
+    m_status = PENDING;
+    m_errorMessage.clear();
+    m_currentAction = nullptr;
+
+    // Reset all actions
+    for (TaskAction *action : m_actions)
+    {
+        if (action)
+        {
+            action->reset();
+        }
     }
 }
 
@@ -180,7 +197,11 @@ QJsonObject Task::substituteParameters(const QJsonObject &actionDef) const
 QVariant Task::substituteValue(const QVariant &value) const
 {
     // Only substitute strings
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    if (value.typeId() != QMetaType::QString)
+#else
     if (value.type() != QVariant::String)
+#endif
     {
         return value;
     }

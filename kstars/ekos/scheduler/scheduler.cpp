@@ -205,8 +205,8 @@ void Scheduler::setupScheduler(const QString &ekosPathStr, const QString &ekosIn
     sortJobsB->setIcon(QIcon::fromTheme("transform-move-vertical"));
     sortJobsB->setToolTip(
         i18n("Reset state and sort observation jobs per altitude and movement in sky, using the start time of the first job.\n"
-             "This action sorts setting targets before rising targets, and may help scheduling when starting your observation.\n"
-             "Note the algorithm first calculates all altitudes using the same time, then evaluates jobs."));
+         "This action sorts setting targets before rising targets, and may help scheduling when starting your observation.\n"
+         "Note the algorithm first calculates all altitudes using the same time, then evaluates jobs."));
     sortJobsB->setAttribute(Qt::WA_LayoutUsesWidgetRect);
     mosaicB->setIcon(QIcon::fromTheme("zoom-draw"));
     mosaicB->setAttribute(Qt::WA_LayoutUsesWidgetRect);
@@ -555,7 +555,7 @@ void Scheduler::setupScheduler(const QString &ekosPathStr, const QString &ekosIn
     m_JobUpdateDebounce.setInterval(1000);
     connect(&m_JobUpdateDebounce, &QTimer::timeout, this, [this]()
     {
-        emit jobsUpdated(moduleState()->getJSONJobs());
+        Q_EMIT jobsUpdated(moduleState()->getJSONJobs());
     });
 
     altGraph->setState(moduleState());
@@ -1003,13 +1003,29 @@ void Scheduler::clearPreStartupQueue()
 
 void Scheduler::clearPostStartupQueue()
 {
-    schedulerPostStartupScript->setText(QString());
+    if (schedulerPostStartupScript->text().isEmpty())
+    {
+        schedulerPostStartupScript->setText(KSPaths::locate(QStandardPaths::AppLocalDataLocation,
+                                            "taskqueue/collections/observatory_startup.json"));
+    }
+    else
+    {
+        schedulerPostStartupScript->setText(QString());
+    }
     moduleState()->setDirty(true);
 }
 
 void Scheduler::clearPreShutdownQueue()
 {
-    schedulerPreShutdownScript->setText(QString());
+    if (schedulerPreShutdownScript->text().isEmpty())
+    {
+        schedulerPreShutdownScript->setText(KSPaths::locate(QStandardPaths::AppLocalDataLocation,
+                                            "taskqueue/collections/observatory_shutdown.json"));
+    }
+    else
+    {
+        schedulerPreShutdownScript->setText(QString());
+    }
     moduleState()->setDirty(true);
 }
 
@@ -1050,7 +1066,7 @@ void Scheduler::addJob(SchedulerJob *job)
             moduleState()->setCurrentPosition(currentRow);
     }
 
-    emit jobsUpdated(moduleState()->getJSONJobs());
+    Q_EMIT jobsUpdated(moduleState()->getJSONJobs());
 }
 
 void Scheduler::updateJob(int index)
@@ -1064,7 +1080,7 @@ void Scheduler::updateJob(int index)
         // in any case, reset editing
         resetJobEdit();
 
-        emit jobsUpdated(moduleState()->getJSONJobs());
+        Q_EMIT jobsUpdated(moduleState()->getJSONJobs());
 
     }
 }
@@ -1075,6 +1091,26 @@ bool Scheduler::fillJobFromUI(SchedulerJob *job)
     {
         process()->appendLogText(i18n("Warning: Target name is required."));
         return false;
+    }
+
+    // Check for true duplicate job (skip if editing the same job).
+    // A true duplicate is one that shares BOTH the same name AND the same sequence file,
+    // which would cause isDuplicateOf() to return true and lead to both jobs completing
+    // simultaneously due to shared storage. Two jobs with the same name but different
+    // sequence files (e.g. same target with different filter constraints) are allowed.
+    for (auto *existingJob : moduleState()->jobs())
+    {
+        if (existingJob == job)
+            continue;
+        if (existingJob->getName() == nameEdit->text() &&
+                existingJob->getSequenceFile() == QUrl::fromLocalFile(sequenceEdit->text()))
+        {
+            // issue a warning but continue
+            process()->appendLogText(
+                i18n("Warning: A job with name '%1' and the same sequence file already exists. "
+                 "This would cause both jobs to complete simultaneously due to shared storage.",
+                     nameEdit->text()));
+        }
     }
 
     if (sequenceEdit->text().isEmpty())
@@ -1223,7 +1259,7 @@ void Scheduler::saveJob(SchedulerJob *job)
     int numWarnings = 0;
     if (job->isLead())
     {
-        foreach (SchedulerJob *a_job, moduleState()->jobs())
+        for (auto a_job : moduleState()->jobs())
         {
             if (a_job == job || !a_job->isLead())
             {
@@ -1594,7 +1630,7 @@ void Scheduler::setJobManipulation(bool can_reorder, bool can_delete, bool is_le
 bool Scheduler::reorderJobs(QList<SchedulerJob*> reordered_sublist)
 {
     /* Add jobs not reordered at the end of the list, in initial order */
-    foreach (SchedulerJob* job, moduleState()->jobs())
+    for (auto job : moduleState()->jobs())
         if (!reordered_sublist.contains(job))
             reordered_sublist.append(job);
 
@@ -2261,7 +2297,7 @@ bool Scheduler::save()
 {
     QUrl backupCurrent = schedulerURL;
 
-    if (schedulerURL.toLocalFile().startsWith(QLatin1String("/tmp/")) || schedulerURL.toLocalFile().contains("/Temp"))
+    if (schedulerURL.toLocalFile().startsWith(QDir::tempPath()))
         schedulerURL.clear();
 
     // If no changes made, return.
@@ -2546,7 +2582,7 @@ void Scheduler::setWeatherStatus(ISD::Weather::Status status)
 
     process()->appendLogText(statusString);
 
-    emit weatherChanged(moduleState()->weatherStatus());
+    Q_EMIT weatherChanged(moduleState()->weatherStatus());
 }
 
 void Scheduler::handleSchedulerSleeping(bool shutdown, bool sleep)
@@ -2583,7 +2619,7 @@ void Scheduler::handleSchedulerStateChanged(SchedulerState newState)
             break;
     }
     // forward the state chqnge
-    emit newStatus(newState);
+    Q_EMIT newStatus(newState);
 }
 
 void Scheduler::handleSetPaused()
@@ -2598,7 +2634,7 @@ void Scheduler::handleJobsUpdated(QJsonArray jobsList)
     updateJobTable();
     altGraph->plot();
 
-    emit jobsUpdated(jobsList);
+    Q_EMIT jobsUpdated(jobsList);
 }
 
 bool Scheduler::importMosaic(const QJsonObject &payload)
@@ -2705,12 +2741,27 @@ void Scheduler::displayTargetCoords()
 
 void Scheduler::refreshOpticalTrain()
 {
+    fillOpticalTrainCombo(OpticalTrainManager::Instance()->getTrainNames());
+}
+
+void Scheduler::fillOpticalTrainCombo(const QStringList &trainNames)
+{
+    // This runs on every INDI state change and optical train update, e.g. several times
+    // when the scheduler starts. Keep the user's selection across the rebuild, otherwise
+    // the job editor silently falls back to "--" and applying an edit would clear the
+    // job's train.
+    const QString selectedTrain = opticalTrainCombo->currentText();
+
     opticalTrainCombo->blockSignals(true);
     opticalTrainCombo->clear();
     opticalTrainCombo->addItem("--");
-    opticalTrainCombo->addItems(OpticalTrainManager::Instance()->getTrainNames());
+    opticalTrainCombo->addItems(trainNames);
+
+    // Fall back to "--" if the selected train no longer exists.
+    const int index = opticalTrainCombo->findText(selectedTrain);
+    opticalTrainCombo->setCurrentIndex(index >= 0 ? index : 0);
     opticalTrainCombo->blockSignals(false);
-};
+}
 
 void Scheduler::setFramingAssistantEnabled(bool enabled)
 {

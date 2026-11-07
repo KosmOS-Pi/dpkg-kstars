@@ -43,15 +43,16 @@ class OpsGuide : public QFrame, public Ui::OpsGuide
             STANDARD_ALGORITHM = 0,
             HYSTERESIS_ALGORITHM,
             LINEAR_ALGORITHM,
-            GPG_ALGORITHM
+            GPG_ALGORITHM,
+            AI_ALGORITHM
         };
 
-    signals:
+    Q_SIGNALS:
         void settingsUpdated();
 
-    private slots:
+    private Q_SLOTS:
         void setRAGuidePulseAlg(int index);
-      void setDECGuidePulseAlg(int index);
+        void setDECGuidePulseAlg(int index);
 
     private:
         KConfigDialog *m_ConfigDialog { nullptr };

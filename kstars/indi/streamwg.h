@@ -16,6 +16,7 @@
 #include <QColor>
 #include <QIcon>
 #include <QImage>
+#include <QKeyEvent>
 #include <QPaintEvent>
 #include <QPixmap>
 #include <QResizeEvent>
@@ -29,7 +30,7 @@ class RecordOptions : public QDialog, public Ui::recordingOptions
     public:
         explicit RecordOptions(QWidget *parent);
 
-    public slots:
+    public Q_SLOTS:
         void selectRecordDirectory();
 
     private:
@@ -69,36 +70,40 @@ class StreamWG : public QDialog, public Ui::streamForm
     protected:
         void closeEvent(QCloseEvent *ev) override;
         void showEvent(QShowEvent *ev) override;
+        void keyPressEvent(QKeyEvent *ev) override;
         QSize sizeHint() const override;
 
-    public slots:
+    public Q_SLOTS:
         void toggleRecord();
         void updateRecordStatus(bool enabled);
         void resetFrame();
         void syncDebayerParameters();
+        void toggleFullScreen();
 
-    protected slots:
+    protected Q_SLOTS:
         void setStreamingFrame(QRect newFrame);
         void updateFPS(double instantFPS, double averageFPS);
 
-    signals:
+    Q_SIGNALS:
         void hidden();
         void imageChanged(const QSharedPointer<QImage> &frame);
 
     private:
         bool queryDebayerParameters();
+        void updateDebayerMethodList();
 
         bool processStream;
         int streamWidth, streamHeight;
         bool colorFrame, isRecording;
         bool showOverlay = false;
         QIcon recordIcon, stopIcon;
+        QIcon fullScreenIcon, restoreScreenIcon;
+        bool m_FullScreen {false};
         ISD::Camera *m_Camera {nullptr};
 
         // Debayer
-        BayerParams m_DebayerParams;
+        BayerParameters m_DebayerParams;
         uint8_t m_BBP {8};
-        uint16_t offsetX, offsetY;
         double pixelX, pixelY;
         bool m_DebayerActive { false }, m_DebayerSupported { false };
 

@@ -23,6 +23,7 @@
 #include "ekos/scheduler/scheduler.h"
 
 #include <QObject>
+#include <QElapsedTimer>
 
 #pragma once
 
@@ -73,10 +74,17 @@ do {\
   */
 #define KTRY_TIMEOUT_DEBUG_IMPL_SUB(expr, timeoutValue, step)\
     if (!(expr)) { \
-        QTRY_LOOP_IMPL((expr), (2 * timeoutValue), step);\
+        const int kstars_timeoutMsLocal = static_cast<int>(timeoutValue); \
+        const int kstars_stepMsLocal = static_cast<int>(step) > 0 ? static_cast<int>(step) : 1; \
+        QElapsedTimer kstars_timer; \
+        kstars_timer.start(); \
+        while (!(expr) && kstars_timer.elapsed() < (2 * kstars_timeoutMsLocal)) \
+            QTest::qWait(kstars_stepMsLocal); \
         if (expr) { \
             QString msg = QString::fromUtf8("QTestLib: This test case check (\"%1\") failed because the requested timeout (%2 ms) was too short, %3 ms would have been sufficient this time."); \
-            msg = msg.arg(QString::fromUtf8(#expr)).arg(timeoutValue).arg(timeoutValue + qt_test_i); \
+            msg = msg.arg(QString::fromUtf8(#expr)) \
+                     .arg(static_cast<qlonglong>(kstars_timeoutMsLocal)) \
+                     .arg(static_cast<qlonglong>(kstars_timeoutMsLocal + kstars_timer.elapsed())); \
             KVERIFY2_SUB(false, qPrintable(msg)); \
         } \
     }
@@ -85,11 +93,16 @@ do {\
   * @brief Subroutine version of QTRY_IMPL
   * @return false if expression equals false, otherwise continuing
   */
-#define KTRY_IMPL_SUB(expr, timeout)\
-    const int qt_test_step = 50; \
-    const int qt_test_timeoutValue = timeout; \
-    QTRY_LOOP_IMPL((expr), qt_test_timeoutValue, qt_test_step); \
-    KTRY_TIMEOUT_DEBUG_IMPL_SUB((expr), qt_test_timeoutValue, qt_test_step)\
+#define KTRY_IMPL_SUB(expr, timeoutAsGiven)\
+    const int kstars_timeoutMs = static_cast<int>(timeoutAsGiven); \
+    const int kstars_stepMs = kstars_timeoutMs < 350 ? (kstars_timeoutMs / 7 + 1) : 50; \
+    { \
+        QElapsedTimer kstars_timer; \
+        kstars_timer.start(); \
+        while (!(expr) && kstars_timer.elapsed() < kstars_timeoutMs) \
+            QTest::qWait(kstars_stepMs); \
+    } \
+    KTRY_TIMEOUT_DEBUG_IMPL_SUB((expr), kstars_timeoutMs, kstars_stepMs)\
 
 /**
   * @brief Subroutine version of QTRY_VERIFY_WITH_TIMEOUT
@@ -156,24 +169,21 @@ do {\
  * @warning Fails the test if the button is not currently enabled.
  */
 #define KTRY_CLICK(module, button) do { \
-    QTimer::singleShot(100, Ekos::Manager::Instance(), [&]() { \
-        KTRY_GADGET(module, QPushButton, button); \
-        QVERIFY2(button->isEnabled(), QString("QPushButton '%1' is disabled and cannot be clicked").arg(#button).toStdString().c_str()); \
-        QTest::mouseClick(button, Qt::LeftButton); }); \
-    QTest::qWait(200); } while(false)
+    KTRY_GADGET(module, QPushButton, button); \
+    QTRY_VERIFY_WITH_TIMEOUT(button->isEnabled(), 5000); \
+    QTest::mouseClick(button, Qt::LeftButton); \
+    QTest::qWait(50); } while(false)
 
 /** @brief Helper to click a button from a certain module view (subroutine version for KTRY_CLICK).
  * @param module KStars module that holds the checkbox
  * @param button is the gadget name of the button to look for in the UI configuration.
+ * @note Uses animateClick() so callers can arm modal-dialog safety timers before exec() starts.
  * @warning Fails the test if the button is not currently enabled.
  */
 #define KTRY_CLICK_SUB(module, button) do { \
-    bool success = false; \
-    QTimer::singleShot(100, Ekos::Manager::Instance(), [&]() { \
-        KTRY_GADGET(module, QPushButton, button); \
-        QVERIFY2(button->isEnabled(), QString("QPushButton '%1' is disabled and cannot be clicked").arg(#button).toStdString().c_str()); \
-        QTest::mouseClick(button, Qt::LeftButton); success = true;}); \
-        KTRY_VERIFY_WITH_TIMEOUT_SUB(success, 1000);} while(false)
+    KTRY_GADGET_SUB(module, QPushButton, button); \
+    KTRY_VERIFY_WITH_TIMEOUT_SUB(button->isEnabled(), 5000); \
+    button->animateClick(); } while(false)
 
 /** @brief Helper to set a checkbox and verify whether it succeeded
  * @param module KStars module that holds the checkbox
@@ -342,6 +352,7 @@ do {\
     } while (false)
 
 #define CLOSE_MODAL_DIALOG(button_nr) do { \
+    QTRY_IMPL(QApplication::activeModalWidget() != nullptr, 5000); \
     QTimer::singleShot(1000, capture, [&]() { \
         QDialog * const dialog = qobject_cast <QDialog*> (QApplication::activeModalWidget()); \
         if (dialog) \
@@ -389,6 +400,9 @@ class TestEkosHelper : public QObject
         QString m_DustCapDevice = "";
         // Dome device
         QString m_DomeDevice = "";
+
+        // Extra devices to add via the UI (e.g., "Weather Simulator")
+        QStringList m_ExtraDevices;
 
         // Guider (PHD2 or Internal)
         QString m_Guider = "Internal";
@@ -446,6 +460,11 @@ class TestEkosHelper : public QObject
          * @param isDone will be true if everything succeeds
          */
         void fillProfile(bool *isDone);
+
+        /**
+         * @brief addDriver Add a driver to a profile
+         */
+        void addDriverToProfile(QString drivername);
 
         /**
          * @brief create a new EKOS profile
@@ -548,6 +567,72 @@ class TestEkosHelper : public QObject
         bool startAligning(double expTime);
 
         /**
+         * @brief Ensures a simulator profile named @p profileName exists in the Ekos profile
+         * database, creating or updating it if necessary, with the standard simulator
+         * drivers plus any additional INDI devices in @p extraDevices.
+         *
+         * Standard drivers always included (matches KTRY_EKOS_START_SIMULATORS):
+         *   - Telescope Simulator
+         *   - CCD Simulator
+         *   - Focuser Simulator
+         *   - Guide Simulator
+         *
+         * @p extraDevices — additional INDI driver names to include, e.g.:
+         *   "Weather Simulator", "Filter Simulator", "Dome Simulator"
+         *
+         * The profile is configured for a local INDI server.
+         * Calling this twice with the same arguments must be idempotent (no duplicates).
+         *
+         * @return true if profile was successfully created or updated.
+         */
+        static bool ensureSimulatorProfile(const QString &profileName,
+                                           const QStringList &extraDevices = {});
+
+        /**
+         * @brief Creates or updates a remote (client-only) INDI profile in the Profile Manager.
+         *
+         * The profile is configured in remote mode, connecting to @p host:@p port without
+         * starting a local INDI server process. If @p drivers is non-empty, those driver
+         * labels are added to the profile via ProfileEditor::setSettings so that DriverInfo
+         * objects are created and assigned a ClientManager on the next profile start.
+         *
+         * Typical use-cases:
+         *   - Connecting to an INDI server on a remote machine.
+         *   - Regression tests that need a profile whose connection is guaranteed to fail
+         *     (e.g. port 9999) so that the full failure-path of Manager::setClientFailed
+         *     and Manager::stop() can be exercised.
+         *
+         * Calling this twice with the same name is idempotent (the profile is updated
+         * in-place rather than duplicated).
+         *
+         * @param profileName   Name of the profile to create or update.
+         * @param host          Remote INDI server hostname (e.g. "localhost").
+         * @param port          Remote INDI server port (e.g. 7624 for real, 9999 for tests).
+         * @param drivers       Optional list of INDI driver labels to add (e.g. {"Telescope Simulator"}).
+         * @return true if the profile was successfully created or updated.
+         */
+        static bool ensureRemoteProfile(const QString &profileName,
+                                        const QString &host, int port,
+                                        const QStringList &drivers = {});
+
+        /**
+         * @brief Sets the simulated weather condition by writing to the WEATHER_CONTROL
+         * INDI property on the Weather Simulator driver, then waits for the
+         * scheduler's weatherStatus() to reflect the new state.
+         *
+         * @p alert  true  → WEATHER_ALERT (sets WEATHER_CONTROL "Weather" = 1)
+         *           false → WEATHER_OK    (sets WEATHER_CONTROL "Weather" = 0)
+         * @p scheduler    pointer to the running Scheduler instance
+         * @p timeoutMs    how long to wait for the scheduler to react
+         *
+         * @return true if the scheduler reflected the new weather state within
+         *         the timeout, false otherwise.
+         */
+        static bool setSimulatedWeather(bool alert,
+                                        QSharedPointer<Ekos::Scheduler> &scheduler,
+                                        int timeoutMs = 10000);
+
+        /**
          * @brief Check if astrometry files exist.
          * @return true iff astrometry files found
          */
@@ -580,13 +665,6 @@ class TestEkosHelper : public QObject
          * @brief update J2000 coordinates
          */
         void updateJ2000Coordinates(SkyPoint *target);
-
-        /**
-         * @brief Set a tree view combo to a given value
-         * @param combo box with tree view
-         * @param lookup target value
-         */
-        void setTreeviewCombo(QComboBox *combo, const QString lookup);
 
         /**
          * @brief Simple write-string-to-file utility.
@@ -708,7 +786,7 @@ class TestEkosHelper : public QObject
          */
         OAL::Scope *createScopeIfNecessary(QString model, QString vendor, QString type, double aperture, double focallenght);
 
-private:
+    private:
         // current mount status
         ISD::Mount::Status m_MountStatus { ISD::Mount::MOUNT_IDLE };
 

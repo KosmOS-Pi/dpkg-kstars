@@ -9,9 +9,7 @@
 #include "focusadaptor.h"
 #include "focusalgorithms.h"
 #include "focusfwhm.h"
-#if defined(HAVE_OPENCV)
 #include "focusblurriness.h"
-#endif
 #include "kstars.h"
 #include "kstarsdata.h"
 #include "Options.h"
@@ -55,7 +53,7 @@
 
 #include <cmath>
 
-#ifdef HAVE_DATAVISUALIZATION
+#ifdef HAVE_QTGRAPHS
 #include "aberrationinspector.h"
 #include "aberrationinspectorutils.h"
 #endif
@@ -724,6 +722,9 @@ void Focus::checkFilter()
             disconnect(m_FilterManager.get());
             m_FilterManager.reset();
         }
+        // Without a filter manager, any pending filter change can never complete
+        filterPositionPending = false;
+        fallbackFilterPending = false;
         return;
     }
 
@@ -768,7 +769,7 @@ bool Focus::setFocuser(ISD::Focuser *device)
     }
 
     checkFocuser();
-    emit focuserChanged(m_focuserId, device != nullptr);
+    Q_EMIT focuserChanged(m_focuserId, device != nullptr);
     return true;
 }
 
@@ -792,6 +793,10 @@ void Focus::checkFocuser()
                                        .arg(__FUNCTION__);
         }
         canAbsMove = canRelMove = canTimerMove = false;
+        // Reset the focus type too, otherwise canAutoFocus() keeps reporting the capability
+        // of a previously selected focuser (e.g. after switching to a train without focuser)
+        m_FocusType = FOCUS_MANUAL;
+        profilePlot->setFocusAuto(false);
         resetButtons();
         setFocusAlgorithm(static_cast<Algorithm> (m_OpsFocusProcess->focusAlgorithm->currentIndex()));
         return;
@@ -952,22 +957,21 @@ void Focus::getAbsFocusPosition()
 
     if (absMove)
     {
-        const auto &it = absMove->at(0);
-        currentPosition = static_cast<int>(it->getValue());
-        absMotionMax    = it->getMax();
-        absMotionMin    = it->getMin();
+        currentPosition = static_cast<int>(absMove[0].getValue());
+        absMotionMax    = absMove[0].getMax();
+        absMotionMin    = absMove[0].getMin();
 
-        absTicksSpin->setMinimum(it->getMin());
-        absTicksSpin->setMaximum(it->getMax());
-        absTicksSpin->setSingleStep(it->getStep());
+        absTicksSpin->setMinimum(absMove[0].getMin());
+        absTicksSpin->setMaximum(absMove[0].getMax());
+        absTicksSpin->setSingleStep(absMove[0].getStep());
 
         // Restrict the travel if needed
-        double const travel = std::abs(it->getMax() - it->getMin());
+        double const travel = std::abs(absMove[0].getMax() - absMove[0].getMin());
         m_OpsFocusMechanics->focusMaxTravel->setMaximum(travel);;
 
         absTicksLabel->setText(QString::number(currentPosition));
 
-        m_OpsFocusMechanics->focusTicks->setMaximum(it->getMax() / 2);
+        m_OpsFocusMechanics->focusTicks->setMaximum(absMove[0].getMax() / 2);
     }
 }
 
@@ -989,11 +993,11 @@ void Focus::processTemperatureSource(INDI::Property prop)
         if (m_LastSourceAutofocusTemperature != INVALID_VALUE)
         {
             delta = currentTemperatureSourceElement->value - m_LastSourceAutofocusTemperature;
-            emit newFocusTemperatureDelta(abs(delta), currentTemperatureSourceElement->value, opticalTrain());
+            Q_EMIT newFocusTemperatureDelta(std::abs(delta), currentTemperatureSourceElement->value, opticalTrain());
         }
         else
         {
-            emit newFocusTemperatureDelta(0, currentTemperatureSourceElement->value, opticalTrain());
+            Q_EMIT newFocusTemperatureDelta(0, currentTemperatureSourceElement->value, opticalTrain());
         }
 
         absoluteTemperatureLabel->setText(QString("%1 °C").arg(currentTemperatureSourceElement->value, 0, 'f', 2));
@@ -1007,6 +1011,18 @@ void Focus::processTemperatureSource(INDI::Property prop)
     }
 }
 
+QJsonObject Focus::temperatureState() const
+{
+    if (!currentTemperatureSourceElement)
+        return QJsonObject();
+
+    const double temperature = currentTemperatureSourceElement->value;
+    QJsonObject state = {{"absoluteTemperature", temperature}};
+    if (m_LastSourceAutofocusTemperature != INVALID_VALUE)
+        state["signedDeltaTemperature"] = temperature - m_LastSourceAutofocusTemperature;
+    return state;
+}
+
 void Focus::setLastFocusTemperature()
 {
     m_LastSourceAutofocusTemperature = currentTemperatureSourceElement ? currentTemperatureSourceElement->value : INVALID_VALUE;
@@ -1015,7 +1031,7 @@ void Focus::setLastFocusTemperature()
     deltaTemperatureLabel->setText(QString("0 °C"));
     deltaTemperatureLabel->setStyleSheet("color: lightgreen");
 
-    emit newFocusTemperatureDelta(0, -1e6, opticalTrain());
+    Q_EMIT newFocusTemperatureDelta(0, -1e6, opticalTrain());
 }
 
 void Focus::setLastFocusAlt()
@@ -1211,7 +1227,7 @@ void Focus::runAutoFocus(AutofocusReason autofocusReason, const QString &reasonI
     if (autofocusReason == AutofocusReason::FOCUS_USER_REQUEST)
     {
         forceInSeqAF->setChecked(false);
-        emit inSequenceAF(false, opticalTrain());
+        Q_EMIT inSequenceAF(false, opticalTrain());
     }
 
     inAutoFocus = true;
@@ -1381,7 +1397,7 @@ void Focus::runAutoFocus(AutofocusReason autofocusReason, const QString &reasonI
                                << " FWHM (θ):" << m_CFZUI->focusCFZSeeing->value();
 
     const double temperature = (currentTemperatureSourceElement) ? currentTemperatureSourceElement->value : INVALID_VALUE;
-    emit autofocusStarting(temperature, filter(), m_AutofocusReason, m_AutofocusReasonInfo);
+    Q_EMIT autofocusStarting(temperature, filter(), m_AutofocusReason, m_AutofocusReasonInfo, opticalTrain());
 
     appendLogText(i18n("Autofocus starting..."));
 
@@ -1391,7 +1407,7 @@ void Focus::runAutoFocus(AutofocusReason autofocusReason, const QString &reasonI
     if (m_GuidingSuspended == false && m_OpsFocusSettings->focusSuspendGuiding->isChecked())
     {
         m_GuidingSuspended = true;
-        emit suspendGuiding();
+        Q_EMIT suspendGuiding();
     }
 
     //emit statusUpdated(true);
@@ -1413,9 +1429,7 @@ void Focus::runAutoFocus(AutofocusReason autofocusReason, const QString &reasonI
             starFitting.reset(new CurveFitting());
             focusFWHM.reset(new FocusFWHM(m_ScaleCalc));
             focusFourierPower.reset(new FocusFourierPower(m_ScaleCalc));
-#if defined(HAVE_OPENCV)
             focusBlurriness.reset(new FocusBlurriness());
-#endif
             // Donut Buster
             initDonutProcessing();
             // Scan for Start Position
@@ -1521,7 +1535,7 @@ bool Focus::checkAFOptimisation(const AutofocusReason autofocusReason)
     }
 
     // We now have all the information required to move the focuser
-    if (abs(position - currentPosition) <= 1)
+    if (std::abs(position - currentPosition) <= 1)
     {
         // Focuser at correct position so nothing more to do
         dontRunAF = true;
@@ -1608,12 +1622,14 @@ CaptureHistory::FrameData Focus::calculateCurrentMeasureAndWeight()
         getFWHM(m_ImageData->getStarCenters(), &newFWHM, &newWeight);
         frameData.fwhm = newFWHM;
         frameData.measure = newFWHM;
+        frameData.weight = newWeight;
     }
     else if (m_StarMeasure == FOCUS_STAR_FOURIER_POWER)
     {
 
         getFourierPower(&newFourierPower, &newWeight);
         frameData.measure = newFourierPower;
+        frameData.weight = newWeight;
     }
     else if (m_StarMeasure == FOCUS_STAR_STDDEV || m_StarMeasure == FOCUS_STAR_SOBEL ||
              m_StarMeasure == FOCUS_STAR_LAPLASSIAN || m_StarMeasure == FOCUS_STAR_CANNY)
@@ -1623,6 +1639,7 @@ CaptureHistory::FrameData Focus::calculateCurrentMeasureAndWeight()
             roi = m_FocusView->isTrackingBoxEnabled() ? m_FocusView->getTrackingBox() : QRect();
         getBlurriness(m_StarMeasure, m_OpsFocusProcess->focusDenoise->isChecked(), &newBlurriness, &newWeight, roi);
         frameData.measure = newBlurriness;
+        frameData.weight = newWeight;
     }
     else
     {
@@ -1858,7 +1875,7 @@ void Focus::stop(Ekos::FocusState completionState)
 
     if (m_GuidingSuspended)
     {
-        emit resumeGuiding();
+        Q_EMIT resumeGuiding();
         m_GuidingSuspended = false;
     }
 }
@@ -2092,7 +2109,6 @@ bool Focus::focusOut(int ms, int speedFactor)
     startGotoB->setEnabled(false);
     if (ms <= 0)
         ms = m_OpsFocusMechanics->focusTicks->value();
-    ms = m_OpsFocusMechanics->focusTicks->value();
 
     // apply speed factor
     ms *= speedFactor;
@@ -2111,7 +2127,7 @@ bool Focus::changeFocus(int amount, bool updateDir)
 {
     // Retry capture if we stay at the same position
     // Allow 1 step of tolerance--Have seen stalls with amount==1.
-    if (inAutoFocus && abs(amount) <= 1)
+    if (inAutoFocus && std::abs(amount) <= 1)
     {
         if (m_RestartState == RESTART_NOW)
             // Restart in progress which is normally triggered by the completion of the focuser
@@ -2146,7 +2162,7 @@ bool Focus::changeFocus(int amount, bool updateDir)
         return true;
 
     const int newAmount = newPosition - currentPosition;
-    const int absNewAmount = abs(newAmount);
+    const int absNewAmount = std::abs(newAmount);
     const bool focusingOut = newAmount > 0;
     const QString dirStr = focusingOut ? i18n("outward") : i18n("inward");
     // update the m_LastFocusDirection unless in Iterative / Polynomial which controls this variable itself.
@@ -2165,7 +2181,7 @@ bool Focus::changeFocus(int amount, bool updateDir)
     {
         m_LastFocusSteps = newPosition;
         m_Focuser->moveAbs(newPosition);
-        appendLogText(i18n("Focusing %2 by %1 steps...", abs(absNewAmount), dirStr));
+        appendLogText(i18n("Focusing %2 by %1 steps...", std::abs(absNewAmount), dirStr));
     }
     else if (canRelMove)
     {
@@ -2220,11 +2236,13 @@ void Focus::handleFocusMotionTimeout()
     {
         QString focuser = m_Focuser->getDeviceName();
         appendLogText(i18n("Focus motion timed out (%1). Restarting focus driver %2", m_FocusMotionTimerCounter, focuser));
-        emit focuserTimedout(focuser);
+        Q_EMIT focuserTimedout(focuser);
 
-        QTimer::singleShot(5000, this, [ &, focuser]()
+        QTimer::singleShot(5000, this, [guard = QPointer<Focus>(this), focuser]()
         {
-            Focus::reconnectFocuser(focuser);
+            if (!guard)
+                return;
+            guard->reconnectFocuser(focuser);
         });
         return;
     }
@@ -2290,10 +2308,29 @@ void Focus::reconnectFocuser(const QString &focuser)
         return;
     }
 
-    QTimer::singleShot(5000, this, [ &, focuser]()
+    QTimer::singleShot(5000, this, [guard = QPointer<Focus>(this), focuser]()
     {
-        reconnectFocuser(focuser);
+        if (!guard)
+            return;
+        guard->reconnectFocuser(focuser);
     });
+}
+
+void Focus::reconnectDriver(const QString &camera)
+{
+    if (m_Camera && m_Camera->getDeviceName() == camera)
+    {
+        // Set state to IDLE so that checkCamera is processed
+        Ekos::FocusState currentState = m_state;
+        m_state = FOCUS_IDLE;
+        checkCamera();
+        // Restore state
+        m_state = currentState;
+
+        // Reset the counters and restart capture
+        captureTimeoutCounter = 0;
+        capture(focusExposure->value());
+    }
 }
 
 void Focus::processData(const QSharedPointer<FITSData> &data)
@@ -2473,8 +2510,6 @@ void Focus::getBlurriness(const StarMeasure starMeasure, const bool denoise, dou
     *blurriness = INVALID_STAR_MEASURE;
     *weight = 1.0;
 
-#if defined(HAVE_OPENCV)
-
     auto imageBuffer = m_ImageData->getImageBuffer();
 
     switch (m_ImageData->getStatistics().dataType)
@@ -2524,14 +2559,6 @@ void Focus::getBlurriness(const StarMeasure starMeasure, const bool denoise, dou
                                           " Cannot calc Blurriness";
             break;
     }
-#else
-    Q_UNUSED(starMeasure);
-    Q_UNUSED(denoise);
-    Q_UNUSED(roi);
-    Q_UNUSED(mosaicTile);
-    // This shouldn't occur in normal operation
-    qCDebug(KSTARS_EKOS_FOCUS) << "getBlurriness called when openCV not installed";
-#endif
 }
 
 double Focus::calculateStarWeight(const bool useWeights, const std::vector<double> values)
@@ -2686,25 +2713,26 @@ void Focus::settle(const FocusState completionState, const bool autoFocusUsed, c
                                       KSNotification::Focus);
             // Pass consistent Autofocus temperature to analyze
             if (m_FocusAlgorithm == FOCUS_LINEAR1PASS && curveFitting != nullptr)
-                emit autofocusComplete(m_LastSourceAutofocusTemperature, filter(), getAnalyzeData(),
-                                       m_OpsFocusProcess->focusUseWeights->isChecked(),
-                                       curveFitting->serialize(), linearFocuser->getTextStatus(R2));
+                Q_EMIT autofocusComplete(m_LastSourceAutofocusTemperature, filter(), getAnalyzeData(),
+                                         m_OpsFocusProcess->focusUseWeights->isChecked(),
+                                         curveFitting->serialize(), linearFocuser->getTextStatus(R2), opticalTrain());
             else
-                emit autofocusComplete(m_LastSourceAutofocusTemperature, filter(), getAnalyzeData(),
-                                       m_OpsFocusProcess->focusUseWeights->isChecked());
+                Q_EMIT autofocusComplete(m_LastSourceAutofocusTemperature, filter(), getAnalyzeData(),
+                                         m_OpsFocusProcess->focusUseWeights->isChecked(), "", "", opticalTrain());
         }
         else
         {
             if (failCode != FOCUS_FAIL_ADVISOR_COMPLETE)
                 KSNotification::event(QLatin1String("FocusFailed"), i18n("Autofocus operation failed"),
                                       KSNotification::Focus, KSNotification::Alert);
-            emit autofocusAborted(filter(), getAnalyzeData(), m_OpsFocusProcess->focusUseWeights->isChecked(), failCode, failCodeInfo);
+            Q_EMIT autofocusAborted(filter(), getAnalyzeData(), m_OpsFocusProcess->focusUseWeights->isChecked(), failCode,
+                                    failCodeInfo, opticalTrain());
         }
     }
 
     if (completionState == Ekos::FOCUS_COMPLETE)
     {
-        if (autoFocusUsed && fallbackFilterPending)
+        if (autoFocusUsed && fallbackFilterPending && m_FilterManager)
         {
             // Save the solution details for the filter used for the AF run before changing
             // filers to the fallback filter. Details for the fallback filter will be saved once that
@@ -2713,6 +2741,10 @@ void Focus::settle(const FocusState completionState, const bool autoFocusUsed, c
                     m_LastSourceAutofocusTemperature, m_LastSourceAutofocusAlt);
         }
     }
+
+    // The filter wheel may have been removed while settling, in which case we cannot return to the original filter
+    if (fallbackFilterPending && !m_FilterManager)
+        fallbackFilterPending = false;
 
     // Delay state notification if we have a locked filter pending return to original filter
     if (fallbackFilterPending)
@@ -2725,7 +2757,7 @@ void Focus::settle(const FocusState completionState, const bool autoFocusUsed, c
     else
         setState(completionState, failCode != FOCUS_FAIL_OPTIMISED_OUT);
 
-    if (autoFocusUsed && buildOffsetsUsed)
+    if (autoFocusUsed && buildOffsetsUsed && m_FilterManager)
         // If we are building filter offsets signal AF run is complete
         m_FilterManager->autoFocusComplete(completionState, currentPosition, m_LastSourceAutofocusTemperature,
                                            m_LastSourceAutofocusAlt);
@@ -2762,7 +2794,7 @@ void Focus::completeFocusProcedure(FocusState completionState, AutofocusFailReas
         {
             // Usually we'll record the AF information except for certain FocusAdvisor activities that are not complete AF runs
             if (plot)
-                emit redrawHFRPlot(polynomialFit.get(), currentPosition, lastFrame().hfr);
+                Q_EMIT redrawHFRPlot(polynomialFit.get(), currentPosition, lastFrame().hfr);
 
             appendLogText(i18np("Focus procedure completed after %1 iteration.",
                                 "Focus procedure completed after %1 iterations.", plot_position.count()));
@@ -2815,7 +2847,8 @@ void Focus::completeFocusProcedure(FocusState completionState, AutofocusFailReas
             // Bypass the rest of the function if we retry - we will fail if we could not move the focuser
             if (retry_focusing)
             {
-                emit autofocusAborted(filter(), getAnalyzeData(), m_OpsFocusProcess->focusUseWeights->isChecked(), failCode, failCodeInfo);
+                Q_EMIT autofocusAborted(filter(), getAnalyzeData(), m_OpsFocusProcess->focusUseWeights->isChecked(), failCode,
+                                        failCodeInfo, opticalTrain());
                 return;
             }
             else
@@ -2841,7 +2874,7 @@ void Focus::completeFocusProcedure(FocusState completionState, AutofocusFailReas
 
     // Refresh display if needed
     if (m_FocusAlgorithm == FOCUS_POLYNOMIAL && plot)
-        emit drawPolynomial(polynomialFit.get(), isVShapeSolution, true);
+        Q_EMIT drawPolynomial(polynomialFit.get(), isVShapeSolution, true);
 
     // Enforce settling duration. Note stop resets m_GuidingSuspended
     int const settleTime = m_GuidingSuspended ? m_OpsFocusSettings->focusGuideSettleTime->value() : 0;
@@ -2896,9 +2929,9 @@ void Focus::updateMeasurements()
     // Let signal the current HFR now depending on whether the focuser is absolute or relative
     // Outside of Focus we continue to rely on HFR and independent of which measure the user selected we always calculate HFR
     if (canAbsMove)
-        emit newHFR(lastFrame().hfr, currentPosition, inAutoFocus, opticalTrain());
+        Q_EMIT newHFR(lastFrame().hfr, currentPosition, inAutoFocus, opticalTrain());
     else
-        emit newHFR(lastFrame().hfr, -1, inAutoFocus, opticalTrain());
+        Q_EMIT newHFR(lastFrame().hfr, -1, inAutoFocus, opticalTrain());
 
     // update display of the measured values
     refreshMeasuresDisplay();
@@ -3199,9 +3232,9 @@ void Focus::setCaptureComplete()
     checkMosaicMaskLimits();
 
     // Emit the whole image
-    emit newImage(m_FocusView);
+    Q_EMIT newImage(m_FocusView);
     // Emit the tracking (bounding) box view. Used in Summary View
-    emit newStarPixmap(m_FocusView->getTrackingBoxPixmap(10));
+    Q_EMIT newStarPixmap(m_FocusView->getTrackingBoxPixmap(10));
 
     // If we are not looping; OR
     // If we are looping but we already have tracking box enabled; OR
@@ -3517,9 +3550,9 @@ QString Focus::getyAxisLabel(StarMeasure starMeasure)
 
 void Ekos::Focus::resetHFRPlot()
 {
-    emit initHFRPlot(getyAxisLabel(m_StarMeasure), getStarUnits(m_StarMeasure, m_StarUnits),
-                     m_OptDir == CurveFitting::OPTIMISATION_MINIMISE, m_OpsFocusProcess->focusUseWeights->isChecked(),
-                     inFocusLoop == false && inSingleCaptureMode == false && isPositionBased());
+    Q_EMIT initHFRPlot(getyAxisLabel(m_StarMeasure), getStarUnits(m_StarMeasure, m_StarUnits),
+                       m_OptDir == CurveFitting::OPTIMISATION_MINIMISE, m_OpsFocusProcess->focusUseWeights->isChecked(),
+                       inFocusLoop == false && inSingleCaptureMode == false && isPositionBased());
 }
 
 void Focus::clearDataPoints()
@@ -3634,15 +3667,15 @@ void Focus::plotLinearFocus()
 
     const bool outlier = false;
     if (incrementalChange)
-        emit newHFRPlotPosition(static_cast<double>(positions.last()), values.last(), (pow(weights.last(), -0.5)),
-                                outlier, params.initialStepSize, plt);
+        Q_EMIT newHFRPlotPosition(static_cast<double>(positions.last()), values.last(), (pow(weights.last(), -0.5)),
+                                  outlier, params.initialStepSize, plt);
     else
     {
-        emit initHFRPlot(getyAxisLabel(m_StarMeasure), getStarUnits(m_StarMeasure, m_StarUnits),
-                         m_OptDir == CurveFitting::OPTIMISATION_MINIMISE, params.useWeights, plt);
+        Q_EMIT initHFRPlot(getyAxisLabel(m_StarMeasure), getStarUnits(m_StarMeasure, m_StarUnits),
+                           m_OptDir == CurveFitting::OPTIMISATION_MINIMISE, params.useWeights, plt);
         for (int i = 0; i < positions.size(); ++i)
-            emit newHFRPlotPosition(static_cast<double>(positions[i]), values[i], (pow(weights.last(), -0.5)),
-                                    outlier, params.initialStepSize, plt);
+            Q_EMIT newHFRPlotPosition(static_cast<double>(positions[i]), values[i], (pow(weights.last(), -0.5)),
+                                      outlier, params.initialStepSize, plt);
     }
 
     // Plot the polynomial, if there are enough points.
@@ -3665,20 +3698,20 @@ void Focus::plotLinearFocus()
 
             if (polynomialFit->findMinimum(params.startPosition, searchMin, searchMax, &minPosition, &minValue))
             {
-                emit drawPolynomial(polynomialFit.get(), true, true, plt);
+                Q_EMIT drawPolynomial(polynomialFit.get(), true, true, plt);
 
                 // Only plot the first pass' min position if we're not done.
                 // Once we have a result, we don't want to display an intermediate minimum.
                 if (linearFocuser->isDone())
-                    emit minimumFound(-1, -1, plt);
+                    Q_EMIT minimumFound(-1, -1, plt);
                 else
-                    emit minimumFound(minPosition, minValue, plt);
+                    Q_EMIT minimumFound(minPosition, minValue, plt);
             }
             else
             {
                 // Didn't get a good polynomial fit.
-                emit drawPolynomial(polynomialFit.get(), false, false, plt);
-                emit minimumFound(-1, -1, plt);
+                Q_EMIT drawPolynomial(polynomialFit.get(), false, false, plt);
+                Q_EMIT minimumFound(-1, -1, plt);
             }
 
         }
@@ -3688,16 +3721,16 @@ void Focus::plotLinearFocus()
                                          params.optimisationDirection))
             {
                 R2 = curveFitting->calculateR2(static_cast<CurveFitting::CurveFit>(params.curveFit));
-                emit drawCurve(curveFitting.get(), true, true, plt);
+                Q_EMIT drawCurve(curveFitting.get(), true, true, plt);
 
                 // For Linear 1 Pass always display the minimum on the graph
-                emit minimumFound(minPosition, minValue, plt);
+                Q_EMIT minimumFound(minPosition, minValue, plt);
             }
             else
             {
                 // Didn't get a good fit.
-                emit drawCurve(curveFitting.get(), false, false, plt);
-                emit minimumFound(-1, -1, plt);
+                Q_EMIT drawCurve(curveFitting.get(), false, false, plt);
+                Q_EMIT minimumFound(-1, -1, plt);
             }
         }
     }
@@ -3705,7 +3738,7 @@ void Focus::plotLinearFocus()
     // Linear focuser might change the latest hfr with its relativeHFR scheme.
     HFROut->setText(QString("%1").arg(lastFrame().hfr * getStarUnits(m_StarMeasure, m_StarUnits), 0, 'f', 2));
 
-    emit setTitle(linearFocuser->getTextStatus(R2));
+    Q_EMIT setTitle(linearFocuser->getTextStatus(R2));
 
     if (!plt) HFRPlot->replot();
 }
@@ -3731,10 +3764,10 @@ void Focus::plotLinearFinalUpdates()
     if (!m_OpsFocusProcess->focusRefineCurveFit->isChecked())
     {
         // Display the CFZ on the graph
-        emit drawCFZ(linearFocuser->solution(), linearFocuser->solutionValue(), m_cfzSteps,
-                     m_CFZUI->focusCFZDisplayVCurve->isChecked());
+        Q_EMIT drawCFZ(linearFocuser->solution(), linearFocuser->solutionValue(), m_cfzSteps,
+                       m_CFZUI->focusCFZDisplayVCurve->isChecked());
         // Final updates to the graph title
-        emit finalUpdates(linearFocuser->getTextStatus(R2), plt);
+        Q_EMIT finalUpdates(linearFocuser->getTextStatus(R2), plt);
     }
     else
     {
@@ -3747,29 +3780,29 @@ void Focus::plotLinearFinalUpdates()
         linearFocuser->getPass1Measurements(&pass1Positions, &pass1Values, &pass1Weights, &pass1Outliers);
         const FocusAlgorithmInterface::FocusParams &params = linearFocuser->getParams();
 
-        emit initHFRPlot(getyAxisLabel(m_StarMeasure), getStarUnits(m_StarMeasure, m_StarUnits),
-                         m_OptDir == CurveFitting::OPTIMISATION_MINIMISE, m_OpsFocusProcess->focusUseWeights->isChecked(), plt);
+        Q_EMIT initHFRPlot(getyAxisLabel(m_StarMeasure), getStarUnits(m_StarMeasure, m_StarUnits),
+                           m_OptDir == CurveFitting::OPTIMISATION_MINIMISE, m_OpsFocusProcess->focusUseWeights->isChecked(), plt);
 
         for (int i = 0; i < pass1Positions.size(); ++i)
-            emit newHFRPlotPosition(static_cast<double>(pass1Positions[i]), pass1Values[i], (pow(pass1Weights[i], -0.5)),
-                                    pass1Outliers[i], params.initialStepSize, plt);
+            Q_EMIT newHFRPlotPosition(static_cast<double>(pass1Positions[i]), pass1Values[i], (pow(pass1Weights[i], -0.5)),
+                                      pass1Outliers[i], params.initialStepSize, plt);
 
         R2 = curveFitting->calculateR2(static_cast<CurveFitting::CurveFit>(params.curveFit));
-        emit drawCurve(curveFitting.get(), true, true, false);
+        Q_EMIT drawCurve(curveFitting.get(), true, true, false);
 
         // For Linear 1 Pass always display the minimum on the graph
-        emit minimumFound(linearFocuser->solution(), linearFocuser->solutionValue(), plt);
+        Q_EMIT minimumFound(linearFocuser->solution(), linearFocuser->solutionValue(), plt);
         // Display the CFZ on the graph
-        emit drawCFZ(linearFocuser->solution(), linearFocuser->solutionValue(), m_cfzSteps,
-                     m_CFZUI->focusCFZDisplayVCurve->isChecked());
+        Q_EMIT drawCFZ(linearFocuser->solution(), linearFocuser->solutionValue(), m_cfzSteps,
+                       m_CFZUI->focusCFZDisplayVCurve->isChecked());
         // Update the graph title
-        emit setTitle(linearFocuser->getTextStatus(R2), plt);
+        Q_EMIT setTitle(linearFocuser->getTextStatus(R2), plt);
     }
 }
 
 void Focus::startAberrationInspector()
 {
-#ifdef HAVE_DATAVISUALIZATION
+#ifdef HAVE_QTGRAPHS
     // Fill in the data structure to be passed to the Aberration Inspector
     AberrationInspector::abInsData data;
 
@@ -3794,6 +3827,8 @@ void Focus::startAberrationInspector()
     data.starUnits = getStarUnits(m_StarMeasure, m_StarUnits);
     data.cfzSteps = m_cfzSteps;
     data.isPositionBased = isPositionBased();
+    // Current optical train id so the Tilt Correction Advisory persists its settings per train.
+    data.opticalTrainID = OpticalTrainManager::Instance()->id(opticalTrainCombo->currentText());
 
     // Launch the Aberration Inspector.
     appendLogText(i18n("Launching Aberration Inspector run %1...", m_abInsRun));
@@ -3823,7 +3858,7 @@ bool Focus::initScanStartPos(const bool force, const int initialPosition)
     m_scanPosition.clear();
 
     appendLogText(i18n("Starting scan for initial focuser position."));
-    emit setTitle(QString(i18n("Scanning for starting position...")), true);
+    Q_EMIT setTitle(QString(i18n("Scanning for starting position...")), true);
 
     if (!changeFocus(initialPosition - currentPosition))
         completeFocusProcedure(Ekos::FOCUS_ABORTED, Ekos::FOCUS_FAIL_FOCUSER_NO_MOVE);
@@ -3867,13 +3902,13 @@ void Focus::scanStartPos()
     const int step = m_scanPosition.size();
     const int maxSteps = m_OpsFocusProcess->focusScanDatapoints->value();
     const int stepSize = m_OpsFocusMechanics->focusTicks->value() * m_OpsFocusProcess->focusScanStepSizeFactor->value();
-    emit newHFRPlotPosition(static_cast<double>(currentPosition), getLastMeasure(), pow(getLastMeasure(), -0.5), false,
-                            stepSize,
-                            true);
+    Q_EMIT newHFRPlotPosition(static_cast<double>(currentPosition), getLastMeasure(), pow(getLastWeight(), -0.5), false,
+                              stepSize,
+                              true);
     if (step < maxSteps)
     {
         // Collect more data
-        emit setTitle(QString(i18n("Scanning for starting position %1/%2", step, maxSteps)), true);
+        Q_EMIT setTitle(QString(i18n("Scanning for starting position %1/%2", step, maxSteps)), true);
         deltaPos = step * stepSize * std::pow(-1, step + 1);
     }
     else
@@ -3887,7 +3922,7 @@ void Focus::scanStartPos()
             deltaPos = m_scanPosition[min] - currentPosition;
             m_scanPosition.clear();
             m_scanMeasure.clear();
-            emit setTitle(QString(i18n("No scan minimum - widening search...")), true);
+            Q_EMIT setTitle(QString(i18n("No scan minimum - widening search...")), true);
         }
         else
         {
@@ -3900,7 +3935,7 @@ void Focus::scanStartPos()
             inScanStartPos = false;
             absIterations = 0;
             deltaPos = linearRequestedPosition - currentPosition;
-            emit setTitle(QString(i18n("Scan Start Position %1 Found", initialPosition)), true);
+            Q_EMIT setTitle(QString(i18n("Scan Start Position %1 Found", initialPosition)), true);
             appendLogText(i18n("Scan Start Position %1 found", initialPosition));
         }
     }
@@ -3931,7 +3966,7 @@ void Focus::autoFocusLinear()
                             && m_OpsFocusProcess->focusFramesCount->value() == 1;
     auto focusStars = useFocusStarsHFR || (m_FocusAlgorithm == FOCUS_LINEAR1PASS) ? &(m_ImageData->getStarCenters()) : nullptr;
 
-    linearRequestedPosition = linearFocuser->newMeasurement(currentPosition, getLastMeasure(), getLastMeasure(), focusStars);
+    linearRequestedPosition = linearFocuser->newMeasurement(currentPosition, getLastMeasure(), getLastWeight(), focusStars);
     if (m_FocusAlgorithm == FOCUS_LINEAR1PASS && linearFocuser->isDone() && linearFocuser->solution() != -1)
     {
         // Linear 1 Pass is done, graph is drawn, so just move to the focus position, and update the graph.
@@ -4015,7 +4050,7 @@ void Focus::autoFocusAbs()
     double targetPosition = 0;
     bool ignoreLimitedDelta = false;
 
-    QString deltaTxt = QString("%1").arg(fabs(lastFrame().hfr - minHFR) * 100.0, 0, 'g', 3);
+    QString deltaTxt = QString("%1").arg(std::abs(lastFrame().hfr - minHFR) * 100.0, 0, 'g', 3);
     QString HFRText  = QString("%1").arg(lastFrame().hfr, 0, 'g', 3);
 
     qCDebug(KSTARS_EKOS_FOCUS) << "===============================";
@@ -4084,7 +4119,7 @@ void Focus::autoFocusAbs()
         case FOCUS_IN:
         case FOCUS_OUT:
             if (reverseDir && focusInLimit && focusOutLimit &&
-                    fabs(lastFrame().hfr - minHFR) < (m_OpsFocusProcess->focusTolerance->value() / 100.0) && HFRInc == 0)
+                    std::abs(lastFrame().hfr - minHFR) < (m_OpsFocusProcess->focusTolerance->value() / 100.0) && HFRInc == 0)
             {
                 if (absIterations <= 2)
                 {
@@ -4110,13 +4145,13 @@ void Focus::autoFocusAbs()
             {
                 // Let's now limit the travel distance of the focuser
                 if (HFRInc >= 1 && m_LastFocusDirection == FOCUS_OUT && lastHFRPos < focusInLimit
-                        && fabs(lastFrame().hfr - lastHFR) > 0.1)
+                        && std::abs(lastFrame().hfr - lastHFR) > 0.1)
                 {
                     focusInLimit = lastHFRPos;
                     qCDebug(KSTARS_EKOS_FOCUS) << "New FocusInLimit " << focusInLimit;
                 }
                 else if (HFRInc >= 1 && m_LastFocusDirection == FOCUS_IN && lastHFRPos > focusOutLimit &&
-                         fabs(lastFrame().hfr - lastHFR) > 0.1)
+                         std::abs(lastFrame().hfr - lastHFR) > 0.1)
                 {
                     focusOutLimit = lastHFRPos;
                     qCDebug(KSTARS_EKOS_FOCUS) << "New FocusOutLimit " << focusOutLimit;
@@ -4203,12 +4238,12 @@ void Focus::autoFocusAbs()
                             targetPosition = round(min_position);
                             appendLogText(i18n("Found polynomial solution @ %1", QString::number(min_position, 'f', 0)));
 
-                            emit drawPolynomial(polynomialFit.get(), isVShapeSolution, true);
-                            emit minimumFound(min_position, min_hfr);
+                            Q_EMIT drawPolynomial(polynomialFit.get(), isVShapeSolution, true);
+                            Q_EMIT minimumFound(min_position, min_hfr);
                         }
                         else
                         {
-                            emit drawPolynomial(polynomialFit.get(), isVShapeSolution, false);
+                            Q_EMIT drawPolynomial(polynomialFit.get(), isVShapeSolution, false);
                         }
                     }
                 }
@@ -4294,19 +4329,19 @@ void Focus::autoFocusAbs()
             }
 
             // Restrict the target position even more with the maximum travel option
-            if (fabs(targetPosition - initialFocuserAbsPosition) > m_OpsFocusMechanics->focusMaxTravel->value())
+            if (std::abs(targetPosition - initialFocuserAbsPosition) > m_OpsFocusMechanics->focusMaxTravel->value())
             {
                 int minTravelLimit = qMax(0.0, initialFocuserAbsPosition - m_OpsFocusMechanics->focusMaxTravel->value());
                 int maxTravelLimit = qMin(absMotionMax, initialFocuserAbsPosition + m_OpsFocusMechanics->focusMaxTravel->value());
 
                 // In case we are asked to go below travel limit, but we are not there yet
                 // let us go there and see the result before aborting
-                if (fabs(currentPosition - minTravelLimit) > 10 && targetPosition < minTravelLimit)
+                if (std::abs(currentPosition - minTravelLimit) > 10 && targetPosition < minTravelLimit)
                 {
                     targetPosition = minTravelLimit;
                 }
                 // Same for max travel
-                else if (fabs(currentPosition - maxTravelLimit) > 10 && targetPosition > maxTravelLimit)
+                else if (std::abs(currentPosition - maxTravelLimit) > 10 && targetPosition > maxTravelLimit)
                 {
                     targetPosition = maxTravelLimit;
                 }
@@ -4354,7 +4389,7 @@ void Focus::addPlotPosition(int pos, double value, bool plot)
     plot_position.append(pos);
     plot_value.append(value);
     if (plot)
-        emit newHFRPlotPosition(static_cast<double>(pos), value, 1.0, false, pulseDuration);
+        Q_EMIT newHFRPlotPosition(static_cast<double>(pos), value, 1.0, false, pulseDuration);
 }
 
 void Focus::showEvent(QShowEvent *event)
@@ -4428,7 +4463,7 @@ void Focus::autoFocusRel()
 {
     static int noStarCount = 0;
     static double minHFR   = 1e6;
-    QString deltaTxt       = QString("%1").arg(fabs(lastFrame().hfr - minHFR) * 100.0, 0, 'g', 2);
+    QString deltaTxt       = QString("%1").arg(std::abs(lastFrame().hfr - minHFR) * 100.0, 0, 'g', 2);
     QString minHFRText     = QString("%1").arg(minHFR, 0, 'g', 3);
     QString HFRText        = QString("%1").arg(lastFrame().hfr, 0, 'g', 3);
 
@@ -4478,7 +4513,7 @@ void Focus::autoFocusRel()
 
         case FOCUS_IN:
         case FOCUS_OUT:
-            if (fabs(lastFrame().hfr - minHFR) < (m_OpsFocusProcess->focusTolerance->value() / 100.0) && HFRInc == 0)
+            if (std::abs(lastFrame().hfr - minHFR) < (m_OpsFocusProcess->focusTolerance->value() / 100.0) && HFRInc == 0)
             {
                 completeFocusProcedure(Ekos::FOCUS_COMPLETE, Ekos::FOCUS_FAIL_NONE);
             }
@@ -4559,7 +4594,7 @@ void Focus::autoFocusProcessPositionChange(IPState state)
         {
             // Add a check that the current position matches the requested position (within a tolerance)
             if (m_FocusAlgorithm == FOCUS_LINEAR || m_FocusAlgorithm == FOCUS_LINEAR1PASS)
-                if (abs(linearRequestedPosition - currentPosition) > m_OpsFocusMechanics->focusTicks->value())
+                if (std::abs(linearRequestedPosition - currentPosition) > m_OpsFocusMechanics->focusTicks->value())
                     qCDebug(KSTARS_EKOS_FOCUS) << QString("Focus positioning error: requested position %1, current position %2")
                                                .arg(linearRequestedPosition).arg(currentPosition);
 
@@ -4674,7 +4709,7 @@ void Focus::updateProperty(INDI::Property prop)
                 qCDebug(KSTARS_EKOS_FOCUS) << "Abs Focuser position changed to " << currentPosition << "State:" << pstateStr(
                                                currentPositionState);
                 absTicksLabel->setText(QString::number(currentPosition));
-                emit absolutePositionChanged(currentPosition);
+                Q_EMIT absolutePositionChanged(currentPosition);
             }
         }
         else
@@ -4702,7 +4737,7 @@ void Focus::updateProperty(INDI::Property prop)
                 if (focuserAdditionalMovement == 0)
                 {
                     inAdjustFocus = false;
-                    emit focusPositionAdjusted();
+                    Q_EMIT focusPositionAdjusted();
                     return;
                 }
             }
@@ -4712,7 +4747,7 @@ void Focus::updateProperty(INDI::Property prop)
                 if (focuserAdditionalMovement == 0)
                 {
                     inAFOptimise = false;
-                    emit focusAFOptimise();
+                    Q_EMIT focusAFOptimise();
                     return;
                 }
             }
@@ -4790,7 +4825,7 @@ void Focus::updateProperty(INDI::Property prop)
 
             currentPosition += pos->value;
             absTicksLabel->setText(QString::number(static_cast<int>(currentPosition)));
-            emit absolutePositionChanged(currentPosition);
+            Q_EMIT absolutePositionChanged(currentPosition);
         }
 
         if (inAdjustFocus && newState == IPS_OK)
@@ -4798,7 +4833,7 @@ void Focus::updateProperty(INDI::Property prop)
             if (focuserAdditionalMovement == 0)
             {
                 inAdjustFocus = false;
-                emit focusPositionAdjusted();
+                Q_EMIT focusPositionAdjusted();
                 return;
             }
         }
@@ -4808,7 +4843,7 @@ void Focus::updateProperty(INDI::Property prop)
             if (focuserAdditionalMovement == 0)
             {
                 inAFOptimise = false;
-                emit focusAFOptimise();
+                Q_EMIT focusAFOptimise();
                 return;
             }
         }
@@ -4872,7 +4907,7 @@ void Focus::updateProperty(INDI::Property prop)
                     << QString("Rel Focuser position moved %1 by %2 to %3")
                     .arg((m_LastFocusDirection == FOCUS_IN) ? "in" : "out").arg(pos->value).arg(currentPosition);
             absTicksLabel->setText(QString::number(static_cast<int>(currentPosition)));
-            emit absolutePositionChanged(currentPosition);
+            Q_EMIT absolutePositionChanged(currentPosition);
         }
 
         if (inAdjustFocus && newState == IPS_OK)
@@ -4880,7 +4915,7 @@ void Focus::updateProperty(INDI::Property prop)
             if (focuserAdditionalMovement == 0)
             {
                 inAdjustFocus = false;
-                emit focusPositionAdjusted();
+                Q_EMIT focusPositionAdjusted();
                 return;
             }
         }
@@ -4890,7 +4925,7 @@ void Focus::updateProperty(INDI::Property prop)
             if (focuserAdditionalMovement == 0)
             {
                 inAFOptimise = false;
-                emit focusAFOptimise();
+                Q_EMIT focusAFOptimise();
                 return;
             }
         }
@@ -4991,7 +5026,7 @@ void Focus::updateProperty(INDI::Property prop)
                 if (focuserAdditionalMovement == 0)
                 {
                     inAdjustFocus = false;
-                    emit focusPositionAdjusted();
+                    Q_EMIT focusPositionAdjusted();
                     return;
                 }
             }
@@ -5001,7 +5036,7 @@ void Focus::updateProperty(INDI::Property prop)
                 if (focuserAdditionalMovement == 0)
                 {
                     inAFOptimise = false;
-                    emit focusAFOptimise();
+                    Q_EMIT focusAFOptimise();
                     return;
                 }
             }
@@ -5027,7 +5062,7 @@ void Focus::updateProperty(INDI::Property prop)
 void Focus::appendLogText(const QString &text)
 {
     const QString logtext(m_Focuser == nullptr ? text : QString("[%1] %2").arg(m_Focuser->getDeviceName()).arg(text));
-    emit newLog(logtext);
+    Q_EMIT newLog(logtext);
 }
 
 void Focus::appendFocusLogText(const QString &text)
@@ -5035,7 +5070,7 @@ void Focus::appendFocusLogText(const QString &text)
     if (Options::focusLogging())
     {
         const QString logtext(m_Focuser == nullptr ? text : QString("[%1] %2").arg(m_Focuser->getDeviceName()).arg(text));
-        emit newFocusLog(logtext);
+        Q_EMIT newFocusLog(logtext);
     }
 }
 
@@ -5320,7 +5355,7 @@ void Focus::selectFocusStarFraction(double x, double y)
     // Focus view timer takes 50ms second to update, so let's emit afterwards.
     QTimer::singleShot(250, this, [this]()
     {
-        emit newImage(m_FocusView);
+        Q_EMIT newImage(m_FocusView);
     });
 }
 
@@ -5661,7 +5696,8 @@ void Focus::setAbsoluteFocusTicks()
 
 void Focus::syncTrackingBoxPosition()
 {
-    if (m_OpsFocusSettings->focusUseFullField->isChecked() || starCenter.isNull())
+    // The camera may have been removed while a frame was being processed
+    if (m_Camera == nullptr || m_OpsFocusSettings->focusUseFullField->isChecked() || starCenter.isNull())
         return;
 
     ISD::CameraChip *targetChip = m_Camera->getChip(ISD::CameraChip::PRIMARY_CCD);
@@ -5757,7 +5793,7 @@ void Focus::adjustFocusOffset(int value, bool useAbsoluteOffset)
         }
 
         qCDebug(KSTARS_EKOS_FOCUS) << "adjustFocusOffset called whilst" << str << "in progress. Ignoring...";
-        emit focusPositionAdjusted();
+        Q_EMIT focusPositionAdjusted();
         return;
     }
 
@@ -5937,7 +5973,7 @@ void Focus::setupFilterManager()
             if (m_GuidingSuspended == false && m_OpsFocusSettings->focusSuspendGuiding->isChecked())
             {
                 m_GuidingSuspended = true;
-                emit suspendGuiding();
+                Q_EMIT suspendGuiding();
             }
         }
     });
@@ -6033,7 +6069,7 @@ void Focus::connectFilterManager()
             QTimer::singleShot(m_OpsFocusMechanics->focusSettleTime->value() * 1000, this, [this]()
             {
                 m_GuidingSuspended = false;
-                emit resumeGuiding();
+                Q_EMIT resumeGuiding();
             });
         }
     });
@@ -6133,39 +6169,39 @@ void Focus::processCaptureTimeout()
 
     captureTimeoutCounter++;
 
-    if (captureTimeoutCounter >= 3)
+    if (m_Camera == nullptr)
+        return;
+
+    if (m_DeviceRestartCounter >= 3)
     {
         captureTimeoutCounter = 0;
-        m_MissingCameraCounter = 0;
+        m_DeviceRestartCounter = 0;
         captureTimeout.stop();
         appendLogText(i18n("Exposure timeout. Aborting..."));
         completeFocusProcedure(Ekos::FOCUS_ABORTED, Ekos::FOCUS_FAIL_CAPTURE_TIMEOUT);
+        return;
     }
-    else if (m_Camera)
-    {
-        appendLogText(i18n("Exposure timeout. Restarting exposure..."));
-        ISD::CameraChip *targetChip = m_Camera->getChip(ISD::CameraChip::PRIMARY_CCD);
-        targetChip->abortExposure();
 
-        capture(focusExposure->value());
-    }
-    // Don't allow this to happen all night. We will repeat checking (most likely for activeCamera()
-    // another 200s = 40 * 5s, but after that abort capture.
-    else if (m_MissingCameraCounter < 40)
+    if (captureTimeoutCounter > 3)
     {
-        m_MissingCameraCounter++;
-        qCDebug(KSTARS_EKOS_FOCUS) << "Unable to restart focus exposure as camera is missing, trying again in 5 seconds...";
-        QTimer::singleShot(5000, this, &Focus::processCaptureTimeout);
-    }
-    else
-    {
-        m_MissingCameraCounter = 0;
-        captureTimeoutCounter = 0;
+        appendLogText(i18n("Exposure timeout. Too many. Restarting driver."));
+        QString camera = m_Camera->getDeviceName();
         captureTimeout.stop();
-        appendLogText(i18n("Exposure timeout. Aborting..."));
-        completeFocusProcedure(Ekos::FOCUS_ABORTED, Ekos::FOCUS_FAIL_CAPTURE_TIMEOUT);
+        Q_EMIT driverTimedout(camera);
+        QTimer::singleShot(5000, this, [guard = QPointer<Focus>(this), camera]()
+        {
+            if (!guard)
+                return;
+            guard->m_DeviceRestartCounter++;
+            guard->reconnectDriver(camera);
+        });
+        return;
     }
 
+    appendLogText(i18n("Exposure timeout. Restarting exposure..."));
+    ISD::CameraChip *targetChip = m_Camera->getChip(ISD::CameraChip::PRIMARY_CCD);
+    targetChip->abortExposure();
+    capture(focusExposure->value());
 }
 
 void Focus::processCaptureErrorDefault()
@@ -6311,7 +6347,7 @@ void Focus::syncSettings()
 ///////////////////////////////////////////////////////////////////////////////////////////
 void Focus::settleSettings()
 {
-    emit settingsUpdated(getAllSettings());
+    Q_EMIT settingsUpdated(getAllSettings());
     // Save to optical train specific settings as well
     OpticalTrainSettings::Instance()->setOpticalTrainID(OpticalTrainManager::Instance()->id(opticalTrainCombo->currentText()));
     OpticalTrainSettings::Instance()->setOneSetting(OpticalTrainSettings::Focus, m_Settings);
@@ -6626,7 +6662,7 @@ void Focus::initConnections()
 
     connect(forceInSeqAF, &QCheckBox::toggled, this, [&](bool enabled)
     {
-        emit inSequenceAF(enabled, opticalTrain());
+        Q_EMIT inSequenceAF(enabled, opticalTrain());
     });
 
     // Update the focuser star detection if the detection algorithm selection changes.
@@ -6694,8 +6730,15 @@ void Focus::initConnections()
     // CFZ Panel
     connect(m_CFZUI->resetToOTB, &QPushButton::clicked, this, &Ekos::Focus::resetCFZToOT);
 
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    connect(m_CFZUI->focusCFZDisplayVCurve, &QCheckBox::checkStateChanged, this, [this](Qt::CheckState)
+    {
+        calcCFZ();
+    });
+#else
     connect(m_CFZUI->focusCFZDisplayVCurve, static_cast<void (QCheckBox::*)(int)>(&QCheckBox::stateChanged), this,
             &Ekos::Focus::calcCFZ);
+#endif
 
     connect(m_CFZUI->focusCFZAlgorithm, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this,
             &Ekos::Focus::calcCFZ);
@@ -7274,15 +7317,6 @@ void Focus::setFocusAlgorithm(Algorithm algorithm)
                     m_OpsFocusProcess->focusStarMeasure->addItems(m_StarMeasureText);
                     m_OpsFocusProcess->focusStarMeasure->setCurrentIndex(FOCUS_STAR_HFR);
                 }
-                // If we don't have openCV installed grey out the unavailable star measures. As opposed to just
-                // hiding these measures, this will remind folks that want to try these that they need to install openCV
-#if !defined(HAVE_OPENCV)
-                QStandardItemModel *model = dynamic_cast<QStandardItemModel *>(m_OpsFocusProcess->focusStarMeasure->model());
-                model->item(FOCUS_STAR_STDDEV, 0)->setEnabled(false);
-                model->item(FOCUS_STAR_SOBEL, 0)->setEnabled(false);
-                model->item(FOCUS_STAR_LAPLASSIAN, 0)->setEnabled(false);
-                model->item(FOCUS_STAR_CANNY, 0)->setEnabled(false);
-#endif
             }
             else if (m_FocusDetection != ALGORITHM_SEP || m_CurveFit == CurveFitting::FOCUS_QUADRATIC)
             {
@@ -7736,8 +7770,8 @@ void Focus::calcCFZ()
             break;
     }
     if (linearFocuser != nullptr && linearFocuser->isDone())
-        emit drawCFZ(linearFocuser->solution(), linearFocuser->solutionValue(), m_cfzSteps,
-                     m_CFZUI->focusCFZDisplayVCurve->isChecked());
+        Q_EMIT drawCFZ(linearFocuser->solution(), linearFocuser->solutionValue(), m_cfzSteps,
+                       m_CFZUI->focusCFZDisplayVCurve->isChecked());
 }
 
 // Calculate the CFZ of the camera in microns using
@@ -7778,7 +7812,7 @@ void Focus::setState(FocusState newState, const bool update)
     qCDebug(KSTARS_EKOS_FOCUS) << "Focus State changes from" << getFocusStatusString(m_state) << "to" << getFocusStatusString(
                                    newState);
     m_state = newState;
-    emit newStatus(m_state, opticalTrain(), update);
+    Q_EMIT newStatus(m_state, opticalTrain(), update);
 }
 
 void Focus::initView()
@@ -7806,9 +7840,7 @@ void Focus::initHelperObjects()
     starFitting.reset(new CurveFitting());
     focusFWHM.reset(new FocusFWHM(m_ScaleCalc));
     focusFourierPower.reset(new FocusFourierPower(m_ScaleCalc));
-#if defined(HAVE_OPENCV)
     focusBlurriness.reset(new FocusBlurriness());
-#endif
 
     // Adaptive Focus
     adaptFocus.reset(new AdaptiveFocus(this));
@@ -7863,12 +7895,15 @@ void Focus::setAllSettings(QVariantMap &settings)
     // Scrub the data just in case
     settings.remove(opticalTrainCombo->objectName());
 
+    QSet<QString> comboKeys;
+
     for (auto &name : settings.keys())
     {
         // Combo
         auto comboBox = findChild<QComboBox*>(name);
         if (comboBox)
         {
+            comboKeys.insert(name);
             syncControl(settings, name, comboBox);
             continue;
         }
@@ -7922,18 +7957,34 @@ void Focus::setAllSettings(QVariantMap &settings)
         }
     }
 
-    // Sync to options
+    // Sync to options. KSUtils::comboValueForGlobalSettings() stores the combo index
+    // for integer-backed kcfg entries and the displayed text for String/Double entries
+    // (e.g. timeSource/locationSource/focusBinning/guideBinning/alignISO), so a
+    // text-valued option is never overwritten with a bare index.
+    QVariantMap optionValues = settings;
+    for (auto &key : comboKeys)
+    {
+        auto cb = findChild<QComboBox*>(key);
+        // Skip combos that aren't populated yet (e.g. device-dependent combos
+        // before the device connects). currentIndex() would be -1 in that
+        // case, which must not overwrite the persisted option.
+        if (!cb || cb->count() == 0 || cb->currentIndex() < 0)
+        {
+            optionValues.remove(key);
+            continue;
+        }
+        optionValues[key] = KSUtils::comboValueForGlobalSettings(cb);
+    }
+    KSUtils::setGlobalSettings(optionValues);
+
+    // m_Settings and m_GlobalSettings keep the original string values
     for (auto &key : settings.keys())
     {
-        auto value = settings[key];
-        // Save immediately
-        Options::self()->setProperty(key.toLatin1(), value);
-
-        m_Settings[key] = value;
-        m_GlobalSettings[key] = value;
+        m_Settings[key] = settings[key];
+        m_GlobalSettings[key] = settings[key];
     }
 
-    emit settingsUpdated(getAllSettings());
+    Q_EMIT settingsUpdated(getAllSettings());
 
     // Save to optical train specific settings as well
     OpticalTrainSettings::Instance()->setOpticalTrainID(OpticalTrainManager::Instance()->id(opticalTrainCombo->currentText()));
@@ -8044,7 +8095,7 @@ void Focus::setupOpticalTrainManager()
             ProfileSettings::Instance()->setOneSetting(ProfileSettings::FocusOpticalTrain, id);
         }
         refreshOpticalTrain(id);
-        emit trainChanged();
+        Q_EMIT trainChanged();
     });
 }
 
@@ -8071,6 +8122,12 @@ void Focus::initOpticalTrain()
     }
 
     opticalTrainCombo->blockSignals(false);
+    // The selection above (construction-time default, or a profile/train
+    // list change) is made with signals blocked, so it never reaches
+    // currentIndexChanged's handler -- emit directly instead, so listeners
+    // (e.g. Analyze) see the train that's actually selected now, not only
+    // ones the user interactively picks from the combo.
+    Q_EMIT trainChanged();
 }
 
 void Focus::refreshOpticalTrain(const int id)
@@ -8085,6 +8142,10 @@ void Focus::refreshOpticalTrain(const int id)
     // cause settings to be updated, which in turn interferes with the persistence and
     // setup of settings in OpticalTrainSettings
     OpticalTrainSettings::Instance()->setOpticalTrainID(id);
+
+    // initialize the filter wheel first so that the focuser knows about the filter wheel
+    auto filterWheel = OpticalTrainManager::Instance()->getFilterWheel(name);
+    setFilterWheel(filterWheel);
 
     auto focuser = OpticalTrainManager::Instance()->getFocuser(name);
     setFocuser(focuser);
@@ -8119,21 +8180,18 @@ void Focus::refreshOpticalTrain(const int id)
         }
         else
         {
-            auto np = nvp->findWidgetByName("CCD_PIXEL_SIZE_X");
+            auto np = nvp.findWidgetByName("CCD_PIXEL_SIZE_X");
             if (np)
                 m_CcdPixelSizeX = np->getValue();
-            np = nvp->findWidgetByName("CCD_MAX_X");
+            np = nvp.findWidgetByName("CCD_MAX_X");
             if (np)
                 m_CcdWidth = np->getValue();
-            np = nvp->findWidgetByName("CCD_MAX_Y");
+            np = nvp.findWidgetByName("CCD_MAX_Y");
             if (np)
                 m_CcdHeight = np->getValue();
         }
     }
     setCamera(camera);
-
-    auto filterWheel = OpticalTrainManager::Instance()->getFilterWheel(name);
-    setFilterWheel(filterWheel);
 
     auto dustcap = OpticalTrainManager::Instance()->getDustCap(name);
     setDustCap(dustcap);

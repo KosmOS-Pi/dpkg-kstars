@@ -19,13 +19,62 @@ class BuildFilterOffsets : public QDialog, public Ui::buildOffsetsDialog
 
     public:
 
-        BuildFilterOffsets(QSharedPointer<FilterManager> filterManager);
+        // AFSolutionDetail is used to store data used to calculate adaptive focus position info
+        typedef struct
+        {
+            int position;
+            int adaptedPosition;
+            double temperature;
+            double deltaTemp;
+            double altitude;
+            double deltaAlt;
+            double ticksPerTemp;
+            double ticksPerAlt;
+            double deltaTicksTemperature;
+            double deltaTicksAltitude;
+            double deltaTicksTotal;
+        } AFSolutionDetail;
+
+        BuildFilterOffsets(FilterManager *filterManager);
         ~BuildFilterOffsets();
+
+        // ----- GUI -----
+        // Show and execute the dialog - reinitializes model/UI each time
+        Q_INVOKABLE void showDialog();
+
+        // ----- Programmatic API -----
+        // Initialize for a new build-filter-offsets session. Clears previous state.
+        void initialize();
+        // Select which filters to process. If empty or not called, all filters are used.
+        void setFilterSelection(const QStringList &filters);
+        // Set number of AF runs for a specific filter by name
+        void setNumAFRuns(const QString &filter, int runs);
+        // Set number of AF runs for all selected filters
+        void setNumAFRuns(int runs);
+        // Set the reference filter (defaults to first selected filter)
+        void setRefFilter(const QString &filter);
+        // Start the build-filter-offsets workflow. Emits processingComplete() when done.
+        void startProcessing();
+        // Persist the calculated offsets to FilterManager / database
+        void saveOffsets();
+
+        // ----- Results -----
+        // Returns all AF solution details
+        QVector < AFSolutionDetail > getAFSolutions() const;
+        // Returns map of filter name → calculated offset
+        QMap < QString, int > getCalculatedOffsets() const;
+        // Returns the list of selected filters
+        QStringList getSelectedFilters() const;
 
         // Used by build filter offsets utility to process the completion of an AF run.
         void autoFocusComplete(FocusState completionState, int currentPosition, double currentTemperature, double currentAlt);
 
-    signals:
+        // Get all settings
+        QVariantMap getAllSettings();
+        // Set all settings
+        void setAllSettings(const QVariantMap &settings);
+
+    Q_SIGNALS:
         // Trigger Autofocus
         void runAutoFocus(AutofocusReason autofocusReason, const QString &reasonInfo);
         // User has elected to abort Autofocus, pass on signal to FilterManager
@@ -34,10 +83,24 @@ class BuildFilterOffsets : public QDialog, public Ui::buildOffsetsDialog
         void newFocusOffset(int value, bool useAbsoluteOffset);
         // Emitted when filter change completed including all required actions
         void ready();
+        // Emitted when all processing is complete (queue empty, AF runs done)
+        void processingComplete();
+        // Emitted when a single filter's offset has been calculated or updated
+        void offsetCalculated(const QString &filter, int newOffset, int average);
+        void progressUpdated(int current, int total, const QString &status);
 
-    private slots:
+    public Q_SLOTS:
+        // Start the build process
+        Q_INVOKABLE void buildTheOffsets();
+        // Stop in-flight processing
+        Q_INVOKABLE void stopProcessing();
+        // Persist the calculated filter offsets
+        Q_INVOKABLE void saveTheOffsets();
+
+    private Q_SLOTS:
         void itemChanged(QStandardItem *item);
         void refChanged(QModelIndex index);
+        void updateStatusBar(const QString &message);
 
     private:
 
@@ -71,38 +134,18 @@ class BuildFilterOffsets : public QDialog, public Ui::buildOffsetsDialog
             int numAFRun;
         } buildOffsetsQItem;
 
-        // AFSolutionDetail is used to store data used to calculate adaptive focus position info
-        typedef struct
-        {
-            int position;
-            int adaptedPosition;
-            double temperature;
-            double deltaTemp;
-            double altitude;
-            double deltaAlt;
-            double ticksPerTemp;
-            double ticksPerAlt;
-            double deltaTicksTemperature;
-            double deltaTicksAltitude;
-            double deltaTicksTotal;
-        } AFSolutionDetail;
-
         // Function to setup signal/slots in and out of Build Filter Offsets
         void setupConnections();
-        // Setup the dialog GUI
+        // Setup the dialog GUI (per-show)
         void setupGUI();
+        // Setup the dialog GUI (one-time connections)
+        void setupGUIOnce();
         // Function to initialise resources for the build filter offsets dialog
         void initBuildFilterOffsets();
         // Setup the table widget
         void setupBuildFilterOffsetsTable();
         // Set the buttons state
         void setBuildFilterOffsetsButtons(const BFOButtonState state);
-        // Function to setup the work required to build the offsets
-        void buildTheOffsets();
-        // Function to stop in-flight processing, e.g AF runs
-        void stopProcessing();
-        // Function to persist the calculated filter offsets
-        void saveTheOffsets();
         // When all automated processing is  complete allow some cells to be editable
         void setCellsEditable();
         // Function to call Autofocus to build the filter offsets
@@ -124,34 +167,36 @@ class BuildFilterOffsets : public QDialog, public Ui::buildOffsetsDialog
         // Reload all AF positions processed so far depending on setting of adaptFocus checkbox
         void reloadPositions(const bool checked);
         // Return the column for the passed in ID
-        int getColumn(const BFOColID id);
+        int getColumn(const BFOColID id) const;
         // Get the number of AF runs for the passed in row
-        int getNumRuns(const int row);
+        int getNumRuns(const int row) const;
         // Get the maximum number of AF runs
-        int getMaxRuns();
+        int getMaxRuns() const;
 
         QStandardItemModel m_BFOModel;
 
-        QVector <QString> m_filters;
+        QVector < QString > m_filters;
+        QStringList m_selectedFilters;  // Which filters the user wants to process
         int m_refFilter { -1 };
         double m_refTemperature { INVALID_VALUE };
         double m_refAltitude { INVALID_VALUE };
 
-        QQueue<buildOffsetsQItem> m_buildOffsetsQ;
+        QQueue < buildOffsetsQItem > m_buildOffsetsQ;
         buildOffsetsQItem m_qItemInProgress;
 
-        QSharedPointer<FilterManager> m_filterManager;
+        FilterManager *m_filterManager {nullptr};
 
         bool m_inBuildOffsets { false };
         int m_rowIdx { 0 };
         int m_colIdx { 0 };
-        QPushButton *m_runButton;
-        QPushButton *m_stopButton;
+        QPushButton *m_runButton {nullptr};
+        QPushButton *m_stopButton {nullptr};
         bool m_problemFlag { false };
         bool m_stopFlag { false };
+        bool m_remoteStop { false };
         bool m_abortAFPending { false };
         bool m_tableInEditMode {false};
-        QVector<AFSolutionDetail> m_AFSolutions;
+        QVector < AFSolutionDetail > m_AFSolutions;
 };
 
 }

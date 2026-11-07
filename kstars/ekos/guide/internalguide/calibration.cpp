@@ -155,7 +155,7 @@ double Calibration::calculateRotation(double x, double y)
         return -1;
 
     // 90 or 270 degrees
-    if (fabs(x) < fabs(y) / 1000000.0)
+    if (std::abs(x) < std::abs(y) / 1000000.0)
     {
         phi = y > 0 ? 90.0 : 270;
     }
@@ -268,28 +268,40 @@ bool Calibration::calculate2D(
     calibrationAngleRA = phi_ra;
     calibrationAngleDEC = phi_dec;
 
-    if (ra_dec_is_CW_system)
-        phi_dec += 90;
-    else // ra-dec is standard CCW system
-        phi_dec -= 90;
-
-    if (phi_dec > 360)
-        phi_dec -= 360.0;
-    if (phi_dec < 0)
-        phi_dec += 360.0;
-
-    if (fabs(phi_dec - phi_ra) > 180)
+    if (Options::assumeDecOrthogonal())
     {
-        if (phi_ra > phi_dec)
-            phi_ra -= 360;
-        else
-            phi_dec -= 360;
+        // Use RA angle directly as the guide angle, bypassing the potentially
+        // noisy DEC angle measurement. The DEC pulse rate is still computed
+        // from the actual DEC movement distance below.
+        phi = phi_ra;
+        qCDebug(KSTARS_EKOS_GUIDE) << "AssumeDecOrthogonal: using phi_ra" << phi_ra
+                                   << "as guide angle (measured phi_dec was" << phi_dec << ")";
     }
+    else
+    {
+        if (ra_dec_is_CW_system)
+            phi_dec += 90;
+        else // ra-dec is standard CCW system
+            phi_dec -= 90;
 
-    // average angles
-    phi = (phi_ra + phi_dec) / 2;
-    if (phi < 0)
-        phi += 360.0;
+        if (phi_dec > 360)
+            phi_dec -= 360.0;
+        if (phi_dec < 0)
+            phi_dec += 360.0;
+
+        if (std::abs(phi_dec - phi_ra) > 180)
+        {
+            if (phi_ra > phi_dec)
+                phi_ra -= 360;
+            else
+                phi_dec -= 360;
+        }
+
+        // average angles
+        phi = (phi_ra + phi_dec) / 2;
+        if (phi < 0)
+            phi += 360.0;
+    }
 
     // setAngle sets the angle we'll use when guiding.
     // calibrationAngle is the saved angle to be stored.
@@ -351,7 +363,7 @@ QString Calibration::serialize() const
     QString decStr = std::isnan(calibrationDEC.Degrees()) ? "" : calibrationDEC.toHMSString(true, true);
     QString s =
         QString("%16,bx=%1,by=%2,pw=%3,ph=%4,fl=%5,ang=%6,angR=%7,angD=%8,"
-                "ramspas=%9,decmspas=%10,swap=%11,ra=%12,dec=%13,side=%14,when=%15,calEnd")
+            "ramspas=%9,decmspas=%10,swap=%11,ra=%12,dec=%13,side=%14,when=%15,calEnd")
         .arg(subBinX).arg(subBinY).arg(ccd_pixel_width).arg(ccd_pixel_height)
         .arg(focalMm).arg(calibrationAngle).arg(calibrationAngleRA)
         .arg(calibrationAngleDEC).arg(raPulseMsPerArcsecond)

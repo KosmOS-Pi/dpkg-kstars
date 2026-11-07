@@ -93,6 +93,7 @@
 #endif
 
 #include "xplanet/opsxplanet.h"
+#include "auxiliary/ksutils.h"
 
 #ifdef HAVE_NOTIFYCONFIG
 #include <KNotifyConfigWidget>
@@ -101,6 +102,9 @@
 #include <KActionMenu>
 
 #include <KToggleAction>
+#include <KRecentFilesAction>
+#include <KSharedConfig>
+#include <KConfigGroup>
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <KNSWidgets/dialog.h>
@@ -513,7 +517,7 @@ void KStars::slotDownload()
                         QMessageBox::critical(
                             this, i18n("Error"),
                             i18n("The catalog \"%1\" is corrupt.<br>Expected id=%2 but "
-                                 "got id=%3",
+                             "got id=%3",
                                  entry.name(), id, meta.second.id));
                         continue;
                     }
@@ -745,11 +749,11 @@ void KStars::slotINDIDriver()
     if (KMessageBox::warningContinueCancel(
                 nullptr,
                 i18n("INDI Device Manager should only be used by advanced technical users. "
-                     "It cannot be used with Ekos. Do you still want to open INDI device "
-                     "manager?"),
+         "It cannot be used with Ekos. Do you still want to open INDI device "
+         "manager?"),
                 i18n("INDI Device Manager"), KStandardGuiItem::cont(),
                 KStandardGuiItem::cancel(),
-                "indi_device_manager_warning") == KMessageBox::Cancel)
+    "indi_device_manager_warning") == KMessageBox::Cancel)
         return;
 
     QString indiServerDir = Options::indiServer();
@@ -1269,6 +1273,11 @@ void KStars::slotSetTime()
 //Set Time to CPU clock
 void KStars::slotSetTimeToNow()
 {
+    // Can be called over D-Bus before the sky map is created or after it is deleted.
+    // Changing the time updates sky objects, which also requires the sky map.
+    if (map() == nullptr)
+        return;
+
     data()->changeDateTime(KStarsDateTime::currentDateTimeUtc());
 
     if (Options::useAltAz())
@@ -1319,6 +1328,25 @@ void KStars::slotOpenFITS()
 #endif
 }
 
+void KStars::slotOpenRecent(const QUrl &imageURL)
+{
+#ifdef HAVE_CFITSIO
+    openFITS(imageURL);
+#else
+    Q_UNUSED(imageURL);
+#endif
+}
+
+void KStars::addToRecentFiles(const QUrl &url)
+{
+#ifdef HAVE_CFITSIO
+    if (m_RecentFilesAction && url.isLocalFile())
+        m_RecentFilesAction->addUrl(url);
+#else
+    Q_UNUSED(url);
+#endif
+}
+
 void KStars::slotBlink()
 {
 #ifdef HAVE_CFITSIO
@@ -1329,7 +1357,7 @@ void KStars::slotBlink()
 
 void KStars::slotStack()
 {
-#if defined(HAVE_WCSLIB) && defined(HAVE_CFITSIO) && defined(HAVE_OPENCV)
+#if defined(HAVE_CFITSIO)
     if (Options::liveStackerOwnProcess())
     {
         // Fire up Live Stacker as a separate process
@@ -1479,8 +1507,7 @@ void KStars::slotRunScript()
         // FIXME This is a hack and does not work on non-Linux systems
         // The Script Builder should generate files that can run cross-platform
         QProcess p;
-        QStringList arguments;
-        p.start(f.fileName(), arguments);
+        KSUtils::startProcess(p, f.fileName());
         if (!p.waitForStarted())
             return;
 
@@ -1504,8 +1531,8 @@ void KStars::slotPrint()
     {
         QString message =
             i18n("You can save printer ink by using the \"Star Chart\" "
-                 "color scheme, which uses a white background. Would you like to "
-                 "temporarily switch to the Star Chart color scheme for printing?");
+             "color scheme, which uses a white background. Would you like to "
+             "temporarily switch to the Star Chart color scheme for printing?");
 
         int answer = KMessageBox::warningContinueCancel(
                          nullptr, message, i18n("Switch to Star Chart Colors?"),
@@ -1540,7 +1567,7 @@ void KStars::slotToggleTimer()
     }
     else
     {
-        if (fabs(data()->clock()->scale()) > Options::slewTimeScale())
+        if (std::abs(data()->clock()->scale()) > Options::slewTimeScale())
             data()->clock()->setManualMode(true);
         data()->clock()->start();
         if (data()->clock()->isManualMode())
@@ -1887,7 +1914,8 @@ void KStars::slotTargetSymbol(bool flag)
     qDebug() << Q_FUNC_INFO << QString("slotTargetSymbol: %1 %2").arg(name).arg(flag);
 
     Q_ASSERT(name.startsWith("fov:"));
-    if (!name.startsWith("fov:")) {
+    if (!name.startsWith("fov:"))
+    {
         qCWarning(KSTARS) << "Invalid FOV action " << name << " does not start with prefix `fov:`";
         return;
     }
@@ -1976,7 +2004,8 @@ void KStars::slotHIPSSource()
 
     QString selectedSource = selectedAction->objectName(); // Use action's internal name so we don't have to deal with i18n()
     Q_ASSERT(selectedSource.startsWith("hips:"));
-    if (!selectedSource.startsWith("hips:")) {
+    if (!selectedSource.startsWith("hips:"))
+    {
         qCWarning(KSTARS) << "Invalid sender " << selectedSource << " for slotHIPSSource()";
         return;
     }
@@ -2196,6 +2225,12 @@ void KStars::slotAboutToQuit()
     }
     //explicitly save the colorscheme data to the config file
     data()->colorScheme()->saveToConfig();
+
+#ifdef HAVE_CFITSIO
+    // Persist the recently opened FITS files list.
+    if (m_RecentFilesAction)
+        m_RecentFilesAction->saveEntries(KSharedConfig::openConfig()->group(QStringLiteral("Recent Files")));
+#endif
 
     //synch the config file with the Config object
     writeConfig();

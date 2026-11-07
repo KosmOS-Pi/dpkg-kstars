@@ -9,7 +9,9 @@
 #include "Options.h"
 #include "kstarsdata.h"
 #include "indicom.h"
+#include "capturetypes.h"
 #include "ekos/auxiliary/rotatorutils.h"
+#include <ekos_capture_debug.h>
 
 namespace Ekos
 {
@@ -20,7 +22,7 @@ SequenceJobState::SequenceJobState(const QSharedPointer<CameraState> &sharedStat
     m_FlatSyncCheck.setInterval(1000);
     m_FlatSyncCheck.callOnTimeout(this, [this]()
     {
-        emit flatSyncFocus(targetFilterID);
+        Q_EMIT flatSyncFocus(targetFilterID);
     });
 
     // Monitor capture operations timeout
@@ -38,9 +40,38 @@ SequenceJobState::SequenceJobState(const QSharedPointer<CameraState> &sharedStat
         // If preparation is not complete by now, let should abort.
         if (!preparationCompleted())
         {
-            emit newLog(i18n("Capture operations timed out after %1 seconds.", Options::captureOperationsTimeout()));
+            // Map action enum values to readable names
+            static const QMap<CaptureWorkflowActionType, QString> actionNames =
+            {
+                {CAPTURE_ACTION_NONE, "NONE"},
+                {CAPTURE_ACTION_START, "START"},
+                {CAPTURE_ACTION_PAUSE, "PAUSE"},
+                {CAPTURE_ACTION_SUSPEND, "SUSPEND"},
+                {CAPTURE_ACTION_FILTER, "FILTER"},
+                {CAPTURE_ACTION_TEMPERATURE, "TEMPERATURE"},
+                {CAPTURE_ACTION_ROTATOR, "ROTATOR"},
+                {CAPTURE_ACTION_PREPARE_LIGHTSOURCE, "LIGHTSOURCE"},
+                {CAPTURE_ACTION_MOUNT_PARK, "MOUNT_PARK"},
+                {CAPTURE_ACTION_DOME_PARK, "DOME_PARK"},
+                {CAPTURE_ACTION_FLAT_SYNC_FOCUS, "FLAT_SYNC_FOCUS"},
+                {CAPTURE_ACTION_SCOPE_COVER, "SCOPE_COVER"},
+                {CAPTURE_ACTION_AUTOFOCUS, "AUTOFOCUS"},
+                {CAPTURE_ACTION_DITHER_REQUEST, "DITHER_REQUEST"},
+                {CAPTURE_ACTION_DITHER, "DITHER"},
+                {CAPTURE_ACTION_CHECK_GUIDING, "CHECK_GUIDING"},
+            };
+            QStringList pending;
+            for (auto it = prepareActions.constBegin(); it != prepareActions.constEnd(); ++it)
+            {
+                if (!it.value())
+                    pending << actionNames.value(it.key(), QString::number(it.key()));
+            }
+            qCDebug(KSTARS_EKOS_CAPTURE) << "Capture operations timed out after" << Options::captureOperationsTimeout()
+                                         << "seconds. Pending actions:" << pending.join(",")
+                                         << "Prep state:" << m_PreparationState;
+            Q_EMIT newLog(i18n("Capture operations timed out after %1 seconds.", Options::captureOperationsTimeout()));
             m_CaptureOperationsTimer.stop();
-            emit prepareComplete(false);
+            Q_EMIT prepareComplete(false);
         }
     });
 }
@@ -55,9 +86,21 @@ void SequenceJobState::setFrameType(CCDFrameType frameType)
 
 void SequenceJobState::initPreparation(bool isPreview)
 {
-    m_status      = JOB_BUSY;
-    m_isPreview   = isPreview;
-    wpScopeStatus = WP_NONE;
+    m_status           = JOB_BUSY;
+    m_isPreview        = isPreview;
+    wpScopeStatus      = WP_NONE;
+    // Explicitly reset to PREP_NONE so that temperature/rotator callbacks emitted
+    // during the brief window before PREP_BUSY is set are NOT silently discarded
+    // by preparationCompleted() (which now only returns true for PREP_COMPLETED).
+    // checkAllActionsReady() safely ignores calls during PREP_NONE via its
+    // "case PREP_NONE: break" branch, preventing premature prepareComplete().
+    m_PreparationState = PREP_NONE;
+    // Reset the cover query state so that the dialog is re-shown if the job is
+    // restarted after being externally aborted (e.g. user stop, guiding failure,
+    // captureOperationsTimeout) while a cover confirmation was still pending.
+    // The actual physical cover state (m_CameraState->m_ManualCoverState) is NOT
+    // reset here, so if the scope was already covered the dialog will not appear.
+    coverQueryState    = CAL_CHECK_TASK;
     m_CaptureOperationsTimer.start();
 }
 
@@ -67,6 +110,9 @@ void SequenceJobState::prepareLightFrameCapture(bool enforceCCDTemp, bool isPrev
     if (m_status == JOB_BUSY && enforceCCDTemp == m_enforceTemperature)
         return;
 
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Preparing light frame capture (enforce temp:" << enforceCCDTemp << "preview:" << isPreview
+                                 << ")";
+
     // initialize the states
     initPreparation(isPreview);
 
@@ -74,7 +120,7 @@ void SequenceJobState::prepareLightFrameCapture(bool enforceCCDTemp, bool isPrev
     setAllActionsReady();
 
     // disable batch mode for previews
-    emit setCCDBatchMode(!isPreview);
+    Q_EMIT setCCDBatchMode(!isPreview);
 
     // Check if we need to update temperature (only skip if the value is initialized and within the limits)
     prepareTemperatureCheck(enforceCCDTemp);
@@ -96,6 +142,9 @@ void SequenceJobState::prepareFlatFrameCapture(bool enforceCCDTemp, bool isPrevi
     if (m_status == JOB_BUSY && enforceCCDTemp == m_enforceTemperature)
         return;
 
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Preparing flat frame capture (enforce temp:" << enforceCCDTemp << "preview:" << isPreview
+                                 << ")";
+
     // initialize the states
     initPreparation(isPreview);
 
@@ -103,7 +152,7 @@ void SequenceJobState::prepareFlatFrameCapture(bool enforceCCDTemp, bool isPrevi
     setAllActionsReady();
 
     // disable batch mode for previews
-    emit setCCDBatchMode(!isPreview);
+    Q_EMIT setCCDBatchMode(!isPreview);
 
     // Check if we need to update temperature (only skip if the value is initialized and within the limits)
     prepareTemperatureCheck(enforceCCDTemp);
@@ -120,6 +169,9 @@ void SequenceJobState::prepareDarkFrameCapture(bool enforceCCDTemp, bool isPrevi
     if (m_status == JOB_BUSY && enforceCCDTemp == m_enforceTemperature)
         return;
 
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Preparing dark frame capture (enforce temp:" << enforceCCDTemp << "preview:" << isPreview
+                                 << ")";
+
     // initialize the states
     initPreparation(isPreview);
 
@@ -127,7 +179,7 @@ void SequenceJobState::prepareDarkFrameCapture(bool enforceCCDTemp, bool isPrevi
     setAllActionsReady();
 
     // disable batch mode for previews
-    emit setCCDBatchMode(!isPreview);
+    Q_EMIT setCCDBatchMode(!isPreview);
 
     // Check if we need to update temperature (only skip if the value is initialized and within the limits)
     prepareTemperatureCheck(enforceCCDTemp);
@@ -149,6 +201,29 @@ bool SequenceJobState::initCapture(CCDFrameType frameType, bool isPreview, bool 
     autoFocusReady = isAutofocusReady;
     m_fitsMode = mode;
     m_CaptureOperationsTimer.start();
+
+    {
+        // Map action enum values to readable names
+        static const QMap<CaptureWorkflowActionType, QString> actionNames =
+        {
+            {CAPTURE_ACTION_NONE, "NONE"}, {CAPTURE_ACTION_START, "START"},
+            {CAPTURE_ACTION_PAUSE, "PAUSE"}, {CAPTURE_ACTION_SUSPEND, "SUSPEND"},
+            {CAPTURE_ACTION_FILTER, "FILTER"}, {CAPTURE_ACTION_TEMPERATURE, "TEMPERATURE"},
+            {CAPTURE_ACTION_ROTATOR, "ROTATOR"}, {CAPTURE_ACTION_PREPARE_LIGHTSOURCE, "LIGHTSOURCE"},
+            {CAPTURE_ACTION_MOUNT_PARK, "MOUNT_PARK"}, {CAPTURE_ACTION_DOME_PARK, "DOME_PARK"},
+            {CAPTURE_ACTION_FLAT_SYNC_FOCUS, "FLAT_SYNC_FOCUS"}, {CAPTURE_ACTION_SCOPE_COVER, "SCOPE_COVER"},
+            {CAPTURE_ACTION_AUTOFOCUS, "AUTOFOCUS"}, {CAPTURE_ACTION_DITHER_REQUEST, "DITHER_REQUEST"},
+            {CAPTURE_ACTION_DITHER, "DITHER"}, {CAPTURE_ACTION_CHECK_GUIDING, "CHECK_GUIDING"},
+        };
+        QStringList actionList;
+        for (auto it = prepareActions.constBegin(); it != prepareActions.constEnd(); ++it)
+            actionList << QString("%1=%2").arg(actionNames.value(it.key(), QString::number(it.key())),
+                                               it.value() ? "ready" : "pending");
+        qCDebug(KSTARS_EKOS_CAPTURE) << "initCapture() targetFilter:" << targetFilterID
+                                     << "currentFilter:" << m_CameraState->currentFilterID
+                                     << "actions:" << actionList.join(", ")
+                                     << "filterPolicy:" << m_filterPolicy;
+    }
 
     //check for setting the target filter
     prepareTargetFilter(frameType, isPreview);
@@ -190,8 +265,9 @@ void SequenceJobState::checkAllActionsReady()
                         if (checkLightFrameScopeCoverOpen() != IPS_OK)
                             return;
 
+                        qCDebug(KSTARS_EKOS_CAPTURE) << "Light prep: complete, emitting prepareComplete()";
                         m_PreparationState = PREP_COMPLETED;
-                        emit prepareComplete();
+                        Q_EMIT prepareComplete();
                     }
                     break;
                 case FRAME_FLAT:
@@ -212,8 +288,9 @@ void SequenceJobState::checkAllActionsReady()
                     // all preparations ready, avoid doubled events
                     if (m_PreparationState == PREP_BUSY)
                     {
+                        qCDebug(KSTARS_EKOS_CAPTURE) << "Flat prep: complete, emitting prepareComplete()";
                         m_PreparationState = PREP_COMPLETED;
-                        emit prepareComplete();
+                        Q_EMIT prepareComplete();
                     }
                     break;
                 // darks and bias frames are handled in the same way
@@ -229,13 +306,14 @@ void SequenceJobState::checkAllActionsReady()
                     // 2. avoid doubled events
                     if (m_PreparationState == PREP_BUSY)
                     {
+                        qCDebug(KSTARS_EKOS_CAPTURE) << "Dark/Bias prep: complete, emitting prepareComplete()";
                         m_PreparationState = PREP_COMPLETED;
-                        emit prepareComplete();
+                        Q_EMIT prepareComplete();
                     }
                     break;
                 default:
                     // all other cases not refactored yet, preparation immediately completed
-                    emit prepareComplete();
+                    Q_EMIT prepareComplete();
                     break;
             }
             break;
@@ -244,9 +322,13 @@ void SequenceJobState::checkAllActionsReady()
         case PREP_INIT_CAPTURE:
             if (areActionsReady())
             {
-                // reset the state to avoid double events
-                m_PreparationState = PREP_NONE;
-                emit initCaptureComplete(m_fitsMode);
+                // Set PREP_COMPLETED (not PREP_NONE) so that post-capture signals from
+                // FilterManager (FILTER_CHANGE, FILTER_IDLE, etc.) emitted while the camera
+                // is exposing are silently discarded by preparationCompleted(). Using PREP_NONE
+                // here would mean those signals bypass the guard and corrupt the state machine.
+                // The next call to initPreparation() will reset the state to PREP_NONE cleanly.
+                m_PreparationState = PREP_COMPLETED;
+                Q_EMIT initCaptureComplete(m_fitsMode);
             }
             break;
 
@@ -272,6 +354,10 @@ void SequenceJobState::setAllActionsReady()
                 CAPTURE_ACTION_FILTER, CAPTURE_ACTION_ROTATOR, CAPTURE_ACTION_TEMPERATURE
             })
         setInitialized(action, false);
+
+    // reset the autofocus-triggered flag so FILTER_IDLE is not blocked at the start of
+    // a new preparation cycle (each cycle must decide independently whether AF was triggered)
+    m_filterAutofocusTriggered = false;
 }
 
 void SequenceJobState::prepareTargetFilter(CCDFrameType frameType, bool isPreview)
@@ -286,7 +372,7 @@ void SequenceJobState::prepareTargetFilter(CCDFrameType frameType, bool isPrevie
             if (isPreview || frameType != FRAME_LIGHT || autoFocusReady == false)
                 m_filterPolicy = static_cast<FilterManager::FilterPolicy>(m_filterPolicy & ~FilterManager::AUTOFOCUS_POLICY);
 
-            emit readFilterPosition();
+            Q_EMIT readFilterPosition();
         }
         else if (targetFilterID != m_CameraState->currentFilterID)
         {
@@ -300,8 +386,8 @@ void SequenceJobState::prepareTargetFilter(CCDFrameType frameType, bool isPrevie
             if (isPreview || frameType != FRAME_LIGHT || autoFocusReady == false)
                 m_filterPolicy = static_cast<FilterManager::FilterPolicy>(m_filterPolicy & ~FilterManager::AUTOFOCUS_POLICY);
 
-            emit changeFilterPosition(targetFilterID, m_filterPolicy);
-            emit prepareState(CAPTURE_CHANGING_FILTER);
+            Q_EMIT changeFilterPosition(targetFilterID, m_filterPolicy);
+            Q_EMIT prepareState(CAPTURE_CHANGING_FILTER);
         }
     }
 }
@@ -320,12 +406,12 @@ void SequenceJobState::prepareTemperatureCheck(bool enforceCCDTemp)
             // exactly this value no matter what the CCD temperature
             ignoreNextValue[CAPTURE_ACTION_TEMPERATURE] = true;
             // request setting temperature
-            emit setCCDTemperature(targetTemperature);
-            emit prepareState(CAPTURE_SETTING_TEMPERATURE);
+            Q_EMIT setCCDTemperature(targetTemperature);
+            Q_EMIT prepareState(CAPTURE_SETTING_TEMPERATURE);
         }
         // trigger setting current value first if not initialized
         else
-            emit readCurrentState(CAPTURE_SETTING_TEMPERATURE);
+            Q_EMIT readCurrentState(CAPTURE_SETTING_TEMPERATURE);
 
     }
 }
@@ -338,12 +424,12 @@ void SequenceJobState::prepareRotatorCheck()
         {
             prepareActions[CAPTURE_ACTION_ROTATOR] = false;
             double rawAngle = RotatorUtils::Instance()->calcRotatorAngle(targetPositionAngle);
-            emit prepareState(CAPTURE_SETTING_ROTATOR);
-            emit setRotatorAngle(rawAngle);
+            Q_EMIT prepareState(CAPTURE_SETTING_ROTATOR);
+            Q_EMIT setRotatorAngle(rawAngle);
         }
         // trigger setting current value first if not initialized
         else
-            emit readCurrentState(CAPTURE_SETTING_ROTATOR);
+            Q_EMIT readCurrentState(CAPTURE_SETTING_ROTATOR);
     }
 }
 
@@ -400,23 +486,38 @@ IPState SequenceJobState::checkFlatsCoverReady()
 
 IPState SequenceJobState::checkDarksCoverReady()
 {
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Checking darks cover ready...";
     IPState result = checkCalibrationPreActionsReady();;
 
     if (result == IPS_OK)
     {
         // 1. check if the CCD has a shutter
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Checking if camera has shutter...";
         result = checkHasShutter();
         if (result != IPS_OK)
+        {
+            qCDebug(KSTARS_EKOS_CAPTURE) << "Shutter check returned:" << result;
             return result;
+        }
 
         if (m_CameraState->hasDustCap)
+        {
+            qCDebug(KSTARS_EKOS_CAPTURE) << "Has dust cap, checking dust cap ready for FRAME_DARK";
             return checkDustCapReady(FRAME_DARK);
+        }
         // In case we have a wall action then we are facing a designated location and we can immediately continue to next step
         else if (m_CalibrationPreAction & CAPTURE_PREACTION_WALL)
+        {
+            qCDebug(KSTARS_EKOS_CAPTURE) << "Wall action configured, darks cover ready";
             return IPS_OK;
+        }
         else
+        {
+            qCDebug(KSTARS_EKOS_CAPTURE) << "No dust cap or wall, checking manual cover";
             return checkManualCoverReady(false);
+        }
     }
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Calibration pre-actions not ready:" << result;
     return result;
 }
 
@@ -429,8 +530,8 @@ IPState SequenceJobState::checkManualCoverReady(bool lightSourceRequired)
             return IPS_BUSY;
 
         // request asking the user to cover the scope manually with a light source
-        emit askManualScopeCover(i18n("Cover the telescope with an evenly illuminated light source."),
-                                 i18n("Flat Frame"), true);
+        Q_EMIT askManualScopeCover(i18n("Cover the telescope with an evenly illuminated light source."),
+                                   i18n("Flat Frame"), true);
         coverQueryState = CAL_CHECK_CONFIRMATION;
 
         return IPS_BUSY;
@@ -441,8 +542,8 @@ IPState SequenceJobState::checkManualCoverReady(bool lightSourceRequired)
         if (coverQueryState == CAL_CHECK_CONFIRMATION)
             return IPS_BUSY;
 
-        emit askManualScopeCover(i18n("Cover the telescope in order to take a dark exposure."),
-                                 i18n("Dark Exposure"), false);
+        Q_EMIT askManualScopeCover(i18n("Cover the telescope in order to take a dark exposure."),
+                                   i18n("Dark Exposure"), false);
 
         coverQueryState = CAL_CHECK_CONFIRMATION;
 
@@ -453,41 +554,50 @@ IPState SequenceJobState::checkManualCoverReady(bool lightSourceRequired)
 
 IPState SequenceJobState::checkDustCapReady(CCDFrameType frameType)
 {
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Checking dust cap ready for frame type:" << frameType
+                                 << "Current cap state:" << m_CameraState->getDustCapState();
+
     // turning on flat light running
-    if (m_CameraState->getLightBoxLightState() == CAP_LIGHT_BUSY  ||
-            m_CameraState->getDustCapState() == CAP_PARKING ||
-            m_CameraState->getDustCapState() == CAP_UNPARKING)
+    if (m_CameraState->getLightBoxLightState() == ISD::LightBox::LIGHT_BUSY  ||
+            m_CameraState->getDustCapState() == ISD::DustCap::CAP_PARKING ||
+            m_CameraState->getDustCapState() == ISD::DustCap::CAP_UNPARKING)
+    {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Dust cap busy (parking/unparking), returning IPS_BUSY";
         return IPS_BUSY;
+    }
     // error occurred
-    if (m_CameraState->getDustCapState() == CAP_ERROR)
+    if (m_CameraState->getDustCapState() == ISD::DustCap::CAP_ERROR)
         return IPS_ALERT;
 
     auto captureLights = (frameType == FRAME_LIGHT);
 
     // for flats open the cap and close it otherwise
-    CapState targetCapState = captureLights ? CAP_IDLE : CAP_PARKED;
+    ISD::DustCap::Status targetCapState = captureLights ? ISD::DustCap::CAP_IDLE : ISD::DustCap::CAP_PARKED;
     // If cap is parked, unpark it since dark cap uses external light source.
     if (m_CameraState->hasDustCap && m_CameraState->getDustCapState() != targetCapState)
     {
-        m_CameraState->setDustCapState(captureLights ? CAP_UNPARKING : CAP_PARKING);
-        emit parkDustCap(!captureLights);
-        emit newLog(captureLights ? i18n("Unparking dust cap...") : i18n("Parking dust cap..."));
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Dust cap state mismatch - current:" << m_CameraState->getDustCapState()
+                                     << "target:" << targetCapState << "Initiating" << (captureLights ? "unpark" : "park");
+        m_CameraState->setDustCapState(captureLights ? ISD::DustCap::CAP_UNPARKING : ISD::DustCap::CAP_PARKING);
+        Q_EMIT parkDustCap(!captureLights);
+        Q_EMIT newLog(captureLights ? i18n("Unparking dust cap...") : i18n("Parking dust cap..."));
         return IPS_BUSY;
     }
 
     auto captureFlats = (frameType == FRAME_FLAT);
-    LightState targetLightBoxStatus = captureFlats ? CAP_LIGHT_ON :
-                                      CAP_LIGHT_OFF;
+    ISD::LightBox::LightStatus targetLightBoxStatus = captureFlats ? ISD::LightBox::LIGHT_ON :
+        ISD::LightBox::LIGHT_OFF;
 
     if (m_CameraState->hasLightBox && m_CameraState->getLightBoxLightState() != targetLightBoxStatus)
     {
-        m_CameraState->setLightBoxLightState(CAP_LIGHT_BUSY);
-        emit setLightBoxLight(captureFlats);
-        emit newLog(captureFlats ? i18n("Turn light box light on...") : i18n("Turn light box light off..."));
+        m_CameraState->setLightBoxLightState(ISD::LightBox::LIGHT_BUSY);
+        Q_EMIT setLightBoxLight(captureFlats);
+        Q_EMIT newLog(captureFlats ? i18n("Turn light box light on...") : i18n("Turn light box light off..."));
         return IPS_BUSY;
     }
 
     // nothing more to do
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Dust cap ready - state matches target";
     return IPS_OK;
 }
 
@@ -501,8 +611,8 @@ IPState SequenceJobState::checkWallPositionReady(CCDFrameType frametype)
             switch (m_CameraState->getScopeParkState())
             {
                 case ISD::PARK_ERROR:
-                    emit newLog(i18n("Parking mount failed, aborting..."));
-                    emit abortCapture();
+                    Q_EMIT newLog(i18n("Parking mount failed, aborting..."));
+                    Q_EMIT abortCapture();
                     return IPS_ALERT;
                 case ISD::PARK_UNPARKING:
                 case ISD::PARK_PARKING:
@@ -510,16 +620,16 @@ IPState SequenceJobState::checkWallPositionReady(CCDFrameType frametype)
                 case ISD::PARK_PARKED:
                     // unpark the scope
                     wpScopeStatus = WP_UNPARKING;
-                    emit newLog(i18n("Unparking mount..."));
-                    emit setScopeParked(false);
+                    Q_EMIT newLog(i18n("Unparking mount..."));
+                    Q_EMIT setScopeParked(false);
                     return IPS_BUSY;
                 case ISD::PARK_UNKNOWN:
                     // retrieve the mount park state
-                    emit readCurrentMountParkState();
+                    Q_EMIT readCurrentMountParkState();
                     return IPS_BUSY;
                 case ISD::PARK_UNPARKED:
                     wpScopeStatus = WP_UNPARKED;
-                    emit newLog(i18n("Mount unparked."));
+                    Q_EMIT newLog(i18n("Mount unparked."));
                     // check what to do next
                     checkWallPositionReady(frametype);
                     break;
@@ -531,9 +641,9 @@ IPState SequenceJobState::checkWallPositionReady(CCDFrameType frametype)
             wallCoord.HorizontalToEquatorial(KStarsData::Instance()->lst(),
                                              KStarsData::Instance()->geo()->lat());
             wpScopeStatus = WP_SLEWING;
-            emit slewTelescope(wallCoord);
-            emit newLog(i18n("Mount slewing to wall position (az =%1 alt =%2)",
-                             wallCoord.az().toDMSString(), wallCoord.alt().toDMSString()));
+            Q_EMIT slewTelescope(wallCoord);
+            Q_EMIT newLog(i18n("Mount slewing to wall position (az =%1 alt =%2)",
+                               wallCoord.az().toDMSString(), wallCoord.alt().toDMSString()));
             return IPS_BUSY;
         }
         // wait until actions completed
@@ -543,25 +653,25 @@ IPState SequenceJobState::checkWallPositionReady(CCDFrameType frametype)
         else if (wpScopeStatus == WP_SLEW_COMPLETED)
         {
             wpScopeStatus = WP_TRACKING_BUSY;
-            emit setScopeTracking(false);
-            emit newLog(i18n("Slew to wall position complete, stop tracking."));
+            Q_EMIT setScopeTracking(false);
+            Q_EMIT newLog(i18n("Slew to wall position complete, stop tracking."));
             return IPS_BUSY;
         }
         else if (wpScopeStatus == WP_TRACKING_OFF)
-            emit newLog(i18n("Slew to wall position complete, tracking stopped."));
+            Q_EMIT newLog(i18n("Slew to wall position complete, tracking stopped."));
 
         // wall position reached, check if we have a light box to turn on for flats and off otherwise
         bool captureFlats = (frametype == FRAME_FLAT);
-        LightState targetLightState = (captureFlats ? CAP_LIGHT_ON :
-                                       CAP_LIGHT_OFF);
+        ISD::LightBox::LightStatus targetLightState = (captureFlats ? ISD::LightBox::LIGHT_ON :
+            ISD::LightBox::LIGHT_OFF);
 
         if (m_CameraState->hasLightBox == true)
         {
             if (m_CameraState->getLightBoxLightState() != targetLightState)
             {
-                m_CameraState->setLightBoxLightState(CAP_LIGHT_BUSY);
-                emit setLightBoxLight(captureFlats);
-                emit newLog(captureFlats ? i18n("Turn light box light on...") : i18n("Turn light box light off..."));
+                m_CameraState->setLightBoxLightState(ISD::LightBox::LIGHT_BUSY);
+                Q_EMIT setLightBoxLight(captureFlats);
+                Q_EMIT newLog(captureFlats ? i18n("Turn light box light on...") : i18n("Turn light box light off..."));
                 return IPS_BUSY;
             }
         }
@@ -579,20 +689,20 @@ IPState SequenceJobState::checkPreMountParkReady()
             case ISD::PARK_PARKED:
                 break;
             case ISD::PARK_ERROR:
-                emit newLog(i18n("Parking mount failed, aborting..."));
-                emit abortCapture();
+                Q_EMIT newLog(i18n("Parking mount failed, aborting..."));
+                Q_EMIT abortCapture();
                 return IPS_ALERT;
             case ISD::PARK_PARKING:
                 return IPS_BUSY;
             case ISD::PARK_UNPARKED:
             case ISD::PARK_UNPARKING:
                 // park the scope
-                emit setScopeParked(true);
-                emit newLog(i18n("Parking mount prior to calibration frames capture..."));
+                Q_EMIT setScopeParked(true);
+                Q_EMIT newLog(i18n("Parking mount prior to calibration frames capture..."));
                 return IPS_BUSY;
             case ISD::PARK_UNKNOWN:
                 // retrieve the mount park state
-                emit readCurrentMountParkState();
+                Q_EMIT readCurrentMountParkState();
                 return IPS_BUSY;
         }
     }
@@ -607,8 +717,8 @@ IPState SequenceJobState::checkPreDomeParkReady()
     {
         if (m_CameraState->getDomeState() == ISD::Dome::DOME_ERROR)
         {
-            emit newLog(i18n("Parking dome failed, aborting..."));
-            emit abortCapture();
+            Q_EMIT newLog(i18n("Parking dome failed, aborting..."));
+            Q_EMIT abortCapture();
             return IPS_ALERT;
         }
         else if (m_CameraState->getDomeState() == ISD::Dome::DOME_PARKING)
@@ -616,8 +726,8 @@ IPState SequenceJobState::checkPreDomeParkReady()
         else if (m_CameraState->getDomeState() != ISD::Dome::DOME_PARKED)
         {
             m_CameraState->setDomeState(ISD::Dome::DOME_PARKING);
-            emit setDomeParked(true);
-            emit newLog(i18n("Parking dome prior to calibration frames capture..."));
+            Q_EMIT setDomeParked(true);
+            Q_EMIT newLog(i18n("Parking dome prior to calibration frames capture..."));
             return IPS_BUSY;
         }
     }
@@ -637,7 +747,7 @@ IPState SequenceJobState::checkFlatSyncFocus()
     if (m_frameType == FRAME_FLAT && Options::flatSyncFocus() && flatSyncStatus != FS_COMPLETED)
     {
         flatSyncStatus = FS_BUSY;
-        emit flatSyncFocus(targetFilterID);
+        Q_EMIT flatSyncFocus(targetFilterID);
         return IPS_BUSY;
     }
     // everything ready
@@ -652,20 +762,20 @@ IPState SequenceJobState::checkHasShutter()
         return IPS_OK;
     // query the status
     m_CameraState->shutterStatus = SHUTTER_BUSY;
-    emit queryHasShutter();
+    Q_EMIT queryHasShutter();
     return IPS_BUSY;
 }
 
 IPState SequenceJobState::checkLightFrameScopeCoverOpen()
 {
     // Account for light box only (no dust cap)
-    if (m_CameraState->hasLightBox && m_CameraState->getLightBoxLightState() != CAP_LIGHT_OFF)
+    if (m_CameraState->hasLightBox && m_CameraState->getLightBoxLightState() != ISD::LightBox::LIGHT_OFF)
     {
-        if (m_CameraState->getLightBoxLightState() != CAP_LIGHT_BUSY)
+        if (m_CameraState->getLightBoxLightState() != ISD::LightBox::LIGHT_BUSY)
         {
-            m_CameraState->setLightBoxLightState(CAP_LIGHT_BUSY);
-            emit setLightBoxLight(false);
-            emit newLog(i18n("Turn light box light off..."));
+            m_CameraState->setLightBoxLightState(ISD::LightBox::LIGHT_BUSY);
+            Q_EMIT setLightBoxLight(false);
+            Q_EMIT newLog(i18n("Turn light box light off..."));
         }
         return IPS_BUSY;
     }
@@ -673,13 +783,13 @@ IPState SequenceJobState::checkLightFrameScopeCoverOpen()
     // If we have a dust cap, then we must unpark
     if (m_CameraState->hasDustCap)
     {
-        if (m_CameraState->getDustCapState() != CAP_IDLE)
+        if (m_CameraState->getDustCapState() != ISD::DustCap::CAP_IDLE)
         {
-            if (m_CameraState->getDustCapState() != CAP_UNPARKING)
+            if (m_CameraState->getDustCapState() != ISD::DustCap::CAP_UNPARKING)
             {
-                m_CameraState->setDustCapState(CAP_UNPARKING);
-                emit parkDustCap(false);
-                emit newLog(i18n("Unparking dust cap..."));
+                m_CameraState->setDustCapState(ISD::DustCap::CAP_UNPARKING);
+                Q_EMIT parkDustCap(false);
+                Q_EMIT newLog(i18n("Unparking dust cap..."));
             }
             return IPS_BUSY;
         }
@@ -697,7 +807,7 @@ IPState SequenceJobState::checkLightFrameScopeCoverOpen()
         if (coverQueryState == CAL_CHECK_CONFIRMATION)
             return IPS_BUSY;
 
-        emit askManualScopeOpen(m_CameraState->m_ManualCoverState == CameraState::MANUAL_COVER_CLOSED_LIGHT);
+        Q_EMIT askManualScopeOpen(m_CameraState->m_ManualCoverState == CameraState::MANUAL_COVER_CLOSED_LIGHT);
 
         return IPS_BUSY;
     }
@@ -718,30 +828,64 @@ void SequenceJobState::setInitialized(CaptureWorkflowActionType action, bool ini
 
 void SequenceJobState::setCurrentFilterID(int value)
 {
-    // ignore events if preparation is already completed
-    if (preparationCompleted())
-        return;
-
+    // Always keep currentFilterID in sync with hardware reality.
+    // Other modules (e.g. Align) may change the filter outside of Capture's
+    // preparation cycle (notably during post-meridian-flip plate solving).
+    // If we skip this update, initCapture()'s prepareTargetFilter() will see a
+    // stale value and fail to restore the correct capture filter.
     m_CameraState->currentFilterID = value;
+
+    // Skip action-triggering logic if preparation is already completed —
+    // we only need the state tracking above, not the filter-change commands.
+    if (preparationCompleted())
+    {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Current Filter ID" << value <<
+                                        "updated (preparation already complete, no action triggered).";
+        return;
+    }
+
     // Signal the FilterManager if we need a new targetFilterID or a new autofocus on that filter
     if (isInitialized(CAPTURE_ACTION_FILTER) == false &&
             (value != targetFilterID || m_filterPolicy & FilterManager::AUTOFOCUS_POLICY))
     {
         // mark filter preparation action
-        // TODO introduce settle time
         prepareActions[CAPTURE_ACTION_FILTER] = false;
 
-        emit changeFilterPosition(targetFilterID, m_filterPolicy);
-        emit prepareState(CAPTURE_CHANGING_FILTER);
+        // Pre-register AUTOFOCUS as not-ready whenever AUTOFOCUS_POLICY is set in the filter policy.
+        // FilterManager will always call setFilterStatus(FILTER_AUTOFOCUS) when AUTOFOCUS_POLICY is
+        // present — regardless of whether the filter physically needs to move or is already at target.
+        // Without this pre-registration, checkAllActionsReady() can fire the moment the filter
+        // position is confirmed (FILTER=true, AUTOFOCUS not yet in map → areActionsReady() = true),
+        // causing prepareComplete()/initCaptureComplete() to fire prematurely before autofocus runs.
+        // This guard is intentionally NOT conditioned on (value != targetFilterID): the race exists
+        // equally when the filter is already at target, because FilterManager still queues
+        // FILTER_AUTOFOCUS asynchronously based solely on the policy flags.
+        // Safety: if AUTOFOCUS_POLICY is absent (e.g. stripped because autoFocusReady==false),
+        // FilterManager emits FILTER_IDLE without ever calling setFilterStatus(FILTER_AUTOFOCUS),
+        // so AUTOFOCUS never enters the map and areActionsReady() will naturally return true. ✓
+        if (m_filterPolicy & FilterManager::AUTOFOCUS_POLICY)
+        {
+            qCDebug(KSTARS_EKOS_CAPTURE) << "Pre-registering AUTOFOCUS action as not ready "
+                                            "(AUTOFOCUS_POLICY is set).";
+            prepareActions[CAPTURE_ACTION_AUTOFOCUS] = false;
+        }
+
+        Q_EMIT changeFilterPosition(targetFilterID, m_filterPolicy);
+        Q_EMIT prepareState(CAPTURE_CHANGING_FILTER);
     }
     setInitialized(CAPTURE_ACTION_FILTER, true);
 
     if (value == targetFilterID)
+    {
         prepareActions[CAPTURE_ACTION_FILTER] = true;
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Filter reached target" << targetFilterID
+                                     << "AUTOFOCUS pending:" << (prepareActions.contains(CAPTURE_ACTION_AUTOFOCUS)
+                                             && !prepareActions[CAPTURE_ACTION_AUTOFOCUS]);
+    }
     else if (value < 0)
     {
         m_PreparationState = PREP_NONE;
-        emit prepareComplete(false);
+        Q_EMIT prepareComplete(false);
         return;
     }
 
@@ -764,7 +908,7 @@ void SequenceJobState::setCurrentCCDTemperature(double currentTemperature)
     if (isInitialized(CAPTURE_ACTION_TEMPERATURE))
     {
         if (m_enforceTemperature == false
-                || fabs(targetTemperature - currentTemperature) <= Options::maxTemperatureDiff())
+                || std::abs(targetTemperature - currentTemperature) <= Options::maxTemperatureDiff())
             prepareActions[CAPTURE_ACTION_TEMPERATURE] = true;
 
         checkAllActionsReady();
@@ -773,7 +917,7 @@ void SequenceJobState::setCurrentCCDTemperature(double currentTemperature)
     {
         setInitialized(CAPTURE_ACTION_TEMPERATURE, true);
         if (m_enforceTemperature == false
-                || fabs(targetTemperature - currentTemperature) <= Options::maxTemperatureDiff())
+                || std::abs(targetTemperature - currentTemperature) <= Options::maxTemperatureDiff())
         {
             prepareActions[CAPTURE_ACTION_TEMPERATURE] = true;
             checkAllActionsReady();
@@ -797,7 +941,7 @@ void SequenceJobState::setCurrentRotatorPositionAngle(double rotatorAngle, IPSta
     {
         // TODO introduce settle time
         // TODO make sure rotator has fully stopped -> see 'align.cpp' captureAndSolve()
-        if (fabs(currentPositionAngle - targetPositionAngle) * 60 <= Options::astrometryRotatorThreshold()
+        if (std::abs(currentPositionAngle - targetPositionAngle) * 60 <= Options::astrometryRotatorThreshold()
                 && state != IPS_BUSY)
             prepareActions[CAPTURE_ACTION_ROTATOR] = true;
 
@@ -806,7 +950,7 @@ void SequenceJobState::setCurrentRotatorPositionAngle(double rotatorAngle, IPSta
     else
     {
         setInitialized(CAPTURE_ACTION_ROTATOR, true);
-        if (fabs(currentPositionAngle - targetPositionAngle) * 60 <= Options::astrometryRotatorThreshold()
+        if (std::abs(currentPositionAngle - targetPositionAngle) * 60 <= Options::astrometryRotatorThreshold()
                 && state != IPS_BUSY)
         {
             prepareActions[CAPTURE_ACTION_ROTATOR] = true;
@@ -823,13 +967,18 @@ void SequenceJobState::setFocusStatus(FocusState state)
 {
     // ignore events if preparation is already completed
     if (preparationCompleted())
+    {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Focus status" << state << "received but preparation already complete - ignoring.";
         return;
+    }
 
     switch (state)
     {
         case FOCUS_COMPLETE:
-            // did we wait for a successful autofocus run?
-            if (prepareActions[CAPTURE_ACTION_AUTOFOCUS] == false)
+            // Autofocus completed successfully — clear the trigger flag and release AUTOFOCUS.
+            m_filterAutofocusTriggered = false;
+            if (prepareActions.contains(CAPTURE_ACTION_AUTOFOCUS) &&
+                    prepareActions[CAPTURE_ACTION_AUTOFOCUS] == false)
             {
                 prepareActions[CAPTURE_ACTION_AUTOFOCUS] = true;
                 checkAllActionsReady();
@@ -837,8 +986,9 @@ void SequenceJobState::setFocusStatus(FocusState state)
             break;
         case FOCUS_ABORTED:
         case FOCUS_FAILED:
-            // finish preparation with failure
-            emit prepareComplete(false);
+            // Autofocus failed — clear the trigger flag and finish preparation with failure.
+            m_filterAutofocusTriggered = false;
+            Q_EMIT prepareComplete(false);
             break;
         default:
             // in all other cases do nothing
@@ -867,56 +1017,95 @@ void SequenceJobState::updateManualScopeCover(bool closed, bool success, bool li
     // cancelled
     else
     {
-        m_CameraState->shutterStatus = SHUTTER_UNKNOWN;
+        // Do NOT reset shutterStatus here: the shutter state was already correctly
+        // determined (camera is in shutterlessCCDs or shutterfulCCDs). Resetting it
+        // to SHUTTER_UNKNOWN would force a redundant re-query on the next job run,
+        // creating an unnecessary re-entrant call chain.
         coverQueryState = CAL_CHECK_TASK;
         // abort, no further checks
-        emit abortCapture();
+        Q_EMIT abortCapture();
     }
 }
 
 void SequenceJobState::lightBoxLight(bool on)
 {
-    // ignore events if preparation is already completed
-    if (preparationCompleted())
-        return;
+    // ALWAYS update the state to reflect what Ekos commanded
+    m_CameraState->setLightBoxLightState(on ? ISD::LightBox::LIGHT_ON : ISD::LightBox::LIGHT_OFF);
 
-    m_CameraState->setLightBoxLightState(on ? CAP_LIGHT_ON : CAP_LIGHT_OFF);
-    emit newLog(i18n(on ? "Light box on." : "Light box off."));
-    // re-run checks
-    checkAllActionsReady();
+    // Only re-run checks if preparation is not completed
+    if (!preparationCompleted())
+        checkAllActionsReady();
+}
+
+void SequenceJobState::lightBoxStateChanged(ISD::LightBox::LightStatus status)
+{
+    // Only log if the state has actually changed
+    if (m_CameraState->getLightBoxLightState() != status)
+    {
+        switch (status)
+        {
+            case ISD::LightBox::LIGHT_ON:
+                Q_EMIT newLog(i18n("Light box light turned on."));
+                break;
+            case ISD::LightBox::LIGHT_OFF:
+                Q_EMIT newLog(i18n("Light box light turned off."));
+                break;
+            case ISD::LightBox::LIGHT_BUSY:
+                Q_EMIT newLog(i18n("Light box busy."));
+                break;
+            case ISD::LightBox::LIGHT_ERROR:
+                Q_EMIT newLog(i18n("Light box error."));
+                break;
+            default:
+                break;
+        }
+    }
+
+    // ALWAYS update the state to reflect actual hardware state
+    m_CameraState->setLightBoxLightState(status);
+
+    // Only re-run checks if preparation is not completed
+    if (!preparationCompleted())
+        checkAllActionsReady();
 }
 
 void SequenceJobState::dustCapStateChanged(ISD::DustCap::Status status)
 {
-    // ignore events if preparation is already completed
-    if (preparationCompleted())
-        return;
-
-    switch (status)
+    // ALWAYS update the state to reflect actual hardware state
+    // Only log if the state has actually changed
+    if (m_CameraState->getDustCapState() != status)
     {
-        case ISD::DustCap::CAP_ERROR:
-            emit newLog(i18n("Dust cap error occurred."));
-            emit abortCapture();
-            break;
-        case ISD::DustCap::CAP_IDLE:
-            emit newLog(i18n("Dust cap is idle."));
-            break;
-        case ISD::DustCap::CAP_PARKED:
-            emit newLog(i18n("Dust cap is parked."));
-            break;
-        case ISD::DustCap::CAP_PARKING:
-            emit newLog(i18n("Dust cap is parking..."));
-            break;
-        case ISD::DustCap::CAP_UNPARKING:
-            emit newLog(i18n("Dust cap is unparking..."));
-            break;
-        default:
-            emit newLog(i18n("Dust cap status unknown."));
-            break;
+        switch (status)
+        {
+            case ISD::DustCap::CAP_ERROR:
+                Q_EMIT newLog(i18n("Dust cap error occurred."));
+                // Only abort if we're in active preparation
+                if (!preparationCompleted())
+                    Q_EMIT abortCapture();
+                break;
+            case ISD::DustCap::CAP_IDLE:
+                Q_EMIT newLog(i18n("Dust cap is idle."));
+                break;
+            case ISD::DustCap::CAP_PARKED:
+                Q_EMIT newLog(i18n("Dust cap is parked."));
+                break;
+            case ISD::DustCap::CAP_PARKING:
+                Q_EMIT newLog(i18n("Dust cap is parking..."));
+                break;
+            case ISD::DustCap::CAP_UNPARKING:
+                Q_EMIT newLog(i18n("Dust cap is unparking..."));
+                break;
+            default:
+                Q_EMIT newLog(i18n("Dust cap status unknown."));
+                break;
+        }
     }
 
-    // re-run checks
-    checkAllActionsReady();
+    m_CameraState->setDustCapState(status);
+
+    // Only re-run checks if preparation is not completed
+    if (!preparationCompleted())
+        checkAllActionsReady();
 }
 
 void SequenceJobState::scopeStatusChanged(ISD::Mount::Status status)
@@ -993,21 +1182,61 @@ SequenceJobState::PreparationState SequenceJobState::getPreparationState() const
 
 void SequenceJobState::setFilterStatus(FilterState filterState)
 {
+    qCDebug(KSTARS_EKOS_CAPTURE) << "SequenceJobState::setFilterStatus()" << filterState
+                                 << "prepState:" << m_PreparationState
+                                 << "filterAutofocusTriggered:" << m_filterAutofocusTriggered
+                                 << "actions:" << prepareActions;
+
     // ignore events if preparation is already completed
     if (preparationCompleted())
+    {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Filter status" << filterState << "received but preparation already complete - ignoring.";
         return;
+    }
 
     switch (filterState)
     {
         case FILTER_AUTOFOCUS:
-            // we need to wait until focusing has completed
+            // FilterManager has triggered autofocus — mark it so that subsequent FILTER_IDLE
+            // signals (from e.g. the lock-filter change completing) are not mistaken for
+            // "no autofocus needed" and do not prematurely release the AUTOFOCUS lock.
+            m_filterAutofocusTriggered = true;
+            qCDebug(KSTARS_EKOS_CAPTURE) << "Filter status FILTER_AUTOFOCUS received. "
+                                            "Waiting for FOCUS_COMPLETE to clear AUTOFOCUS.";
             prepareActions[CAPTURE_ACTION_AUTOFOCUS] = false;
-            emit prepareState(CAPTURE_FOCUSING);
+            Q_EMIT prepareState(CAPTURE_FOCUSING);
+            break;
+
+        case FILTER_OFFSET:
+            // FilterManager is applying a focus offset — keep waiting.
+            qCDebug(KSTARS_EKOS_CAPTURE) << "Filter status FILTER_OFFSET received. Waiting for focus to complete.";
+            prepareActions[CAPTURE_ACTION_AUTOFOCUS] = false;
+            Q_EMIT prepareState(CAPTURE_FOCUSING);
+            break;
+
+        case FILTER_IDLE:
+            // FilterManager has finished all filter operations.
+            // Only release the AUTOFOCUS lock if FilterManager did NOT trigger autofocus
+            // (m_filterAutofocusTriggered == false). When autofocus IS running, FILTER_IDLE
+            // is merely the intermediate lock-filter change completing; in that case the lock
+            // must stay until FOCUS_COMPLETE arrives via setFocusStatus().
+            if (!m_filterAutofocusTriggered &&
+                    prepareActions.contains(CAPTURE_ACTION_AUTOFOCUS) &&
+                    !prepareActions[CAPTURE_ACTION_AUTOFOCUS])
+            {
+                qCDebug(KSTARS_EKOS_CAPTURE) << "FilterManager completed without autofocus "
+                                                "(FILTER_IDLE received, no AF triggered) - clearing AUTOFOCUS pending state.";
+                prepareActions[CAPTURE_ACTION_AUTOFOCUS] = true;
+                checkAllActionsReady();
+            }
+            else if (m_filterAutofocusTriggered)
+            {
+                qCDebug(KSTARS_EKOS_CAPTURE) << "FILTER_IDLE received but autofocus is still running "
+                                                "(m_filterAutofocusTriggered=true) - keeping AUTOFOCUS pending.";
+            }
             break;
 
         // nothing to do in all other cases
-        case FILTER_IDLE:
-        case FILTER_OFFSET:
         case FILTER_CHANGE:
             break;
     }

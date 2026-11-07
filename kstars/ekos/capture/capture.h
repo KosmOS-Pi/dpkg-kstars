@@ -154,7 +154,8 @@ class Capture : public QWidget, public Ui::Capture
              * @param lead lead or follower job?
              * @param targetName override the target in the sequence queue file (necessary for using the target of the scheduler)
              */
-        Q_SCRIPTABLE bool loadSequenceQueue(const QString &fileURL, const QString &train = "", bool isLead = true, const QString &targetName = "");
+        Q_SCRIPTABLE bool loadSequenceQueue(const QString &fileURL, const QString &train = "", bool isLead = true,
+                                            const QString &targetName = "");
 
         /** DBUS interface function.
              * Saves the Sequence Queue to the Ekos Sequence Queue file.
@@ -401,12 +402,13 @@ class Capture : public QWidget, public Ui::Capture
         const QSharedPointer<Camera> mainCamera() const;
 
         /**
+         * DBUS interface function.
          * @brief find the camera ID using the given train
          * @param train optical train name
          * @param addIfNecessary if true, add a new camera with the given train, if none uses this train
          * @return index in the lost of cameras (@see #camera(int))
          */
-        int findCameraPosition(QString train, bool addIfNecessary);
+        Q_SCRIPTABLE int findCameraPosition(QString train, bool addIfNecessary);
 
         /**
          * @brief findCamera Find the camera that uses the given optical train.
@@ -475,7 +477,7 @@ class Capture : public QWidget, public Ui::Capture
         const QJsonArray &getSequence() const
         {
             return mainCameraState()->getSequence();
-        }        
+        }
 
         /**
          * @brief setVideoLimits sets the buffer size and max preview fps for live preview
@@ -490,7 +492,16 @@ class Capture : public QWidget, public Ui::Capture
             return moduleState()->cameras();
         }
 
-public slots:
+        /**
+         * @brief Resolves an optical train name to its assigned camera's
+         * device name, or an empty string if the train has no camera
+         * resolved yet (e.g. not connected). Public so listeners (e.g.
+         * Analyze) can prime themselves from cameras() once at startup; see
+         * cameraDeviceActive().
+         */
+        QString resolveCameraDevice(const QString &train) const;
+
+    public Q_SLOTS:
         // ////////////////////////////////////////////////////////////////////
         // Main capturing actions
         // ////////////////////////////////////////////////////////////////////
@@ -608,11 +619,26 @@ public slots:
         }
 
         /**
+         * @brief Set the pictures capture directory.
+         * @param path Full path to the directory where captured images will be saved.
+         * @return true if the path is valid and updated, false otherwise.
+         */
+        Q_SCRIPTABLE bool setPicturesDirectory(const QString &path);
+
+        /**
+         * @brief Get the current pictures capture directory.
+         * @return Full path to the current capture directory.
+         */
+        Q_SCRIPTABLE QString getPicturesDirectory();
+
+        /**
          * @brief Name of the main camera's device
          */
         Q_SCRIPTABLE QString mainCameraDeviceName()
         {
-            return mainCamera()->activeCamera()->getDeviceName();
+            // can be called over D-Bus before a camera is connected
+            auto camera = mainCamera()->activeCamera();
+            return camera == nullptr ? QString() : camera->getDeviceName();
         }
 
         /** @}*/
@@ -695,6 +721,9 @@ public slots:
         void setAlignStatus(Ekos::AlignState newstate);
         void setAlignResults(double solverPA, double ra, double de, double pixscale);
 
+        // Rotator command from Align module (real rotation, not informational)
+        void commandRotator(double targetPA);
+
         // Update Mount module status
         void setMountStatus(ISD::Mount::Status newState);
 
@@ -704,13 +733,13 @@ public slots:
         Q_SCRIPTABLE void clearLog();
         void appendLogText(const QString &);
 
-    private slots:
+    private Q_SLOTS:
 
         // ////////////////////////////////////////////////////////////////////
         // UI controls
         // ////////////////////////////////////////////////////////////////////
 
-    signals:
+    Q_SIGNALS:
         Q_SCRIPTABLE void newLog(const QString &text);
         Q_SCRIPTABLE void meridianFlipStarted(const QString &trainname);
         Q_SCRIPTABLE void guideAfterMeridianFlip();
@@ -736,19 +765,25 @@ public slots:
         void newExposureProgress(const QSharedPointer<SequenceJob> &job, const QString &trainname);
         void newDownloadProgress(double, const QString &trainname);
         void sequenceChanged(const QJsonArray &sequence);
-        void settingsUpdated(const QVariantMap &settings);        
+        void settingsUpdated(const QVariantMap &settings);
         void newLocalPreview(const QString &preview);
         void dslrInfoRequested(const QString &cameraName);
         void driverTimedout(const QString &deviceName);
 
         // Signals for the Analyze tab.
-        void captureStarting(double exposureSeconds, const QString &filter);
-        void captureAborted(double exposureSeconds);
+        void captureStarting(double exposureSeconds, const QString &filter, const QString &trainname);
+        void captureAborted(double exposureSeconds, const QString &trainname);
 
         // Filter Manager
         void filterManagerUpdated(ISD::FilterWheel *device);
 
         void trainChanged();
+
+        // Emitted with a tab's resolved device name whenever it's created or
+        // has its optical train reassigned (see resolveCameraDevice()).
+        // Additive only -- nothing is emitted when a tab closes, since a
+        // closed tab's earlier events are still worth showing.
+        void cameraDeviceActive(const QString &device);
 
 
     private:

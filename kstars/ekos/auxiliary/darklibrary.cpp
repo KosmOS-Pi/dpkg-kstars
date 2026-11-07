@@ -7,6 +7,7 @@
 #include "darklibrary.h"
 #include "Options.h"
 
+#include "ekos_debug.h"
 #include "ekos/manager.h"
 #include "ekos/capture/capture.h"
 #include "ekos/capture/sequencejob.h"
@@ -28,6 +29,48 @@
 
 namespace Ekos
 {
+namespace
+{
+/**
+ * @brief chipTypeName Human readable name of a chip type, used for diagnostics only.
+ */
+QString chipTypeName(int type)
+{
+    switch (type)
+    {
+        case ISD::CameraChip::GUIDE_CCD:
+            return QStringLiteral("guide");
+        case ISD::CameraChip::PRIMARY_CCD:
+            return QStringLiteral("primary");
+        default:
+            return QString::number(type);
+    }
+}
+
+/**
+ * @brief formatKeys Comma separated list of the distinct stored values, e.g. "100, 200".
+ */
+template <typename T> QString formatKeys(const QMap<T, int> &counts)
+{
+    QStringList list;
+    for (auto it = counts.cbegin(); it != counts.cend(); ++it)
+        list << QString("%1").arg(it.key());
+    return list.join(QStringLiteral(", "));
+}
+
+/**
+ * @brief formatCounts Comma separated list of the distinct stored values with the number of
+ * candidates holding them, e.g. "100 (x5), 200 (x2)".
+ */
+template <typename T> QString formatCounts(const QMap<T, int> &counts)
+{
+    QStringList list;
+    for (auto it = counts.cbegin(); it != counts.cend(); ++it)
+        list << QString("%1 (x%2)").arg(it.key()).arg(it.value());
+    return list.join(QStringLiteral(", "));
+}
+}
+
 DarkLibrary *DarkLibrary::_DarkLibrary = nullptr;
 
 DarkLibrary *DarkLibrary::Instance()
@@ -54,6 +97,11 @@ DarkLibrary::DarkLibrary(QWidget *parent) : QDialog(parent)
     QDir writableDir(KSPaths::writableLocation(QStandardPaths::AppLocalDataLocation));
     writableDir.mkpath("darks");
     writableDir.mkpath("defectmaps");
+
+    // The temperature spin boxes show "--" when they are at this value, meaning "no target
+    // temperature": a dark frame is then captured without cooling and without a target temperature.
+    // Derived from the nominal UI range so that it stays stable while switching between devices.
+    TemperatureSpinSpecialValue = minTemperatureSpin->minimum() - minTemperatureSpin->singleStep();
 
     // Setup Debounce timer to limit over-activation of settings changes
     m_DebounceTimer.setInterval(500);
@@ -167,7 +215,7 @@ DarkLibrary::DarkLibrary(QWidget *parent) : QDialog(parent)
             m_CurrentDefectMap->setProperty("HotPixelAggressiveness", aggresivenessHotSpin->value());
             m_CurrentDefectMap->setProperty("ColdPixelAggressiveness", aggresivenessColdSpin->value());
             m_CurrentDefectMap->filterPixels();
-            emit newFrame(m_DarkView);
+            Q_EMIT newFrame(m_DarkView);
         }
     });
     connect(resetMapParametersB, &QPushButton::clicked, this, [this]()
@@ -211,8 +259,34 @@ void DarkLibrary::refreshFromDB()
 ///////////////////////////////////////////////////////////////////////////////////////
 ///
 ///////////////////////////////////////////////////////////////////////////////////////
-bool DarkLibrary::findDarkFrame(ISD::CameraChip *m_TargetChip, double duration, QSharedPointer<FITSData> &darkData)
+bool DarkLibrary::findDarkFrame(ISD::CameraChip *m_TargetChip, double duration, QSharedPointer<FITSData> &darkData,
+                                QString *failureReason)
 {
+    int rejectedCCD = 0, rejectedGain = 0, rejectedISO = 0, rejectedBinning = 0, rejectedTemp = 0;
+    // Candidates that carried no recorded value for the respective criterion.
+    int unknownGain = 0, unknownBinning = 0, unknownTemperature = 0;
+    // The distinct recorded values behind the CCD/Chip and gain rejections, so that the log reports
+    // what is actually in the library and not only how many frames were rejected.
+    QMap<QString, int> rejectedCCDValues;
+    QMap<int, int> rejectedGainValues;
+    int binX = 1, binY = 1;
+    m_TargetChip->getBinning(&binX, &binY);
+
+    // The gain must be read from the camera that owns the target chip. DarkLibrary::getGain() reads it
+    // from m_Camera, which belongs to the optical train selected in the Dark Library dialog and is not
+    // necessarily the camera that owns this chip (e.g. a dedicated guide camera).
+    auto targetCCD = m_TargetChip->getCCD();
+    double gainValue = 0;
+    const bool hasGain = targetCCD && targetCCD->hasGain() && targetCCD->getGain(&gainValue);
+    // Truncate like QJsonValue::toInt() does on the write side: a fractional gain is stored as
+    // INVALID_GAIN (unknown) rather than as a truncated value, so whole gains match as before.
+    const int gain = hasGain ? static_cast<int>(gainValue) : INVALID_GAIN;
+
+    QString isoValue;
+    m_TargetChip->getISOValue(isoValue);
+    double temperature = 0;
+    bool hasTemp = m_TargetChip->getCCD()->getTemperature(&temperature);
+
     QVariantMap bestCandidate;
     for (auto &map : m_DarkFramesDatabaseList)
     {
@@ -220,33 +294,58 @@ bool DarkLibrary::findDarkFrame(ISD::CameraChip *m_TargetChip, double duration, 
         if (map["ccd"].toString() == m_TargetChip->getCCD()->getDeviceName() &&
                 map["chip"].toInt() == static_cast<int>(m_TargetChip->getType()))
         {
-            // Match Gain
-            int gain = getGain();
-            if (gain >= 0 && map["gain"].toInt() != gain)
+            // Match Gain. Frames stored without a recorded gain (NULL column or the sentinel written
+            // when the camera did not report a gain) are not gain-matched, just like the ISO check below.
+            const QVariant frameGainValue = map["gain"];
+            const bool frameGainKnown = !frameGainValue.isNull() && frameGainValue.toInt() != INVALID_GAIN;
+            if (!frameGainKnown)
+                unknownGain++;
+            else if (gain >= 0 && frameGainValue.toInt() != gain)
+            {
+                rejectedGain++;
+                rejectedGainValues[frameGainValue.toInt()]++;
                 continue;
+            }
 
             // Match ISO
-            QString isoValue;
-            if (m_TargetChip->getISOValue(isoValue) && map["iso"].toString() != isoValue)
+            QString frameISO = map["iso"].toString();
+            if (!isoValue.isEmpty() && !frameISO.isEmpty() && frameISO != isoValue)
+            {
+                rejectedISO++;
                 continue;
+            }
 
-            // Match binning
-            int binX = 1, binY = 1;
-            m_TargetChip->getBinning(&binX, &binY);
+            // Match binning. Frames stored without a recorded binning (NULL column or the sentinel)
+            // are not rejected on binning.
+            const QVariant frameBinXValue = map["binX"];
+            const QVariant frameBinYValue = map["binY"];
+            const bool frameBinningKnown = !frameBinXValue.isNull() && !frameBinYValue.isNull() &&
+                                           frameBinXValue.toInt() > INVALID_BINNING && frameBinYValue.toInt() > INVALID_BINNING;
 
             // Then check if binning is the same
-            if (map["binX"].toInt() != binX || map["binY"].toInt() != binY)
+            if (!frameBinningKnown)
+                unknownBinning++;
+            else if (frameBinXValue.toInt() != binX || frameBinYValue.toInt() != binY)
+            {
+                rejectedBinning++;
                 continue;
+            }
 
             // If camera has an active cooler, then we check temperature against the absolute threshold.
             if (m_TargetChip->getCCD()->hasCoolerControl())
             {
-                double temperature = 0;
-                m_TargetChip->getCCD()->getTemperature(&temperature);
-                double darkTemperature = map["temperature"].toDouble();
+                const QVariant frameTemperatureValue = map["temperature"];
+                const double darkTemperature = frameTemperatureValue.toDouble();
+                // A NULL column reads back as 0.0 which is a valid temperature, so test for NULL first.
+                if (frameTemperatureValue.isNull() || darkTemperature == INVALID_VALUE)
+                    unknownTemperature++;
                 // If different is above threshold, it is completely rejected.
-                if (darkTemperature != INVALID_VALUE && fabs(darkTemperature - temperature) > maxDarkTemperatureDiff->value())
+                else if (hasTemp
+                         && std::abs(darkTemperature - temperature) > maxDarkTemperatureDiff->value())
+                {
+                    rejectedTemp++;
                     continue;
+                }
             }
 
             if (bestCandidate.isEmpty())
@@ -300,23 +399,95 @@ bool DarkLibrary::findDarkFrame(ISD::CameraChip *m_TargetChip, double duration, 
             if (thisMapScore > bestCandidateScore)
                 bestCandidate = map;
         }
+        else
+        {
+            rejectedCCD++;
+            rejectedCCDValues[QString("%1/%2").arg(map["ccd"].toString(), chipTypeName(map["chip"].toInt()))]++;
+        }
     }
 
     if (bestCandidate.isEmpty())
-        return false;
+    {
+        // Report the request, and for every rejection criterion both the number of frames that failed
+        // it and the values those frames actually have, so the reason is clear without the database.
+        const QString ccdDetail = formatCounts(rejectedCCDValues);
+        const QString gainDetail = formatCounts(rejectedGainValues);
+        qCWarning(KSTARS_EKOS).noquote()
+                << "No suitable dark frame found for" << m_TargetChip->getCCD()->getDeviceName()
+                << "duration:" << QString("%1 s").arg(duration)
+                << "binning:" << QString("%1x%2").arg(binX).arg(binY)
+                << "gain:" << (hasGain ? QString::number(gain) : QStringLiteral("--"))
+                << "iso:" << (isoValue.isEmpty() ? QStringLiteral("--") : isoValue)
+                << "candidates:" << m_DarkFramesDatabaseList.size();
+        qCWarning(KSTARS_EKOS).noquote()
+                << "Rejections:"
+                << "CCD/Chip:" << QString("%1%2").arg(rejectedCCD)
+                .arg(ccdDetail.isEmpty() ? QString() : QString(" [%1]").arg(ccdDetail))
+                << "Gain:" << QString("%1%2").arg(rejectedGain)
+                .arg(gainDetail.isEmpty() ? QString() : QString(" [recorded %1]").arg(gainDetail))
+                << "ISO:" << rejectedISO
+                << "Binning:" << rejectedBinning
+                << "Temperature:" << rejectedTemp
+                << "no recorded metadata (gain/binning/temperature):"
+                << QString("%1/%2/%3").arg(unknownGain).arg(unknownBinning).arg(unknownTemperature);
 
-    if (fabs(bestCandidate["duration"].toDouble() - duration) > 3)
-        emit i18n("Using available dark frame with %1 seconds exposure. Please take a dark frame with %1 seconds exposure for more accurate results.",
-                  QString::number(bestCandidate["duration"].toDouble(), 'f', 1),
-                  QString::number(duration, 'f', 1));
+        if (failureReason)
+        {
+            QStringList reasons;
+            if (rejectedGain > 0)
+                reasons << (hasGain
+                            ? i18np("The %1 matching dark frame was recorded at gain %2, but gain %3 is in use.",
+                                    "The %1 matching dark frames were recorded at gain %2, but gain %3 is in use.",
+                                    rejectedGain, formatKeys(rejectedGainValues), gain)
+                            : i18np("The %1 matching dark frame was recorded at a different gain.",
+                                    "The %1 matching dark frames were recorded at a different gain.",
+                                    rejectedGain));
+            if (rejectedBinning > 0)
+                reasons << i18np("The %1 matching dark frame was recorded at a different binning.",
+                                 "The %1 matching dark frames were recorded at a different binning.",
+                                 rejectedBinning);
+            if (rejectedTemp > 0)
+                reasons << i18np("The %1 matching dark frame was recorded outside the temperature threshold.",
+                                 "The %1 matching dark frames were recorded outside the temperature threshold.",
+                                 rejectedTemp);
+            if (rejectedCCD > 0)
+                reasons << i18np("%1 recorded dark frame belongs to a different camera or chip.",
+                                 "%1 recorded dark frames belong to other cameras or chips.",
+                                 rejectedCCD);
+            if (unknownGain > 0)
+                reasons << i18np("%1 matching dark frame has no recorded gain.",
+                                 "%1 matching dark frames have no recorded gain.", unknownGain);
+            if (unknownBinning > 0)
+                reasons << i18np("%1 matching dark frame has no recorded binning.",
+                                 "%1 matching dark frames have no recorded binning.", unknownBinning);
+
+            if (reasons.isEmpty())
+                reasons << i18n("No recorded dark frame matches the current duration and binning.");
+
+            *failureReason = reasons.join(QStringLiteral(" "));
+        }
+        return false;
+    }
+
+    if (std::abs(bestCandidate["duration"].toDouble() - duration) > 3)
+        Q_EMIT newLog(
+            i18n("Using available dark frame with %1 seconds exposure. Please take a dark frame with %2 seconds exposure for more accurate results.",
+                 QString::number(bestCandidate["duration"].toDouble(), 'f', 1),
+                 QString::number(duration, 'f', 1)));
 
     QString filename = bestCandidate["filename"].toString();
 
     // Finally check if the duration is acceptable
-    QDateTime frameTime = bestCandidate["timestamp"].toDateTime();
-    if (frameTime.daysTo(QDateTime::currentDateTime()) > Options::darkLibraryDuration())
+    const QDateTime frameTime = bestCandidate["timestamp"].toDateTime();
+    const qint64 frameAge = frameTime.daysTo(QDateTime::currentDateTime());
+    if (frameAge > Options::darkLibraryDuration())
     {
-        emit i18n("Dark frame %s is expired. Please create new master dark.", filename);
+        const QString reason =
+            i18n("The matching dark frame is %1 days old but the dark library is set to reuse dark frames for %2 days.",
+                 frameAge, Options::darkLibraryDuration());
+        qCWarning(KSTARS_EKOS).noquote() << "Rejected expired dark frame" << filename << "-" << reason;
+        if (failureReason)
+            *failureReason = reason;
         return false;
     }
 
@@ -339,7 +510,7 @@ bool DarkLibrary::findDarkFrame(ISD::CameraChip *m_TargetChip, double duration, 
     }
 
     // Remove bad dark frame
-    emit newLog(i18n("Removing bad dark frame file %1", filename));
+    Q_EMIT newLog(i18n("Removing bad dark frame file %1", filename));
     m_CachedDarkFrames.remove(filename);
     QFile::remove(filename);
     KStarsData::Instance()->userdb()->DeleteDarkFrame(filename);
@@ -352,21 +523,31 @@ bool DarkLibrary::findDarkFrame(ISD::CameraChip *m_TargetChip, double duration, 
 ///////////////////////////////////////////////////////////////////////////////////////
 bool DarkLibrary::findDefectMap(ISD::CameraChip *m_TargetChip, double duration, QSharedPointer<DefectMap> &defectMap)
 {
+    int rejectedNoDefectMap = 0, rejectedBinning = 0;
+    int binX = 1, binY = 1;
+    m_TargetChip->getBinning(&binX, &binY);
+
     QVariantMap bestCandidate;
     for (auto &map : m_DarkFramesDatabaseList)
     {
         if (map["defectmap"].toString().isEmpty())
+        {
+            rejectedNoDefectMap++;
             continue;
+        }
 
         // First check CCD name matches and check if we are on the correct chip
         if (map["ccd"].toString() == m_TargetChip->getCCD()->getDeviceName() &&
                 map["chip"].toInt() == static_cast<int>(m_TargetChip->getType()))
         {
-            int binX, binY;
-            m_TargetChip->getBinning(&binX, &binY);
+            const QVariant frameBinXValue = map["binX"];
+            const QVariant frameBinYValue = map["binY"];
+            const bool frameBinningKnown = !frameBinXValue.isNull() && !frameBinYValue.isNull() &&
+                                           frameBinXValue.toInt() > INVALID_BINNING && frameBinYValue.toInt() > INVALID_BINNING;
 
-            // Then check if binning is the same
-            if (map["binX"].toInt() == binX && map["binY"].toInt() == binY)
+            // Then check if binning is the same. A frame without a recorded binning is accepted,
+            // consistent with findDarkFrame().
+            if (!frameBinningKnown || (frameBinXValue.toInt() == binX && frameBinYValue.toInt() == binY))
             {
                 if (bestCandidate.isEmpty())
                 {
@@ -406,13 +587,20 @@ bool DarkLibrary::findDefectMap(ISD::CameraChip *m_TargetChip, double duration, 
                 if (thisMapScore > bestCandidateScore)
                     bestCandidate = map;
             }
+            else
+            {
+                rejectedBinning++;
+            }
         }
     }
 
-
     if (bestCandidate.isEmpty())
+    {
+        qCWarning(KSTARS_EKOS) << "No suitable defect map found. Rejection reasons:"
+                               << "No defect map:" << rejectedNoDefectMap
+                               << "Binning:" << rejectedBinning;
         return false;
-
+    }
 
     QString darkFilename = bestCandidate["filename"].toString();
     QString defectFilename = bestCandidate["defectmap"].toString();
@@ -435,7 +623,7 @@ bool DarkLibrary::findDefectMap(ISD::CameraChip *m_TargetChip, double duration, 
     else
     {
         // Remove bad dark frame
-        emit newLog(i18n("Failed to load defect map %1", defectFilename));
+        Q_EMIT newLog(i18n("Failed to load defect map %1", defectFilename));
         return false;
     }
 }
@@ -455,7 +643,7 @@ bool DarkLibrary::cacheDefectMapFromFile(const QString &key, const QString &file
         return true;
     }
 
-    emit newLog(i18n("Failed to load defect map file %1", filename));
+    Q_EMIT newLog(i18n("Failed to load defect map file %1", filename));
     return false;
 }
 
@@ -475,7 +663,7 @@ bool DarkLibrary::cacheDarkFrameFromFile(const QString &filename)
     }
     else
     {
-        emit newLog(i18n("Failed to load dark frame file %1", filename));
+        Q_EMIT newLog(i18n("Failed to load dark frame file %1", filename));
     }
 
     return rc.result();
@@ -492,9 +680,12 @@ void DarkLibrary::processNewImage(const QSharedPointer<SequenceJob> &job, const 
 
     if (job->getCompleted() == job->getCoreProperty(SequenceJob::SJ_Count).toInt())
     {
+        // The frame belongs to m_TargetChip, so the camera metadata must be read from the camera that
+        // owns that chip and not from m_Camera, which may belong to a different optical train.
+        auto ccd = m_TargetChip->getCCD();
         QJsonObject metadata
         {
-            {"camera", m_Camera->getDeviceName()},
+            {"camera", ccd->getDeviceName()},
             {"chip", m_TargetChip->getType()},
             {"binx", job->getCoreProperty(SequenceJob::SJ_Binning).toPoint().x()},
             {"biny", job->getCoreProperty(SequenceJob::SJ_Binning).toPoint().y()},
@@ -503,11 +694,11 @@ void DarkLibrary::processNewImage(const QSharedPointer<SequenceJob> &job, const 
 
         // Record temperature
         double value = 0;
-        bool success = m_Camera->getTemperature(&value);
+        bool success = ccd->getTemperature(&value);
         if (success)
             metadata["temperature"] = value;
 
-        success = m_Camera->hasGain() && m_Camera->getGain(&value);
+        success = ccd->hasGain() && ccd->getGain(&value);
         if (success)
             metadata["gain"] = value;
 
@@ -999,6 +1190,29 @@ void DarkLibrary::checkCamera()
     if (!m_TargetChip || !m_TargetChip->getCCD() || m_TargetChip->isCapturing())
         return;
 
+    // Allow the possibility of no target temperature at all, like the Capture module does for
+    // CCD_TEMPERATURE: the spin boxes carry a "--" special value (one step below the minimum) and the
+    // wizard must not silently target 0°C on a camera that has no TEC or reports no temperature.
+    double minTemperature = minTemperatureSpin->minimum();
+    double maxTemperature = maxTemperatureSpin->maximum();
+    double stepTemperature = temperatureStepSpin->value();
+    if (m_Camera->hasCoolerControl() &&
+            m_Camera->getMinMaxStep("CCD_TEMPERATURE", "CCD_TEMPERATURE_VALUE", &minTemperature, &maxTemperature,
+                                    &stepTemperature))
+    {
+        // Use the temperature range reported by the camera.
+        TemperatureSpinSpecialValue = minTemperature - stepTemperature;
+    }
+    else
+    {
+        minTemperature = qMin(TemperatureSpinSpecialValue, minTemperature);
+    }
+
+    minTemperatureSpin->setRange(minTemperature, maxTemperature);
+    maxTemperatureSpin->setRange(minTemperature, maxTemperature);
+    minTemperatureSpin->setSpecialValueText(i18n("--"));
+    maxTemperatureSpin->setSpecialValueText(i18n("--"));
+
     if (m_Camera->hasCoolerControl())
     {
         temperatureLabel->setEnabled(true);
@@ -1008,18 +1222,21 @@ void DarkLibrary::checkCamera()
         minTemperatureSpin->setEnabled(true);
         maxTemperatureSpin->setEnabled(true);
 
-        // Get default temperature
-        double temperature = 0;
-        // Update if no setting was previously set
-        if (m_Camera->getTemperature(&temperature))
-        {
-            minTemperatureSpin->setValue(temperature);
-            maxTemperatureSpin->setValue(temperature);
-        }
+        // Never assume a target temperature from the current reading: a camera whose cooler is not
+        // regulating (or that reports 0°C because it has no TEC) must not be ordered to cool to 0°C,
+        // and a cooled camera that is left alone already captures at its current temperature. "--"
+        // means "no target temperature"; a range chosen earlier for this optical train is restored
+        // right after this call by setAllSettings().
+        minTemperatureSpin->setValue(TemperatureSpinSpecialValue);
+        maxTemperatureSpin->setValue(TemperatureSpinSpecialValue);
 
     }
     else
     {
+        // No TEC: no target temperature is possible, so show "--" rather than 0°C.
+        minTemperatureSpin->setValue(TemperatureSpinSpecialValue);
+        maxTemperatureSpin->setValue(TemperatureSpinSpecialValue);
+
         temperatureLabel->setEnabled(false);
         temperatureStepLabel->setEnabled(false);
         temperatureToLabel->setEnabled(false);
@@ -1083,7 +1300,10 @@ void DarkLibrary::checkCamera()
 void DarkLibrary::countDarkTotalTime()
 {
     double temperatureCount = 1;
-    if (m_Camera && m_Camera->hasCoolerControl() && std::abs(maxTemperatureSpin->value() - minTemperatureSpin->value()) > 0)
+    if (m_Camera && m_Camera->hasCoolerControl() &&
+            minTemperatureSpin->value() != TemperatureSpinSpecialValue &&
+            maxTemperatureSpin->value() != TemperatureSpinSpecialValue &&
+            std::abs(maxTemperatureSpin->value() - minTemperatureSpin->value()) > 0)
         temperatureCount = (std::abs((maxTemperatureSpin->value() - minTemperatureSpin->value())) / temperatureStepSpin->value()) +
                            1;
     int binnings = 0;
@@ -1125,22 +1345,20 @@ void DarkLibrary::generateDarkJobs()
     }
 
     QList<double> temperatures;
-    if (m_Camera->hasCoolerControl() && std::fabs(maxTemperatureSpin->value() - minTemperatureSpin->value()) >= 0)
+    // A camera without a TEC, or a "--" target temperature, means no cooling and no target
+    // temperature for the captured darks.
+    if (!m_Camera->hasCoolerControl() || minTemperatureSpin->value() == TemperatureSpinSpecialValue ||
+            maxTemperatureSpin->value() == TemperatureSpinSpecialValue)
+    {
+        temperatures << INVALID_VALUE;
+    }
+    else
     {
         for (double oneTemperature = minTemperatureSpin->value(); oneTemperature <= maxTemperatureSpin->value();
                 oneTemperature += temperatureStepSpin->value())
         {
             temperatures << oneTemperature;
         }
-
-        // Enforce temperature set
-        cam->setForceTemperature(true);
-    }
-    else
-    {
-        // Disable temperature set
-        cam->setForceTemperature(false);
-        temperatures << INVALID_VALUE;
     }
 
     QList<uint8_t> bins;
@@ -1241,7 +1459,7 @@ void DarkLibrary::initView()
     darkWidget->setLayout(vlayout);
     connect(m_DarkView.get(), &DarkView::loaded, this, [this]()
     {
-        emit newImage(m_DarkView->imageData());
+        Q_EMIT newImage(m_DarkView->imageData());
     });
 }
 
@@ -1343,7 +1561,7 @@ void DarkLibrary::generateMasterFrame(const QSharedPointer<FITSData> &data, cons
             break;
     }
 
-    emit newImage(data);
+    Q_EMIT newImage(data);
     // Reset Master Buffer
     m_DarkMasterBuffer.assign(m_DarkMasterBuffer.size(), 0);
 
@@ -1379,10 +1597,11 @@ template <typename T>  void DarkLibrary::generateMasterFrameInternal(const QShar
     QVariantMap map;
     map["ccd"]         = metadata["camera"].toString();
     map["chip"]        = metadata["chip"].toInt();
-    map["binX"]        = metadata["binx"].toInt();
-    map["binY"]        = metadata["biny"].toInt();
+    // A frame without a recorded binning is accepted, consistent with findDarkFrame().
+    map["binX"]        = metadata["binx"].toInt(INVALID_BINNING);
+    map["binY"]        = metadata["biny"].toInt(INVALID_BINNING);
     map["temperature"] = metadata["temperature"].toDouble(INVALID_VALUE);
-    map["gain"] = metadata["gain"].toInt(-1);
+    map["gain"] = metadata["gain"].toInt(INVALID_GAIN);
     map["iso"] = metadata["iso"].toString();
     map["duration"]    = metadata["duration"].toDouble();
     map["filename"]    = path;
@@ -1613,7 +1832,7 @@ void DarkLibrary::setupOpticalTrainManager()
         ProfileSettings::Instance()->setOneSetting(ProfileSettings::DarkLibraryOpticalTrain,
                 OpticalTrainManager::Instance()->id(opticalTrainCombo->itemText(index)));
         refreshOpticalTrain();
-        emit trainChanged();
+        Q_EMIT trainChanged();
     });
 }
 
@@ -1636,7 +1855,7 @@ void DarkLibrary::refreshOpticalTrain()
         // If train not found, select the first one available.
         if (OpticalTrainManager::Instance()->exists(id) == false)
         {
-            emit newLog(i18n("Optical train doesn't exist for id %1", id));
+            Q_EMIT newLog(i18n("Optical train doesn't exist for id %1", id));
             id = OpticalTrainManager::Instance()->id(opticalTrainCombo->itemText(0));
         }
 
@@ -1681,7 +1900,7 @@ void DarkLibrary::loadGlobalSettings()
 
     QVariantMap settings;
     // All Combo Boxes
-    for (auto &oneWidget : findChildren<QComboBox*>())
+    for (auto &oneWidget : findChildren<QComboBox * >())
     {
         if (oneWidget->objectName() == "opticalTrainCombo")
             continue;
@@ -1696,7 +1915,7 @@ void DarkLibrary::loadGlobalSettings()
     }
 
     // All Double Spin Boxes
-    for (auto &oneWidget : findChildren<QDoubleSpinBox*>())
+    for (auto &oneWidget : findChildren<QDoubleSpinBox * >())
     {
         key = oneWidget->objectName();
         value = Options::self()->property(key.toLatin1());
@@ -1708,7 +1927,7 @@ void DarkLibrary::loadGlobalSettings()
     }
 
     // All Spin Boxes
-    for (auto &oneWidget : findChildren<QSpinBox*>())
+    for (auto &oneWidget : findChildren<QSpinBox * >())
     {
         key = oneWidget->objectName();
         value = Options::self()->property(key.toLatin1());
@@ -1720,7 +1939,7 @@ void DarkLibrary::loadGlobalSettings()
     }
 
     // All Checkboxes
-    for (auto &oneWidget : findChildren<QCheckBox*>())
+    for (auto &oneWidget : findChildren<QCheckBox * >())
     {
         key = oneWidget->objectName();
         value = Options::self()->property(key.toLatin1());
@@ -1741,23 +1960,23 @@ void DarkLibrary::loadGlobalSettings()
 void DarkLibrary::connectSettings()
 {
     // All Combo Boxes
-    for (auto &oneWidget : findChildren<QComboBox*>())
+    for (auto &oneWidget : findChildren<QComboBox * >())
         connect(oneWidget, QOverload<int>::of(&QComboBox::activated), this, &Ekos::DarkLibrary::syncSettings);
 
     // All Double Spin Boxes
-    for (auto &oneWidget : findChildren<QDoubleSpinBox*>())
+    for (auto &oneWidget : findChildren<QDoubleSpinBox * >())
         connect(oneWidget, &QDoubleSpinBox::editingFinished, this, &Ekos::DarkLibrary::syncSettings);
 
     // All Spin Boxes
-    for (auto &oneWidget : findChildren<QSpinBox*>())
+    for (auto &oneWidget : findChildren<QSpinBox * >())
         connect(oneWidget, &QSpinBox::editingFinished, this, &Ekos::DarkLibrary::syncSettings);
 
     // All Checkboxes
-    for (auto &oneWidget : findChildren<QCheckBox*>())
+    for (auto &oneWidget : findChildren<QCheckBox * >())
         connect(oneWidget, &QCheckBox::toggled, this, &Ekos::DarkLibrary::syncSettings);
 
     // All Radio buttons
-    for (auto &oneWidget : findChildren<QRadioButton*>())
+    for (auto &oneWidget : findChildren<QRadioButton * >())
         connect(oneWidget, &QRadioButton::toggled, this, &Ekos::DarkLibrary::syncSettings);
 
     // Train combo box should NOT be synced.
@@ -1770,23 +1989,23 @@ void DarkLibrary::connectSettings()
 void DarkLibrary::disconnectSettings()
 {
     // All Combo Boxes
-    for (auto &oneWidget : findChildren<QComboBox*>())
+    for (auto &oneWidget : findChildren<QComboBox * >())
         disconnect(oneWidget, QOverload<int>::of(&QComboBox::activated), this, &Ekos::DarkLibrary::syncSettings);
 
     // All Double Spin Boxes
-    for (auto &oneWidget : findChildren<QDoubleSpinBox*>())
+    for (auto &oneWidget : findChildren<QDoubleSpinBox * >())
         disconnect(oneWidget, &QDoubleSpinBox::editingFinished, this, &Ekos::DarkLibrary::syncSettings);
 
     // All Spin Boxes
-    for (auto &oneWidget : findChildren<QSpinBox*>())
+    for (auto &oneWidget : findChildren<QSpinBox * >())
         disconnect(oneWidget, &QSpinBox::editingFinished, this, &Ekos::DarkLibrary::syncSettings);
 
     // All Checkboxes
-    for (auto &oneWidget : findChildren<QCheckBox*>())
+    for (auto &oneWidget : findChildren<QCheckBox * >())
         disconnect(oneWidget, &QCheckBox::toggled, this, &Ekos::DarkLibrary::syncSettings);
 
     // All Radio buttons
-    for (auto &oneWidget : findChildren<QRadioButton*>())
+    for (auto &oneWidget : findChildren<QRadioButton * >())
         disconnect(oneWidget, &QRadioButton::toggled, this, &Ekos::DarkLibrary::syncSettings);
 
 }
@@ -1799,19 +2018,19 @@ QVariantMap DarkLibrary::getAllSettings() const
     QVariantMap settings;
 
     // All Combo Boxes
-    for (auto &oneWidget : findChildren<QComboBox*>())
+    for (auto &oneWidget : findChildren<QComboBox * >())
         settings.insert(oneWidget->objectName(), oneWidget->currentText());
 
     // All Double Spin Boxes
-    for (auto &oneWidget : findChildren<QDoubleSpinBox*>())
+    for (auto &oneWidget : findChildren<QDoubleSpinBox * >())
         settings.insert(oneWidget->objectName(), oneWidget->value());
 
     // All Spin Boxes
-    for (auto &oneWidget : findChildren<QSpinBox*>())
+    for (auto &oneWidget : findChildren<QSpinBox * >())
         settings.insert(oneWidget->objectName(), oneWidget->value());
 
     // All Checkboxes
-    for (auto &oneWidget : findChildren<QCheckBox*>())
+    for (auto &oneWidget : findChildren<QCheckBox * >())
         settings.insert(oneWidget->objectName(), oneWidget->isChecked());
 
     return settings;
@@ -1826,12 +2045,15 @@ void DarkLibrary::setAllSettings(const QVariantMap &settings)
     // performing the changes.
     disconnectSettings();
 
+    QSet<QString> comboKeys;
+
     for (auto &name : settings.keys())
     {
         // Combo
         auto comboBox = findChild<QComboBox*>(name);
         if (comboBox)
         {
+            comboKeys.insert(name);
             syncControl(settings, name, comboBox);
             continue;
         }
@@ -1869,18 +2091,29 @@ void DarkLibrary::setAllSettings(const QVariantMap &settings)
         }
     }
 
-    // Sync to options
+    // Sync to options: build a map with combo indices for kcfg (UInt properties)
+    QVariantMap optionValues = settings;
+    for (auto &key : comboKeys)
+    {
+        auto cb = findChild<QComboBox*>(key);
+        // Skip combos that aren't populated yet (e.g. device-dependent combos
+        // before the device connects). currentIndex() would be -1 in that
+        // case, which must not overwrite the persisted option.
+        if (cb && cb->count() > 0 && cb->currentIndex() >= 0)
+            optionValues[key] = cb->currentIndex();
+        else
+            optionValues.remove(key);
+    }
+    KSUtils::setGlobalSettings(optionValues);
+
+    // m_Settings and m_GlobalSettings keep the original string values
     for (auto &key : settings.keys())
     {
-        auto value = settings[key];
-        // Save immediately
-        Options::self()->setProperty(key.toLatin1(), value);
-
-        m_Settings[key] = value;
-        m_GlobalSettings[key] = value;
+        m_Settings[key] = settings[key];
+        m_GlobalSettings[key] = settings[key];
     }
 
-    emit settingsUpdated(getAllSettings());
+    Q_EMIT settingsUpdated(getAllSettings());
 
     // Save to optical train specific settings as well
     OpticalTrainSettings::Instance()->setOpticalTrainID(OpticalTrainManager::Instance()->id(opticalTrainCombo->currentText()));
@@ -1920,6 +2153,15 @@ bool DarkLibrary::syncControl(const QVariantMap &settings, const QString &key, Q
     }
     else if ((pDSB = qobject_cast<QDoubleSpinBox *>(widget)))
     {
+        // Never restore a target temperature on a camera that cannot regulate it: keep "--" so that
+        // the wizard does not capture darks at some stale value (0°C by default).
+        if ((pDSB == minTemperatureSpin || pDSB == maxTemperatureSpin) &&
+                (!m_Camera || !m_Camera->hasCoolerControl()))
+        {
+            pDSB->setValue(TemperatureSpinSpecialValue);
+            return true;
+        }
+
         const double value = settings[key].toDouble(&ok);
         if (ok)
         {
@@ -1966,28 +2208,28 @@ void DarkLibrary::syncSettings()
     QString key;
     QVariant value;
 
-    if ( (dsb = qobject_cast<QDoubleSpinBox*>(sender())))
+    if ( (dsb = qobject_cast<QDoubleSpinBox * >(sender())))
     {
         key = dsb->objectName();
         value = dsb->value();
 
     }
-    else if ( (sb = qobject_cast<QSpinBox*>(sender())))
+    else if ( (sb = qobject_cast<QSpinBox * >(sender())))
     {
         key = sb->objectName();
         value = sb->value();
     }
-    else if ( (cb = qobject_cast<QCheckBox*>(sender())))
+    else if ( (cb = qobject_cast<QCheckBox * >(sender())))
     {
         key = cb->objectName();
         value = cb->isChecked();
     }
-    else if ( (cbox = qobject_cast<QComboBox*>(sender())))
+    else if ( (cbox = qobject_cast<QComboBox * >(sender())))
     {
         key = cbox->objectName();
         value = cbox->currentText();
     }
-    else if ( (cradio = qobject_cast<QRadioButton*>(sender())))
+    else if ( (cradio = qobject_cast<QRadioButton * >(sender())))
     {
         key = cradio->objectName();
         // Discard false requests
@@ -2012,7 +2254,7 @@ void DarkLibrary::syncSettings()
 ///////////////////////////////////////////////////////////////////////////////////////////
 void DarkLibrary::settleSettings()
 {
-    emit settingsUpdated(getAllSettings());
+    Q_EMIT settingsUpdated(getAllSettings());
     Options::self()->save();
     // Save to optical train specific settings as well
     OpticalTrainSettings::Instance()->setOpticalTrainID(OpticalTrainManager::Instance()->id(opticalTrainCombo->currentText()));
@@ -2046,4 +2288,3 @@ QJsonObject DarkLibrary::getDefectSettings()
 
 
 }
-

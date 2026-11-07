@@ -31,13 +31,13 @@ class RemoveTimer : public QTimer
 
         pixCacheKey_t m_key { 0, 0, 0 };
 
-    signals:
+    Q_SIGNALS:
         void remove(pixCacheKey_t &key);
 
-    private slots:
+    private Q_SLOTS:
         void done()
         {
-            emit remove(m_key);
+            Q_EMIT remove(m_key);
             deleteLater();
         }
 };
@@ -95,16 +95,35 @@ class HIPSManager : public QObject
         {
             return m_uid;
         }
+        /**
+         * @brief setOfflineLevels Replace the offline level map from the given directory names.
+         * @param value Directory entries of the offline storage path (e.g. "Norder3", "Norder5").
+         */
         void setOfflineLevels(const QStringList &value);
 
-    public slots:
+        /**
+         * @brief loadOfflineLevels Scan an offline HiPS storage directory and update the offline level map.
+         * Logs a warning if the offline source is enabled but the directory is missing or has no Norder* levels.
+         * @param path Offline HiPS storage path.
+         */
+        void loadOfflineLevels(const QString &path);
+
+        /**
+         * @brief computeOfflineLevels Map every HiPS order 0-20 to an order that is available offline.
+         * A missing order is mapped to the next higher available one, or to the highest available one.
+         * @param directories Directory entries of the offline storage path. Only "Norder<N>" entries are used.
+         * @return Map of requested order to usable order. If no order is available, all orders map to 1.
+         */
+        static QMap<int, int> computeOfflineLevels(const QStringList &directories);
+
+    public Q_SLOTS:
         bool setCurrentSource(const QString &title);
         void showSettings();
 
-    signals:
+    Q_SIGNALS:
         void sigRepaint();
 
-    private slots:
+    private Q_SLOTS:
         void slotDone(QNetworkReply::NetworkError error, QByteArray &data, pixCacheKey_t &key);
         void slotApply();
         void removeTimer(pixCacheKey_t &key);

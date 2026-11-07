@@ -301,8 +301,8 @@ void HEALPix::neighbours(int nside, qint32 ipix, int *result)
     {
         qint32 fpix = (qint32)(face_num) << (2 * order),
                px0 = spread_bits64(ix  ), py0 = spread_bits64(iy  ) << 1,
-               pxp = spread_bits64(ix + 1), pyp = spread_bits64(iy + 1) << 1,
-               pxm = spread_bits64(ix - 1), pym = spread_bits64(iy - 1) << 1;
+                                          pxp = spread_bits64(ix + 1), pyp = spread_bits64(iy + 1) << 1,
+                                                                       pxm = spread_bits64(ix - 1), pym = spread_bits64(iy - 1) << 1;
 
         result[0] = fpix + pxm + py0;
         result[1] = fpix + pxm + pyp;
@@ -364,7 +364,7 @@ void HEALPix::neighbours(int nside, qint32 ipix, int *result)
 
 int HEALPix::ang2pix_nest_z_phi (qint32 nside_, double z, double phi)
 {
-    double za = fabs(z);
+    double za = std::abs(z);
     double tt = fmodulo(phi, twopi) * inv_halfpi; /* in [0,4) */
     int face_num, ix, iy;
 

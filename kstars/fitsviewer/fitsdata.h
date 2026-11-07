@@ -19,7 +19,7 @@
 #endif
 
 #include "kstarsdatetime.h"
-#include "bayer.h"
+#include "bayerparameters.h"
 #include "skybackground.h"
 #include "fitscommon.h"
 #include "fitsstardetector.h"
@@ -41,17 +41,16 @@
 #include <QNetworkReply>
 #include <QTimer>
 #include <QQueue>
+#include <QMutex>
 
 #ifndef KSTARS_LITE
 #include <kxmlguiwindow.h>
-#ifdef HAVE_WCSLIB
 #include <wcs.h>
-#endif
 #endif
 
 #include "fitsskyobject.h"
 #include "fitsdirwatcher.h"
-#if !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
+#if !defined (KSTARS_LITE)
 #include "fitsstack.h"
 #endif
 
@@ -90,6 +89,15 @@ class FITSData : public QObject
         explicit FITSData(FITSMode fitsMode = FITS_NORMAL);
         explicit FITSData(const QSharedPointer<FITSData> &other);
         ~FITSData() override;
+
+        /**
+         * @brief mutex locks the image buffer during update
+         * @return mutex.
+         */
+        QMutex* mutex() const
+        {
+            return &m_DataMutex;
+        };
 
         /** Object to hold FITS Header records */
         struct Record
@@ -131,9 +139,10 @@ class FITSData : public QObject
         /**
          * @brief parseSolution Parse the WCS solution information from the header into the given struct.
          * @param solution Solution structure to fill out.
+         * @param stack tells the function to use the stack header rather than "normal" header
          * @return True if parsing successful, false otherwise.
          */
-        bool parseSolution(FITSImage::Solution &solution) const;
+        bool parseSolution(FITSImage::Solution &solution, const bool stack = false) const;
 
         /* Save FITS or JPG/PNG*/
         bool saveImage(const QString &newFilename);
@@ -269,7 +278,7 @@ class FITSData : public QObject
         ////////////////////////////////////////////////////////////////////////////////////////
         ////////////////////////////////////////////////////////////////////////////////////////
         // FITS Record
-        bool getRecordValue(const QString &key, QVariant &value) const;
+        bool getRecordValue(const QString &key, QVariant &value, const bool stack = false) const;
         void updateRecordValue(const QString &key, QVariant value, const QString &comment, const bool stack = false);
         const QList<Record> &getRecords() const
         {
@@ -391,6 +400,54 @@ class FITSData : public QObject
         }
         // Load WCS data
         bool loadWCS();
+
+        /**
+         * @brief wcsEffectiveCD Effective linear transformation matrix of a wcsprm, in
+         * degrees/pixel, as the 4 row-major elements CD1_1, CD1_2, CD2_1, CD2_2.
+         *
+         * The plate scale/rotation half of a FITS WCS may be written either as CDELTia
+         * (+ an optional PCi_ja matrix) or as a CDi_ja matrix, and wcsset() normalizes
+         * the latter by folding CDi_ja into PCi_ja and resetting CDELTia to unity. So
+         * for a CD-matrix header - which is what every plate solver (astrometry.net,
+         * StellarSolver, ...) writes - CDELTia is 1.0 and carries no scale at all, while
+         * for a CDELT header PCi_ja is the identity. Only the product CDELTia * PCi_ja is
+         * convention-independent, so anything needing the real scale must use this.
+         *
+         * @param wcs a wcsprm that has been through wcsset()
+         * @param cd out: the 4 matrix elements, untouched if @p wcs is unusable
+         * @return true if the matrix could be read
+         */
+        static bool wcsEffectiveCD(const struct wcsprm *wcs, double cd[4]);
+
+        /**
+         * @brief wcsPixelScale Plate scale of @p wcs in degrees/pixel, as the
+         * geometric mean sqrt(|det CD|) - i.e. independent of field rotation.
+         * @return 0 if @p wcs is unusable or its matrix is singular
+         */
+        static double wcsPixelScale(const struct wcsprm *wcs);
+
+        /**
+         * @brief wcsHasPlateSolution Whether @p wcs holds a genuine plate solution
+         * rather than wcslib's fill-ins for keywords the header never had.
+         *
+         * wcspih() succeeds even on a header with no WCS at all, defaulting an absent
+         * CRPIXja to 0 and leaving the effective CD matrix as the identity - 1 degree
+         * (3600")/pixel with no rotation, which is not a plate scale any real instrument
+         * produces. Callers must check this before trusting a WCS, or a scale-less
+         * "solution" propagates into stack alignment, the plate solver's scale hint and
+         * saved output.
+         *
+         * @param wcs a wcsprm that has been through wcsset()
+         */
+        static bool wcsHasPlateSolution(const struct wcsprm *wcs);
+
+        /**
+         * @brief updateWCSMatrixRecords Write m_WCSHandle's effective scale/rotation into
+         * the header records as a CDi_ja matrix, so the WCS survives being saved and
+         * reloaded. No-op if there is no usable WCS.
+         */
+        void updateWCSMatrixRecords();
+
         // Get WCS State
         WCSState getWCSState() const
         {
@@ -444,8 +501,8 @@ class FITSData : public QObject
         bool debayer(bool reload = false);
         bool debayer_8bit();
         bool debayer_16bit();
-        void getBayerParams(BayerParams *param);
-        void setBayerParams(BayerParams *param);
+        void getBayerParams(BayerParameters *param);
+        void setBayerParams(BayerParameters *param);
 
         ////////////////////////////////////////////////////////////////////////////////////////
         ////////////////////////////////////////////////////////////////////////////////////////
@@ -555,7 +612,6 @@ class FITSData : public QObject
         ////////////////////////////////////////////////////////////////////////////////////////
         ////////////////////////////////////////////////////////////////////////////////////////
 #ifndef KSTARS_LITE
-#ifdef HAVE_WCSLIB
         /**
          * @brief search the current image for objects, either on the Skymap or a catalog
          */
@@ -582,7 +638,6 @@ class FITSData : public QObject
         }
 
         bool findWCSBounds(double &minRA, double &maxRA, double &minDec, double &maxDec);
-#endif
 #endif
         /**
          * @brief set the search center circle with center point and radius
@@ -675,8 +730,8 @@ class FITSData : public QObject
          * @brief Get the live stack object pointer
          * @return Live Stack pointer
          */
-#if !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
-        const QMap<LiveStackChannel, QSharedPointer<FITSStack>> &stacks() const
+#if !defined (KSTARS_LITE)
+        const QMap<StackChannel, QSharedPointer<FITSStack>> &stacks() const
         {
             return m_Stacks;
         }
@@ -710,7 +765,7 @@ class FITSData : public QObject
          * @param params are stacking parameters
          * @return success (or not)
          */
-        bool loadStack(const QStringList &inDirectory, const LiveStackData &params);
+        bool loadStack(const QStringList &inDirectory, const StackData &params);
 
         /**
          * @brief User request to cancel stacking operation
@@ -738,10 +793,30 @@ class FITSData : public QObject
         void incrementalStack();
 
         /**
+         * @brief Pick numInMem for the next batch when the caller left it to KStars
+         * (see StackMemoryEstimator::fitBatch())
+         * @param sampleSub a sub to read the frame geometry from (header only)
+         * @param fileCount subs available to this batch; the result never exceeds it
+         */
+        int autoSizeStackBatch(const QString &sampleSub, int fileCount);
+
+        /**
+         * @brief Free a finished batch session's engine state — see setStackBatchMode()
+         */
+        void releaseStackBatchState();
+
+        /**
          * @brief Load WCS for a FITS file sub loaded during Live Stacking
          * @return success
          */
         bool stackLoadWCS();
+
+        /**
+         * @brief Create WCS params for a stack sub if they don't already exist. Indi subs
+         * normally have WCS params set (if indi params set) but subs from other sources don't
+         * always have these set, e.g. Seestar
+         */
+        void stackCreateWCSParams();
 
         /**
          * @brief injectStackWCS to inject a plate solved solution to WCS
@@ -763,7 +838,7 @@ class FITSData : public QObject
          */
         void setStackSubSolution(const double ra, const double dec, const double pixscale, const int index, const int healpix);
 
-#if !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
+#if !defined (KSTARS_LITE)
         /**
          * @brief convertMatToFITS converts the passed in cv::Mat image to FITS
          * @param image to convert
@@ -777,6 +852,21 @@ class FITSData : public QObject
          * @return SNR
          */
         static double calcStackSNR(const cv::Mat &image);
+
+        /**
+         * @brief Fast, StellarSolver-free check for obvious star trailing (tracking
+         * failure, etc.) in a single sub. Thresholds the image to isolate bright point
+         * sources, fits an ellipse to each, and reports the median elongation
+         * (1 - minorAxis/majorAxis; 0 = round, approaching 1 = a full streak). This is
+         * deliberately a cheap OpenCV-only heuristic — not a substitute for real source
+         * extraction — so it can gate every sub regardless of alignMethod/weighting
+         * without adding meaningful per-sub cost.
+         * @param image calibrated or raw single/multi-channel float sub
+         * @param medianElongation receives the median elongation across detected sources
+         * @param numSources receives how many candidate sources the estimate is based on
+         * @return true if a reliable estimate was produced (false if too few sources found)
+         */
+        static bool detectStarTrailing(const cv::Mat &image, double &medianElongation, int &numSources);
 #endif
 
         /**
@@ -809,12 +899,349 @@ class FITSData : public QObject
         }
 
         /**
+         * @brief getLiveStackData returns the current live stack parameters, including outputDirectory
+         * @return const reference to StackData
+         */
+        const StackData &getLiveStackData() const
+        {
+            return m_LiveStackData;
+        }
+
+        /**
+         * @brief getStackSavedFrameCount returns how many stacked frames have been saved to outputDirectory
+         * @return frame count
+         */
+        int getStackSavedFrameCount() const
+        {
+            return m_StackSavedFrameCount;
+        }
+
+        /**
+         * @brief incrementStackSavedFrameCount increments the saved frame counter after a successful save
+         */
+        void incrementStackSavedFrameCount()
+        {
+            ++m_StackSavedFrameCount;
+        }
+
+        /**
          * @brief redo Post Processing on the existing stack (user requsted)
          * @param ppParams are the current user requested post processing params
+         * @param onProgress optional, forwarded to each channel's
+         * FITSStack::redoPostProcessStack() — see FITSStack::PostProcessProgressCallback.
+         * @param isCancelled optional, polled once every channel's work has finished (as
+         * well as inside each channel's own postProcessImage()) — if it returns true,
+         * stackReady(true) (cancelled) is emitted instead of running the final
+         * combine/emit-ready step, matching the behavior a real stack's own cancel()
+         * reports via the same signal.
          */
-        void redoPostProcessStack(const LiveStackPPData &ppParams);
+        void redoPostProcessStack(const StackPPData &ppParams,
+                                  const FITSStack::PostProcessProgressCallback &onProgress = FITSStack::PostProcessProgressCallback(),
+                                  const FITSStack::PostProcessCancelCallback &isCancelled = FITSStack::PostProcessCancelCallback());
 
-    signals:
+        /**
+         * @brief Crop the current combined stacked image to roi, in place, adjusting the
+         * WCS reference pixel (if the stack was plate-solved) so sky coordinates at any
+         * given pixel are unchanged by the crop. Must be called after a stack has
+         * produced a combined result (i.e. !isStackedImageEmpty()).
+         * @param roi region to keep, in 0-indexed pixel coordinates
+         * @param error receives a human-readable failure reason on failure
+         * @return success
+         */
+        bool cropStack(const QRect &roi, QString &error);
+
+        /**
+         * @brief Bake a one-shot MTF autostretch into the current combined stacked
+         * image (see AutoStretch) — permanently, unlike the display-side stretch in
+         * FITSView, which is transient. Must be called after a stack has produced a
+         * combined result. NOT part of StackPPData/redoPostProcessStack: those run
+         * per-channel, before the LRGB combine (see redoPostProcessStack()'s
+         * implementation) — stretch needs to run once, on the whole combined image,
+         * same reasoning as cropStack().
+         * @param targetBackground see AutoStretch::apply()
+         * @param shadowsClipping see AutoStretch::apply()
+         * @param linked see AutoStretch::apply()
+         * @param neutralizeBackground see AutoStretch::apply()
+         * @param error receives a human-readable failure reason on failure
+         * @return success
+         */
+        bool applyAutoStretch(double targetBackground, double shadowsClipping, QString &error, bool linked = true,
+                              bool neutralizeBackground = false);
+
+        /**
+         * @brief Bake a control-point tone curve into the current combined stacked
+         * image, identically on every channel (see CurveOperation::apply()). Same
+         * placement reasoning as applyAutoStretch()/cropStack() — not part of
+         * StackPPData.
+         */
+        bool applyCurve(const QVector<QPointF> &controlPoints, QString &error);
+
+        /**
+         * @brief Bake independent per-channel tone curves (per-channel color
+         * grading) into the current combined stacked image (see
+         * CurveOperation::applyPerChannel()).
+         */
+        bool applyCurvePerChannel(const QVector<QVector<QPointF>> &channelPoints, QString &error);
+
+        /**
+         * @brief Bake a fused autostretch + tone curve into the current combined stacked
+         * image as a single operation — one undo snapshot, one FITS re-encode, and
+         * all-or-nothing on failure.
+         *
+         * This is the operation behind postprocess_apply_stretch, and the reason it
+         * exists rather than the caller simply issuing applyAutoStretch() followed by
+         * applyCurve(): each of those takes its own snapshot and re-encodes the buffer, so
+         * chaining them doubles both costs and leaves the single-level undo able to revert
+         * only the second half. See StretchRequest for the parameter semantics, including
+         * how the curve's input range is resolved.
+         *
+         * The autostretch stage is what makes this the *only* supported way to put a curve
+         * on still-linear data: AutoStretch::apply() converts the working image to [0,1],
+         * after which a curve's normalized x means what it says. With
+         * `autoStretch == false` the curve runs against the image's own value range
+         * instead (see StretchRequest::inputMin), which is how a curve is used as the
+         * stretch itself.
+         *
+         * @param params the fused request; see StretchRequest
+         * @param appliedInputMin,appliedInputMax receives the curve's input range as
+         * actually used — the caller reports this back so the UI can draw its histogram on
+         * the same axis the curve was evaluated against
+         * @param error receives a human-readable failure reason on failure
+         * @return success
+         */
+        bool applyStretch(const StretchRequest &params, float &appliedInputMin, float &appliedInputMax,
+                          QString &error);
+
+        /**
+         * @brief Bake an HSV saturation scale into the current combined stacked image
+         * (see SaturationOperation::apply()). Same placement reasoning as
+         * applyAutoStretch()/cropStack() — not part of StackPPData, since saturation
+         * needs a combined R/G/B image, which doesn't exist per-channel/pre-combine.
+         */
+        bool applySaturation(double amt, QString &error);
+
+        /**
+         * @brief Bake a contrast adjustment into the current combined stacked image
+         * (see ContrastOperation::apply()).
+         */
+        bool applyContrast(double amt, QString &error);
+
+        /**
+         * @brief Bake noise reduction into the current combined stacked image (see
+         * DenoiseOperation::apply()) — an independent, composable post-combine step,
+         * unlike postprocess_start/redo_postprocess's bundled gradient/deconv/sharpen/
+         * denoise, which always recomputes everything together from the pre-post-
+         * process buffer.
+         */
+        bool applyDenoise(double amt, DenoiseMethod method, double chromaAmt, QString &error);
+
+        /**
+         * @brief Bake background/gradient extraction into the current combined
+         * stacked image (see BGEOperation::apply()) — an independent, composable
+         * post-combine step, same rationale as applyDenoise() above.
+         */
+        bool applyBGE(double strength, QString &error);
+
+        /**
+         * @brief Bake a catalog-based star color calibration into the current combined
+         * stacked image (see PhotometricCalibrationOperation) — an independent,
+         * composable, opt-in post-combine step, same rationale as applyDenoise()
+         * above. Detects star-like blobs, cross-matches each against KStars' own star
+         * catalog via this image's WCS, and nudges each match's local color toward its
+         * catalog B-V-implied real color — nebula/background pixels are untouched.
+         * Requires a WCS (a plate-solved stack, or a blend whose setStackedImage() was
+         * given one).
+         *
+         * The supplementary (RA, Dec, V, B-V) Tycho-2 catalog (see PhotometricCatalog)
+         * is looked up the same way any other KStars data file is — via
+         * KSPaths::locate() under photometriccatalog.bin — rather than taking a path
+         * from the caller. Since KStars' own bundled catalog frequently has no usable
+         * B-V for non-named stars, this file is required, not optional: if it can't be
+         * located, this call fails immediately with an actionable error instead of
+         * silently running in a degraded mode.
+         * @param strength [0,1]; how much of the computed per-star correction to apply
+         * @param maxCatalogMagnitude faintest catalog star considered a candidate match
+         * @param matchRadiusArcsec how close (on sky) a catalog star must be to a
+         * detected star's position to count as a match
+         * @param starsDetected receives how many star-like blobs were found
+         * @param starsMatched receives how many of those were matched and corrected
+         */
+        bool applyPhotometricCalibration(double strength, double maxCatalogMagnitude, double matchRadiusArcsec,
+                                         QString &error, int &starsDetected, int &starsMatched);
+
+        /**
+         * @brief Write the current combined stacked image (already FITS-encoded in
+         * memory via convertMatToFITS()) straight to disk. A plain byte write, not the
+         * full saveFile()/header-rewriting machinery used for interactively-edited
+         * images — the buffer is already valid FITS bytes.
+         * @param path output file path
+         * @param error receives a human-readable failure reason on failure
+         * @return success
+         */
+        bool saveStackedImage(const QString &path, QString &error);
+
+        /**
+         * @brief Free the combined image (and its FITS-encoded buffer and any
+         * pending single-level undo snapshot) without touching the rest of the
+         * session. Exists so a caller can hand back a pipeline session's biggest
+         * single allocation once its content is no longer needed — notably the
+         * per-filter INPUT sessions of a completed postprocess_blend_channels,
+         * which otherwise sit on two full-resolution copies each (the working
+         * Mat plus its FITS buffer, i.e. roughly 2x the blended result) for the
+         * entire post-processing run that follows — enough to push a 4-8GB
+         * controller (the common StellarMate case) into swap or an OOM kill.
+         *
+         * After this, isStackedImageEmpty() is true and any further operation on
+         * the image fails cleanly ("no stacked image") until it is re-stacked.
+         * The session object and its metadata/WCS are left untouched.
+         */
+        void releaseStackedImage();
+
+        /**
+         * @brief Stack a fixed set of files once instead of live-stacking a folder. Set
+         * before loadStack(). The folder isn't watched for new subs, stackReady() is
+         * emitted once when the last batch is done (not after every batch), and at that
+         * point everything the engine only needed to fold in further subs is freed —
+         * the stacked result and the linear stack (for redoPostProcessStack()) stay.
+         */
+        void setStackBatchMode(bool enabled)
+        {
+            m_StackBatchMode = enabled;
+        }
+
+        /**
+         * @brief Whether subs are still queued, being stacked or combined, or a
+         * redoPostProcessStack() is still running
+         */
+        bool isStackingActive() const;
+
+        bool isRedoInFlight() const
+        {
+            return m_StackRedosInFlight > 0;
+        }
+
+        /**
+         * @brief Free the stacked image, its FITS buffer, the undo snapshot and the
+         * linear stack, e.g. to hand memory back while the result is safely on disk.
+         * The session can then only be used again after adopting an image (setStackedImage()).
+         */
+        void evictStackedImage();
+
+        /**
+         * @brief Bytes held by the stacked image, its FITS buffer, the undo snapshot and
+         * the linear stack — what evictStackedImage() gives back
+         */
+        double residentStackBytes() const;
+
+        /**
+         * @brief Batches the last batch-mode stack ran in, and the size of its first
+         * batch (the one SIGMA/WINDSOR take their clip bounds from)
+         */
+        int stackBatchCount() const
+        {
+            return m_StackBatchCount;
+        }
+        int stackFirstBatchSize() const
+        {
+            return m_StackFirstBatchSize;
+        }
+
+        /**
+         * @brief Revert the most recent post-combine step (cropStack() through
+         * applyPhotometricCalibration() — anything that took a snapshot via the
+         * private snapshotForUndo()). Single-level: consumes the snapshot, so a second
+         * call in a row with nothing new applied in between fails with "Nothing to
+         * undo" rather than stepping further back.
+         * @param error receives a human-readable failure reason on failure
+         */
+        bool undoLastOperation(QString &error);
+
+        /**
+         * @brief Whether undoLastOperation() currently has something to restore.
+         */
+        bool hasUndo() const
+        {
+            return !m_UndoStackedImageMat.empty();
+        }
+
+#if !defined (KSTARS_LITE)
+        /**
+         * @brief Read-only access to the current combined stacked image — e.g. for
+         * ChannelBlendOperation to read one already-stacked, independent mono session
+         * (Ha, OIII, ...) as an input to a weighted multi-channel blend. Guarded (unlike
+         * most other methods in this section) because cv::Mat is only ever a complete
+         * type here when fitsstack.h has been included, which itself is
+         * !KSTARS_LITE-only.
+         */
+        const cv::Mat &stackedImageMat() const
+        {
+            return m_StackedImageMat;
+        }
+
+        /**
+         * @brief Read-only access to the WCS this stacked image was plate-solved to (if
+         * any) — e.g. for ChannelBlendOperation to register one independently-stacked
+         * mono session against another before combining, since two sessions stacked
+         * separately have no guarantee of sharing the same pixel grid even though
+         * they're the same nominal size (each is only self-consistently aligned to its
+         * own align master). Null if this session wasn't plate-solved (alignMethod
+         * NONE), or hasn't finished stacking yet.
+         */
+        const struct wcsprm *getStackWCS() const
+        {
+            return m_WCSHandle;
+        }
+
+        /**
+         * @brief Adopt an externally-computed image (e.g. ChannelBlendOperation's
+         * weighted-blend result) as this instance's stacked image, as if it had come
+         * from a normal stacking session — so crop/applyAutoStretch/applyCurve/
+         * applySaturation/applyContrast/saveStackedImage all work on it afterward
+         * exactly like a real stack's result.
+         * @param image a CV_32F, 1 or 3 channel image
+         * @param error receives a human-readable failure reason on failure
+         * @param sourceWcs optional WCS the image is registered to (e.g.
+         * ChannelBlendOperation::blendRGB()'s outRefWcs, when every blended channel was
+         * registered onto a common grid) — deep-copied into this instance's own WCS
+         * handle, same as a real stack's stackSetupWCS(), so cropStack()/
+         * applyPhotometricCalibration() and friends work on a blend result exactly like
+         * a plate-solved single-filter stack. Left null (no WCS) if omitted, matching
+         * prior behavior.
+         * @return success
+         */
+        bool setStackedImage(const cv::Mat &image, QString &error, const struct wcsprm *sourceWcs = nullptr);
+#endif
+
+        /**
+         * @brief Get the Live Stack Object, e.g. M51
+         * @return object
+         */
+        LiveStackMetadata const &getLiveStackMetadata() const
+        {
+            return m_LiveStackMetadata;
+        }
+
+        /**
+         * @brief Adopt provenance metadata for a session that never ran a stacking pass.
+         *
+         * convertMatToFITS() writes OBJECT/EXPTIME/EXPOSURE/STACKCNT straight out of
+         * m_LiveStackMetadata, and that struct is only ever populated by a stacking run
+         * (initLiveStackMetadata, driven off the align master's own header). A session created
+         * by adopt()/setStackedImage() — a blend result, or a file loaded from disk — never
+         * goes through that, so its metadata stayed at its defaults and a saved file came out
+         * with EXPTIME and EXPOSURE of 0 and no OBJECT. Worse, saving a session adopted from an
+         * existing file overwrote that file's real exposure values with those zeros.
+         *
+         * A caller that knows better fills in what it can and sets it here: the blend combines
+         * its inputs' metadata, and postprocess_load_master reads the file it just loaded.
+         * Fields left at their defaults are written as zeros, same as before.
+         */
+        void setStackMetadata(const LiveStackMetadata &metadata)
+        {
+            m_LiveStackMetadata = metadata;
+        }
+
+    Q_SIGNALS:
         void converted(QImage);
 
         /**
@@ -850,7 +1277,7 @@ class FITSData : public QObject
          * @brief Signal FITSView then FITSTab to plate solve the current image sub
          */
         void plateSolveSub(const double ra, const double dec, const double pixScale, const int index,
-                           const int healpix, const LiveStackFrameWeighting &weighting);
+                           const int healpix, const StackFrameWeighting &weighting);
 
         /**
          * @brief Signal FITSView->FITSTab->FITSViewer that a stacking process is in operation
@@ -867,6 +1294,19 @@ class FITSData : public QObject
          * @param whether the stacking operation has been cancelled
          */
         void stackReady(const bool cancelled = false);
+
+        /**
+         * @brief Signal that the stack finished processing but produced no usable
+         * result — e.g. every sub ended up with a non-OK status (failed calibration/
+         * alignment/plate-solve) and none reached the final combine, or the combine
+         * itself came back empty. Distinct from stackReady(): a caller that only
+         * listens for stackReady() (or its cancelled variant) would otherwise see
+         * nothing at all in this case, not even an error — a genuinely silent
+         * failure previously reachable via a stack where every sub failed to align
+         * (e.g. re-solving an already-stacked image with alignMethod PLATE_SOLVE).
+         * @param reason human-readable failure reason
+         */
+        void stackFailed(const QString &reason);
 
         /**
          * @brief update FITSTab on progress
@@ -898,19 +1338,29 @@ class FITSData : public QObject
          */
         void updateStackMon(const QVector<LiveStackFile> &subs, const QVector<LiveStackStageInfo> &infos);
 
-      public slots:
+    public Q_SLOTS:
         void makeRoiBuffer(QRect roi);
 
         /**
          * @brief Called when a new file is added to the watched stack directory
          * @param File added to directory
          */
-#if !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
+#if !defined (KSTARS_LITE)
         void newStackSubs(QDateTime timestamp, const QVector<LiveStackFile> &newFile);
-#endif // !KSTARS_LITE, HAVE_WCSLIB, HAVE_OPENCV
+#endif
 
     private:
         void loadCommon(const QString &inFilename);
+        void releaseMemFileBuffer();
+        void releaseStackMemFileBuffer();
+#if !defined (KSTARS_LITE)
+        /**
+         * @brief Snapshot m_StackedImageMat into the single-level undo buffer — called
+         * by cropStack() and every apply*() post-combine step just before they mutate
+         * the working image, so undoLastOperation() has something to restore.
+         */
+        void snapshotForUndo();
+#endif
         /**
          * @brief privateLoad Load an image (FITS, RAW, or images supported by Qt like jpeg, png).
          * @param Buffer pointer to image data. If buffer is emtpy, read from disk (m_Filename).
@@ -932,7 +1382,26 @@ class FITSData : public QObject
         void rotWCSFITS(int angle, int mirror);
         void calculateMinMax(bool refresh = false, bool roi = false);
         void calculateMedian(bool refresh = false, bool roi = false);
-        bool checkDebayer();
+
+        /**
+         * @brief Default bayer parameters based on user configurable parameters (dc1394 / openCV, etc)
+         * @param stack is true for live stacker subs, false for regular images
+         * @return Configured BayerParameters
+         */
+        BayerParameters setupBayerParams(const bool stack = false);
+        /**
+         * @brief Setup bayer parameters based on input parameters
+         * @param engine to set
+         * @param pattern to set
+         * @param algo to set
+         * @param offsetX - to set
+         * @param offsetY - to set
+         * @return Configured BayerParameters
+         */
+        BayerParameters setupBayerParams(const DebayerEngine engine, const QString pattern, const QVariant algo,
+                                         const int offsetX, const int offsetY);
+        bool checkDebayerFITS();
+        bool checkDebayerXISF(const QString pattern);
         void readWCSKeys();
 
         /**
@@ -948,8 +1417,9 @@ class FITSData : public QObject
 
         /**
              * @brief Setup WCS parameters for non-FITS files so plate solved solutions can be used with catalog functionality.
+             * @param stack whether to use stack header or normal header
              */
-        void setupWCSParams();
+        void setupWCSParams(const bool stack = false);
 
         // Record last FITS error
         void recordLastError(int errorCode);
@@ -1081,21 +1551,43 @@ class FITSData : public QObject
         void stackFITSLoaded();
 
         /**
-         * @brief A quicker version of loadFITSImage used by Live Stacking
+         * @brief Load a sub for Live Stacking
          * @param filename to open
-         * @param buffer
+         * @return success
+         */
+        bool stackLoadImage(QString filename);
+
+        /**
+         * @brief Load a FITS sub for Live Stacking
+         * @param filename to open
          * @param isCompressed
          * @return success
          */
-        bool stackLoadFITSImage(QString filename, const bool isCompressed);
+        bool stackLoadFITSImage(QString filename, const bool isCompressed = false);
 
         /**
-         * @brief stackCheckDebayer checks whether a stack sub needs to be debayered
-         *        this routine doesn't affect the object variables used by checkDebayer()
+         * @brief Load a XISF sub for Live Stacking
+         * @param filename to open
+         * @return success
+         */
+        bool stackLoadXISFImage(QString filename);
+
+        /**
+         * @brief stackCheckDebayerFITS checks whether a FITS stack sub needs to be debayered
+         *        this routine doesn't affect the object variables used by checkDebayer
          * @param if debayering is successful, bayerParams contains the appropriate params
          * @return success
          */
-        bool stackCheckDebayer(BayerParams bayerParams);
+        bool stackCheckDebayerFITS(BayerParameters &bayerParams);
+
+        /**
+         * @brief stackCheckDebayerXISF checks whether a XISF stack sub needs to be debayered
+         *        this routine doesn't affect the object variables used by checkDebayer
+         * @param pattern is the bayer pattern used
+         * @param if debayering is successful, bayerParams contains the appropriate params
+         * @return success
+         */
+        bool stackCheckDebayerXISF(const QString pattern, BayerParameters &bayerParams);
 
         /**
          * @brief stackDebayer debayers a stack sub
@@ -1103,7 +1595,32 @@ class FITSData : public QObject
          * @return success
          */
         template <typename T>
-        bool stackDebayer(BayerParams &bayerParams);
+        bool stackDebayer(BayerParameters &bayerParams);
+
+        /**
+         * @brief debayerCV debayers an image or stack sub using openCV
+         * @param debayerParams
+         * @param stack is true if input is a live stacker sub
+         * @return success
+         */
+        template <typename T>
+        bool debayerCV(BayerParameters &bayerParams, const bool stack = false);
+
+        /**
+         * @brief Verify that the debayer params are consistent for openCV processing
+         * @param bayerParams are the input parameters
+         * @param openCVParams is the output parameter structure
+         * @return success
+         */
+        bool verifyCVDebayerParams(const BayerParameters &bayerParams, OpenCVParams &openCVParams);
+
+        /**
+         * @brief Verify that the debayer params are consistent for dc1394 processing
+         * @param bayerParams are the input parameters
+         * @param dc1394Params is the output parameter structure
+         * @return success
+         */
+        bool verifyDC1394DebayerParams(const BayerParameters &bayerParams, DC1394Params &dc1394Params);
 
         /**
          * @brief Work out the next stacking action and start it off
@@ -1132,13 +1649,13 @@ class FITSData : public QObject
          */
         void checkCancelStack();
 
-#if !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
+#if !defined (KSTARS_LITE)
         /**
          * @brief Return the channel for the passed in stack
          * @param stack
          * @return channel
          */
-        LiveStackChannel channelForStack(const QSharedPointer<FITSStack> &stack) const;
+        StackChannel channelForStack(const QSharedPointer<FITSStack> &stack) const;
 
         /**
          * @brief Perform a Linear fit on the passed in channels (ref=g)
@@ -1157,8 +1674,22 @@ class FITSData : public QObject
          * @return combined 3-channel image
          */
         cv::Mat combineLRGB(const cv::Mat &lum, cv::Mat &r, cv::Mat &g, cv::Mat &b);
+
+        /**
+         * @brief Initialise m_LiveStackMetadata structure
+         * @param target - name of the target
+         * @param exposure - sub exposure in sec
+         */
+        void initLiveStackMetadata(const QString target, const double exposure);
+
+        /**
+         * @brief Update m_LiveStackMetadata structure after each stack operation
+         */
+        void updateLiveStackMetadata();
 #endif
 
+        /// Mutex used by LiveStacker to protect updating data buffer
+        mutable QMutex m_DataMutex;
         /// Pointer to CFITSIO FITS file struct
         fitsfile *fptr { nullptr };
         /// Generic data image buffer
@@ -1183,6 +1714,10 @@ class FITSData : public QObject
         bool HasDebayer { false };
         /// Buffer to hold fpack uncompressed data
         uint8_t *m_PackBuffer {nullptr};
+        size_t m_PackBufferSize {0};
+        void *m_MemFileBuffer {nullptr};
+        size_t m_MemFileBufferSize {0};
+        bool m_MemFileBufferOwned {false};
 
         /// Our very own file name
         QString m_Filename, m_compressedFilename, m_Extension;
@@ -1207,13 +1742,13 @@ class FITSData : public QObject
         int m_nwcs {0};
         WCSState m_WCSState { Idle };
         /// All the stars we detected, if any.
-        QList<Edge *> starCenters;
-        QList<Edge *> localStarCenters;
+        QList < Edge * > starCenters;
+        QList < Edge * > localStarCenters;
         /// The biggest fattest star in the image.
         Edge m_SelectedHFRStar;
 
         /// Bayer parameters
-        BayerParams debayerParams;
+        BayerParameters debayerParams;
         QTemporaryFile m_TemporaryDataFile;
 
         /// Data type of fits pixel in the image. Used when saving FITS again.
@@ -1224,10 +1759,10 @@ class FITSData : public QObject
         FITSImage::Statistic m_ROIStatistics;
 
         // A list of header records
-        QList<Record> m_HeaderRecords;
+        QList < Record > m_HeaderRecords;
 
-        QList<FITSSkyObject *> m_SkyObjects;
-        QList<CatObject> m_CatObjects;
+        QList < FITSSkyObject * > m_SkyObjects;
+        QList < CatObject > m_CatObjects;
         QStringList m_CatObjectsFilters;
         QString m_CatObjQuery;
         bool m_ObjectsSearched {false};
@@ -1246,10 +1781,10 @@ class FITSData : public QObject
         /// Histogram Variables
         ////////////////////////////////////////////////////////////////////////////////////////
         ////////////////////////////////////////////////////////////////////////////////////////
-        QVector<QVector<uint32_t>> m_CumulativeFrequency;
-        QVector<QVector<double>> m_HistogramIntensity;
-        QVector<QVector<double>> m_HistogramFrequency;
-        QVector<double> m_HistogramBinWidth;
+        QVector < QVector < uint32_t>> m_CumulativeFrequency;
+        QVector < QVector < double>> m_HistogramIntensity;
+        QVector < QVector < double>> m_HistogramFrequency;
+        QVector < double > m_HistogramBinWidth;
         uint16_t m_HistogramBinCount { 0 };
         double m_JMIndex { 1 };
         bool m_HistogramConstructed { false };
@@ -1263,8 +1798,8 @@ class FITSData : public QObject
         SkyBackground m_SkyBackground;
         // Detector Settings
         QVariantMap m_SourceExtractorSettings;
-        QFuture<bool> m_StarFindFuture;
-        QScopedPointer<FITSStarDetector, QScopedPointerDeleteLater> m_StarDetector;
+        QFuture < bool > m_StarFindFuture;
+        QScopedPointer < FITSStarDetector, QScopedPointerDeleteLater > m_StarDetector;
 
         // Cached values for hfr and eccentricity computations
         double cacheHFR { -1 };
@@ -1273,7 +1808,7 @@ class FITSData : public QObject
         QPoint roiCenter;
 
         // Catalog Objects
-        QSharedPointer<QNetworkAccessManager> m_NetworkAccessManager;
+        QSharedPointer < QNetworkAccessManager > m_NetworkAccessManager;
         QTimer m_CatQueryTimer;
         bool m_CatQueryInProgress { false };
         bool m_CatUpdateTable { false };
@@ -1281,47 +1816,75 @@ class FITSData : public QObject
         int m_CatROIRadius { -1 };
 
         // Live Stacking
-#if !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
+#if !defined (KSTARS_LITE)
         // Each base channel has its own FITSStack
-        QMap<LiveStackChannel, QSharedPointer<FITSStack>> m_Stacks;
-        QSharedPointer<FITSStack> m_CurrentStack;
+        QMap < StackChannel, QSharedPointer < FITSStack>> m_Stacks;
+        QSharedPointer < FITSStack > m_CurrentStack;
 #endif
-        QVector<LiveStackFile> m_StackSubs;
+        QVector < LiveStackFile > m_StackSubs;
         int m_StackSubPos { -1 };
         bool m_StackMultiC { false };
-        QMap<LiveStackChannel, QString> m_StackChannelMap;
-        QMap<LiveStackChannel, QString> m_DarkChannelMap;
-        QMap<LiveStackChannel, QString> m_FlatChannelMap;
+        QMap < StackChannel, QString > m_StackChannelMap;
+        QMap < StackChannel, QString > m_DarkChannelMap;
+        QMap < StackChannel, QString > m_FlatChannelMap;
 
-        // StackChannelDir associates a LiveStackChannel with its input directory, and optionally links channels that share the
+        // StackChannelDir associates a StackChannel with its input directory, and optionally links channels that share the
         // same source directory, e.g. if Red and Green both have the same dir, baseChannel for Green will be Red.
         struct StackChannelDir
         {
-            LiveStackChannel channel;
+            StackChannel channel;
             QString dir;
-            LiveStackChannel baseChannel;
+            StackChannel baseChannel;
 
-            StackChannelDir(LiveStackChannel c, const QString &d, LiveStackChannel base)
+            StackChannelDir(StackChannel c, const QString & d, StackChannel base)
                 : channel(c), dir(d), baseChannel(base) {}
         };
-        QVector<StackChannelDir> m_StackChannelDirs;
+        QVector < StackChannelDir > m_StackChannelDirs;
         // Helper functions for StackChannelDir
-        void insertChannel(const LiveStackChannel &c, const QString dir);
-        QVector<LiveStackChannel> getBaseChannels();
-        LiveStackChannel getBaseChannelForChannel(LiveStackChannel channel);
-        QVector<QString> getUniqueStackDirs();
-        void getChannelInfoforSub(const QString &sub, LiveStackChannel &base, QVector<LiveStackChannel> &channels);
+        void insertChannel(const StackChannel &c, const QString dir);
+        QVector < StackChannel > getBaseChannels();
+        StackChannel getBaseChannelForChannel(StackChannel channel);
+        QVector < QString > getUniqueStackDirs();
+        void getChannelInfoforSub(const QString &sub, StackChannel &base, QVector < StackChannel > &channels);
 
-        QSharedPointer<QByteArray> m_StackedBuffer { nullptr };
+        QSharedPointer < QByteArray > m_StackedBuffer { nullptr };
+        // The combined image cv::Mat backing m_StackedBuffer — kept around (rather than
+        // decoded back out of the FITS-encoded m_StackedBuffer on demand) so pipeline
+        // steps that operate on the combined result, e.g. cropStack(), don't need to
+        // round-trip through FITS encoding to get a Mat to work on.
+        cv::Mat m_StackedImageMat;
+        // Single-level undo buffer for the post-combine ops below (cropStack() through
+        // applyPhotometricCalibration()) — a snapshot of m_StackedImageMat taken by
+        // snapshotForUndo() just before each one mutates it in place, consumed (and
+        // cleared, so a second undo in a row has nothing left to restore) by
+        // undoLastOperation(). Deliberately one level, not a growing history: cheap
+        // (one extra image-sized buffer per session, not one per step) and matches the
+        // actual use case (the caller changes their mind about the step they just ran).
+        cv::Mat m_UndoStackedImageMat;
+        // cropStack() is the one post-combine op that also mutates the WCS (its
+        // reference pixel) rather than just m_StackedImageMat — snapshotted alongside
+        // it so undoLastOperation() restores both together. Harmless to snapshot/
+        // restore unconditionally on every op (not just crop): restoring the same,
+        // unchanged values back is a no-op for anything that isn't a crop.
+        double m_UndoCrpix1 { 0.0 }, m_UndoCrpix2 { 0.0 };
         double m_StackSNR { 0.0 };
 
-        LiveStackData m_LiveStackData;
-        QSharedPointer<FITSDirWatcher> m_StackDirWatcher;
-        QQueue<LiveStackFile> m_StackQ;
+        StackData m_LiveStackData;
+        // See setStackBatchMode()
+        bool m_StackBatchMode { false };
+        // The caller left numInMem to KStars, so it is re-derived before every batch
+        bool m_StackNumInMemAuto { false };
+        int m_StackBatchCount { 0 };
+        // redoPostProcessStack() calls whose worker threads are still running
+        int m_StackRedosInFlight { 0 };
+        int m_StackFirstBatchSize { 0 };
+        QSharedPointer < FITSDirWatcher > m_StackDirWatcher;
+        QQueue < LiveStackFile > m_StackQ;
         bool m_AlignMasterChosen { false };
         bool m_AlignMasterProcessed { false };
-        QMap<LiveStackChannel, bool> m_DarksLoadedMap;
-        QMap<LiveStackChannel, bool> m_FlatsLoadedMap;
+        LiveStackMetadata m_LiveStackMetadata;
+        QMap < StackChannel, bool > m_DarksLoadedMap;
+        QMap < StackChannel, bool > m_FlatsLoadedMap;
         uint8_t *m_StackImageBuffer { nullptr };
         uint32_t m_StackImageBufferSize { 0 };
         typedef struct
@@ -1330,14 +1893,20 @@ class FITSData : public QObject
             int cvType;
         } StackStatistics;
         StackStatistics m_StackStatistics;
-        struct wcsprm *m_StackWCSHandle { nullptr };
+        struct wcsprm *m_StackWCSHandle
+        {
+            nullptr
+        };
         int m_Stacknwcs { 0 };
-        QSharedPointer<wcsprm> m_StackAlignMasterWCS;
+        QSharedPointer < wcsprm > m_StackAlignMasterWCS;
         fitsfile *m_Stackfptr { nullptr };
-        QList<Record> m_StackHeaderRecords;
-        QFutureWatcher<bool> m_StackWatcher;
-        QFutureWatcher<bool> m_StackFITSWatcher;
-        QFuture<void> m_StackPrepareFuture;
+        void *m_StackMemFileBuffer {nullptr};
+        size_t m_StackMemFileBufferSize {0};
+        bool m_StackMemFileBufferOwned {false};
+        QList < Record > m_StackHeaderRecords;
+        QFutureWatcher < bool > m_StackWatcher;
+        QFutureWatcher < bool > m_StackFITSWatcher;
+        QFuture < bool > m_StackPrepareFuture;
         typedef enum
         {
             stackFITSNone,
@@ -1355,4 +1924,5 @@ class FITSData : public QObject
         double m_StackSubPixscale { 0.0 };
         int m_StackSubIndex { 0 };
         int m_StackSubHealpix { 0 };
+        int m_StackSavedFrameCount { 0 };  // Counter for saved stacked frames (EkosLive)
 };

@@ -24,9 +24,9 @@ class ManualRotator : public QDialog, public Ui::ManualRotator
 
         void setRotatorDiff(double current, double target, double diff);
 
-private:
+    private:
 
-    signals:
+    Q_SIGNALS:
         void newLog(const QString &);
         void captureAndSolve();
 

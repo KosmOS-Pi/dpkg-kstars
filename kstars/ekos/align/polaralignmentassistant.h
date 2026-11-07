@@ -13,6 +13,10 @@
 #include "polaralign.h"
 #include "align.h"
 #include "indi/indimount.h"
+#include "indi/indipac.h"
+
+#include <QElapsedTimer>
+#include <limits>
 
 class AlignView;
 class QProgressIndicator;
@@ -91,6 +95,8 @@ class PolarAlignmentAssistant : public QWidget, public Ui::PolarAlignmentAssista
         {
             m_CurrentTelescope = scope;
         }
+        // Set the PAC device for automatic polar alignment correction.
+        void setCurrentPAC(ISD::PAC *pac);
         // Sync mount slew speed and available rates from the telescope object
         void syncMountSpeed(const QString &speed);
         // Enable PAA if the FOV is sufficient
@@ -184,7 +190,7 @@ class PolarAlignmentAssistant : public QWidget, public Ui::PolarAlignmentAssista
          */
         void updateRefreshDisplay(double azError, double altError);
 
-    signals:
+    Q_SIGNALS:
         // Report new log
         void newLog(const QString &);
         // Request new capture and solve
@@ -206,6 +212,14 @@ class PolarAlignmentAssistant : public QWidget, public Ui::PolarAlignmentAssista
         // Report that the align view was updated.
         void newFrame(const QSharedPointer<FITSView> &view);
 
+    private Q_SLOTS:
+        /**
+         * @brief onPACStatusChanged Handle PAC device status changes.
+         * When the PAC reports PAC_CORRECTED, the next capture-and-solve cycle is triggered.
+         * @param status New PAC status
+         */
+        void onPACStatusChanged(ISD::PAC::Status status);
+
     private:
         void updateDisplay(Stage stage, const QString &message);
         void drawArrows(double altError, double azError);
@@ -214,6 +228,15 @@ class PolarAlignmentAssistant : public QWidget, public Ui::PolarAlignmentAssista
         void solverDone(bool timedOut, bool success, const FITSImage::Solution &solution, double elapsedSeconds);
         void startSolver();
         void updatePlateSolveTriangle(const QSharedPointer<FITSData> &image);
+
+        /**
+         * @brief checkAndApplyAutoCorrection Check polar alignment errors and, if automatic PAC correction
+         * is enabled, either command the PAC to correct or stop the process on success/timeout.
+         * If auto-correction is disabled or no PAC device is present, this simply emits captureAndSolve().
+         * @param azError Azimuth error in degrees
+         * @param altError Altitude error in degrees
+         */
+        void checkAndApplyAutoCorrection(double azError, double altError);
 
         // Polar Alignment Helper
         Stage m_PAHStage { PAH_IDLE };
@@ -281,5 +304,31 @@ class PolarAlignmentAssistant : public QWidget, public Ui::PolarAlignmentAssista
         int m_IndexToUse { -1 };
         int m_HealpixToUse { -1 };
         int m_NumHealpixFailures { 0 };
+
+        // PAC (Polar Alignment Corrector) support
+        // Reference to the connected PAC device (may be nullptr if not connected).
+        ISD::PAC *m_PAC { nullptr };
+        // True when the PAC has been commanded to correct and we are waiting for it to finish.
+        bool m_AutoCorrectionActive { false };
+        // True once the correction timer has been started for the current refresh session.
+        bool m_CorrectionTimerStarted { false };
+        // Elapsed-time tracker to enforce the correction timeout.
+        QElapsedTimer m_CorrectionTimer;
+        // Stored errors from the previous correction iteration, used by Auto Change Direction logic.
+        // m_HasPrevCorrectionErrors becomes true after the first correction is sent.
+        bool m_HasPrevCorrectionErrors { false };
+        double m_PrevAzError  { 0.0 };
+        double m_PrevAltError { 0.0 };
+        // Direction-reversal may only be applied once per axis per session to prevent oscillation.
+        bool m_AzDirectionFlipped  { false };
+        bool m_AltDirectionFlipped { false };
+        // Set to true when an error increase is detected and we are waiting for a confirmation
+        // re-solve (no correction sent) before committing to a direction flip.
+        bool m_ConfirmationPending { false };
+        // No-improvement tracking: if total error fails to beat m_BestTotalError for this
+        // many consecutive iterations, the process is aborted.
+        double m_BestTotalError     { std::numeric_limits<double>::max() };
+        int    m_NoImprovementCount { 0 };
+        static constexpr int PAH_MAX_NO_IMPROVEMENT { 3 };
 };
 }

@@ -29,7 +29,7 @@ void TestEkosWizard::init()
 
 void TestEkosWizard::cleanup()
 {
-    foreach (QDialog * d, KStars::Instance()->findChildren<QDialog*>())
+    for (auto d : KStars::Instance()->findChildren<QDialog * >())
         if (d->isVisible())
             d->hide();
 }
@@ -60,7 +60,7 @@ void TestEkosWizard::testProfileWizard()
         QVERIFY(k != nullptr);
 
         // Wait for the KStars Wizard to appear
-        if(k->findChild <ProfileWizard*>() == nullptr)
+        if(k->findChild <ProfileWizard * >() == nullptr)
         {
             QTimer::singleShot(500, KStars::Instance(), closeWizard);
             return;

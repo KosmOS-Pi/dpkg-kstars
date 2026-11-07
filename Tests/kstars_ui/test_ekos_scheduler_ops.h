@@ -20,6 +20,8 @@
 #include <QSpinBox>
 #include <QCheckBox>
 
+#include "indi/indiweather.h"
+
 #include <QtGlobal>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QtTest/QTest>
@@ -47,7 +49,7 @@ class TestEkosSchedulerOps : public QObject
     public:
         explicit TestEkosSchedulerOps(QObject *parent = nullptr);
 
-    private slots:
+    private Q_SLOTS:
         void initTestCase();
         void cleanupTestCase();
 
@@ -55,9 +57,23 @@ class TestEkosSchedulerOps : public QObject
         void cleanup();
 
         void testBasics();
+        void testKeepOpticalTrainSelection();
         void testSimpleJob();
         void testTimeZone();
         void testDawnShutdown();
+        void testPreemptiveShutdown();
+        void testPreemptiveShutdownTimerSwitchOnQueueComplete();
+
+        // Weather soft-shutdown tests driven through the mock modules and a simulated
+        // clock, so the scheduler's 5-minute monitoring wakeups run in milliseconds.
+        void testWeatherMonitoringWakeupDuringAlert();
+        void testWeatherAlertOutlastsJobEndTime();
+        void testWeatherClearsAfterJobEndTime();
+        void testWeatherAlertThroughDawn();
+        void testWeatherAlertBeforeFirstJobCheck();
+
+        // Weather tests with the INDI simulators are in test_ekos_scheduler_weather.
+
         void testTwilightStartup();
         void testTwilightStartup_data();
         void testArtificialHorizonConstraints();
@@ -87,6 +103,11 @@ class TestEkosSchedulerOps : public QObject
                         KStarsDateTime &currentUTime, int &sleepMs, int tolerance, const QString &label = "",
                         const QDateTime &captureCompleteUTime = QDateTime());
         void parkAndSleep(KStarsDateTime &testUTime, int &sleepMs);
+        void startWeatherTestJob(int gracePeriodMinutes, const TestEkosSchedulerHelper::CompletionCondition &completion,
+                                 KStarsDateTime &currentUTime, int &sleepMs, QTemporaryDir &dir);
+        void injectWeather(ISD::Weather::Status status);
+        bool iterateDuringWeatherHold(const QString &label, int iterations, int &sleepMs, KStarsDateTime &currentUTime,
+                                      std::function<bool ()> done);
         void wakeupAndRestart(const QDateTime &restartTime, KStarsDateTime &testUTime, int &sleepMs);
 
 
@@ -123,11 +144,12 @@ class TestEkosSchedulerOps : public QObject
         bool checkLastSlew(const SkyObject* targetObject);
         void printJobs(const QString &label);
         void loadGreedySchedule(bool first, const QString &targetName,
-            const TestEkosSchedulerHelper::StartupCondition &startupCondition,
-            const TestEkosSchedulerHelper::CompletionCondition &completionCondition,
-            QTemporaryDir &dir, const QVector<TestEkosSchedulerHelper::CaptureJob> &captureJob, int minAltitude = 30, double maxMoonAltitude = 90.0,
-            const TestEkosSchedulerHelper::ScheduleSteps steps = {true, true, true, true}, bool enforceTwilight = true,
-            bool enforceHorizon = true, int errorDelay = 0);
+                                const TestEkosSchedulerHelper::StartupCondition &startupCondition,
+                                const TestEkosSchedulerHelper::CompletionCondition &completionCondition,
+                                QTemporaryDir &dir, const QVector<TestEkosSchedulerHelper::CaptureJob> &captureJob, int minAltitude = 30,
+                                double maxMoonAltitude = 90.0,
+                                const TestEkosSchedulerHelper::ScheduleSteps steps = {true, true, true, true}, bool enforceTwilight = true,
+                                bool enforceHorizon = true, int errorDelay = 0);
         void makeFitsFiles(const QString &base, int num);
 
         QSharedPointer<Ekos::Scheduler> scheduler;
@@ -141,6 +163,13 @@ class TestEkosSchedulerOps : public QObject
         TestEkosSchedulerHelper::StartupCondition m_startupCondition;
         TestEkosSchedulerHelper::CompletionCondition m_completionCondition;
         QElapsedTimer testTimer;
+
+        // Scheduler log lines received since the last weather test job started.
+        QStringList m_schedulerLog;
+        // Mount slews issued before a weather alert, and whether iterateDuringWeatherHold()
+        // saw the scheduler run a job, the post-startup phase or a slew while it should hold.
+        int m_weatherSlewBaseline { 0 };
+        QString m_weatherHoldViolation;
 };
 
 #endif // HAVE_INDI

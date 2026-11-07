@@ -16,10 +16,10 @@ namespace Ekos
 
 class FocusModule : public QWidget, public Ui::FocusManager
 {
-    Q_OBJECT
-    Q_CLASSINFO("D-Bus Interface", "org.kde.kstars.Ekos.Focus")
+        Q_OBJECT
+        Q_CLASSINFO("D-Bus Interface", "org.kde.kstars.Ekos.Focus")
 
-public:
+    public:
         FocusModule();
         ~FocusModule();
 
@@ -29,7 +29,24 @@ public:
 
         QSharedPointer<Focus> &focuser(int i);
 
+        // Number of focuser tabs currently open (see focuser()), so callers
+        // outside this class (e.g. Analyze priming itself at startup, see
+        // resolveFocuserDevice()) can iterate them.
+        int focuserCount() const
+        {
+            return m_Focusers.count();
+        }
+
         QSharedPointer<Focus> mainFocuser();
+
+        /**
+         * @brief Resolves an optical train name to its assigned focuser's
+         * device name, or an empty string if the train has no focuser
+         * resolved yet (e.g. not connected). Public so listeners (e.g.
+         * Analyze) can prime themselves from focuserCount()/focuser() once
+         * at startup; see focuserDeviceActive().
+         */
+        QString resolveFocuserDevice(const QString &train) const;
 
         /**
          * @brief find the focuser using the given train
@@ -161,7 +178,8 @@ public:
          * @param tolerance Measure of how accurate the autofocus algorithm is. If the difference between the current HFR and minimum measured HFR is less than %tolerance after the focuser traversed both ends of the V-curve, then the focusing operation
          * is deemed successful. Otherwise, the focusing operation will continue.
          */
-        Q_SCRIPTABLE bool setAutoFocusParameters(const QString &trainname, int boxSize, int stepSize, int maxTravel, double tolerance);
+        Q_SCRIPTABLE bool setAutoFocusParameters(const QString &trainname, int boxSize, int stepSize, int maxTravel,
+                double tolerance);
 
         // ////////////////////////////////////////////////////////////////////
         // Device handling
@@ -221,7 +239,7 @@ public:
             return m_LogText.join("\n");
         }
 
-public slots:
+    public Q_SLOTS:
         // ////////////////////////////////////////////////////////////////////
         // DBus interface
         // ////////////////////////////////////////////////////////////////////
@@ -256,7 +274,7 @@ public slots:
 
 
 
-signals:
+    Q_SIGNALS:
         Q_SCRIPTABLE void newLog(const QString &text);
         Q_SCRIPTABLE void newStatus(FocusState state, const QString &trainname);
         Q_SCRIPTABLE void newHFR(double hfr, int position, bool inAutofocus, const QString &trainname);
@@ -266,8 +284,29 @@ signals:
         void newFocusTemperatureDelta(double delta, double absTemperature, const QString &trainname);
         void inSequenceAF(bool requested, const QString &trainname);
 
+        // Signals forwarded from each child Focus instance so that listeners
+        // (e.g. Analyze) receive autofocus events regardless of which focuser
+        // (which optical train) ran the autofocus. Without this forwarding,
+        // only the main focuser (index 0) reaches Analyze, so scheduler-driven
+        // refocus on a non-default train is silently lost from the .analyze log.
+        void autofocusStarting(double temperature, const QString &filter, AutofocusReason reason, const QString &reasonInfo,
+                               const QString &trainname);
+        void autofocusComplete(double temperature, const QString &filter, const QString &points, const bool useWeights,
+                               const QString &curve, const QString &title, const QString &trainname);
+        void autofocusAborted(const QString &filter, const QString &points, const bool useWeights,
+                              const AutofocusFailReason failCode, const QString &failCodeInfo, const QString &trainname);
+        void adaptiveFocusComplete(const QString &filter, double temperature, double tempTicks,
+                                   double altitude, double altTicks, int prevPosError, int thisPosError,
+                                   int totalTicks, int position, bool focuserMoved, const QString &trainname);
 
-private:
+        // Emitted with a tab's resolved device name whenever it's created or
+        // has its optical train reassigned (see resolveFocuserDevice()).
+        // Additive only -- nothing is emitted when a tab closes, since a
+        // closed tab's earlier events are still worth showing.
+        void focuserDeviceActive(const QString &device);
+
+
+    private:
         // ////////////////////////////////////////////////////////////////////
         // focuser handling
         // ////////////////////////////////////////////////////////////////////
