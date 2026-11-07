@@ -2,7 +2,56 @@ Source: kstars
 Section: misc
 Priority: optional
 Maintainer: Matteo Piscitelli <matteo@matteopiscitelli.it>
-Build-Depends: cmake, debhelper-compat (= 13), libstellarsolver-dev, libxisf-dev, libeigen3-dev, libcfitsio-dev, zlib1g-dev, libindi-dev, extra-cmake-modules, libkf5plotting-dev, libqt5svg5-dev, libkf5xmlgui-dev, libkf5kio-dev, kinit-dev, libkf5newstuff-dev, libkf5doctools-dev, libkf5notifications-dev, qtdeclarative5-dev, libkf5crash-dev, gettext, libnova-dev, libgsl-dev, libraw-dev, libkf5notifyconfig-dev, wcslib-dev, libqt5websockets5-dev, qt5keychain-dev, libsecret-1-dev, libqt5datavisualization5-dev, qml-module-qtquick-controls, libopencv-dev
+Build-Depends:
+ cmake,
+ debhelper-compat (= 13),
+ pkg-config,
+ pkg-kde-tools (>= 0.15.15ubuntu1~),
+ extra-cmake-modules (>= 1.7.0),
+ qt6-base-dev,
+ qt6-declarative-dev,
+ qt6-multimedia-dev,
+ qt6-positioning-dev,
+ qt6-svg-plugins,
+ libqt6svg6-dev,
+ qt6-websockets-dev,
+ qt6-graphs-dev,
+ qtkeychain-qt6-dev,
+ libqt6sql6-sqlite,
+ libkf6doctools-dev,
+ libkf6config-dev,
+ libkf6configwidgets-dev,
+ libkf6dbusaddons-dev,
+ libkf6guiaddons-dev,
+ libkf6i18n-dev,
+ libkf6kio-dev,
+ libkf6newstuff-dev,
+ libkf6notifications-dev,
+ libkf6xmlgui-dev,
+ libkf6plotting-dev,
+ libkf6crash-dev,
+ libkf6notifyconfig-dev,
+ libkf6widgetsaddons-dev,
+ libstellarsolver-dev,
+ libxisf-dev,
+ libeigen3-dev,
+ libcfitsio-dev,
+ zlib1g-dev,
+ libindi-dev,
+ indi-bin,
+ libnova-dev,
+ libgsl-dev,
+ libraw-dev,
+ wcslib-dev,
+ libsecret-1-dev,
+ phonon4qt6-backend-vlc,
+ libcurl4-gnutls-dev,
+ libopencv-dev,
+ libopencv-imgproc-dev,
+ libopencv-calib3d-dev,
+ libopencv-imgcodecs-dev,
+ libopencv-photo-dev,
+ libopencv-video-dev
 Standards-Version: 4.5.1
 Homepage: https://kstars.kde.org
 Rules-Requires-Root: no
@@ -10,8 +59,8 @@ Rules-Requires-Root: no
 Package: kstars
 Architecture: any
 Multi-Arch: foreign
-Depends: ${misc:Depends}, ${shlibs:Depends}, kstars-data
-Recommends: indi-bin, breeze-icon-theme, xplanet, xplanet-images
+Depends: ${misc:Depends}, ${shlibs:Depends}, kstars-data (>= ${source:Version}), kded6, kinit, libindi1, indi-bin, breeze-icon-theme, libqt6sql6-sqlite, qml6-module-qtquick-controls
+Recommends: xplanet, xplanet-images
 Suggests: khelpcenter
 Description: Free, open source, cross-platform Astronomy Software.
  It provides an accurate graphical simulation of the night sky, from any
