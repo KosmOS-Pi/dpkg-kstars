@@ -44,6 +44,7 @@
 #include "indi/indigps.h"
 #include "indi/indiguider.h"
 #include "indi/indirotator.h"
+#include "indi/indicommon.h"
 #include "skymapcomposite.h"
 #include "mosaiccomponent.h"
 #include "mosaictiles.h"
@@ -54,6 +55,16 @@
 #include "ekoslive/ekosliveclient.h"
 #include "ekoslive/message.h"
 #include "ekoslive/media.h"
+#include "mcp/mcpserver.h"
+#include "mcp/tools/catalogtools.h"
+#include "mcp/tools/ekostools.h"
+#include "mcp/tools/aligntools.h"
+#include "mcp/tools/capturetools.h"
+#include "mcp/tools/focusertools.h"
+#include "mcp/tools/focustools.h"
+#include "mcp/tools/imagetools.h"
+#include "mcp/tools/mounttools.h"
+#include "mcp/tools/schedulertools.h"
 
 #include <basedevice.h>
 
@@ -68,7 +79,6 @@
 
 #include <ekos_debug.h>
 
-#define MAX_REMOTE_INDI_TIMEOUT 15000
 #define MAX_LOCAL_INDI_TIMEOUT  10000
 
 namespace Ekos
@@ -92,6 +102,7 @@ void Manager::release()
     RotatorUtils::release();
     PushToAssistant::release();
     delete _Manager;
+    _Manager = nullptr;
 }
 
 Manager::Manager(QWidget * parent) : QDialog(parent), m_networkManager(this)
@@ -159,11 +170,19 @@ Manager::Manager(QWidget * parent) : QDialog(parent), m_networkManager(this)
     ekosLiveClient.reset(new EkosLive::Client(this));
     connect(ekosLiveClient.get(), &EkosLive::Client::connected, this, [this]()
     {
-        emit ekosLiveStatusChanged(true);
+        Q_EMIT ekosLiveStatusChanged(true);
     });
     connect(ekosLiveClient.get(), &EkosLive::Client::disconnected, this, [this]()
     {
-        emit ekosLiveStatusChanged(false);
+        Q_EMIT ekosLiveStatusChanged(false);
+    });
+    connect(ekosLiveClient.get(), &EkosLive::Client::onlineStatusChanged, this, [this](bool connected)
+    {
+        Q_EMIT ekosLiveOnlineStatusChanged(connected);
+    });
+    connect(ekosLiveClient.get(), &EkosLive::Client::offlineStatusChanged, this, [this](bool connected)
+    {
+        Q_EMIT ekosLiveOfflineStatusChanged(connected);
     });
 
     // INDI Control Panel
@@ -203,6 +222,10 @@ Manager::Manager(QWidget * parent) : QDialog(parent), m_networkManager(this)
         });
     }
 
+    // MCP server
+    if (Options::mCPEnabled())
+        ensureMCPServer();
+
     // Port Selector
     m_PortSelectorTimer.setInterval(500);
     m_PortSelectorTimer.setSingleShot(true);
@@ -236,10 +259,7 @@ Manager::Manager(QWidget * parent) : QDialog(parent), m_networkManager(this)
     connect(this, &Ekos::Manager::ekosStatusChanged, this, [&](Ekos::CommunicationStatus status)
     {
         indiControlPanelB->setEnabled(status == Ekos::Success);
-        connectB->setEnabled(false);
-        disconnectB->setEnabled(false);
-        extensionB->setEnabled(false);
-        extensionCombo->setEnabled(false);
+        updateConnectionControls();
         profileGroup->setEnabled(status == Ekos::Idle || status == Ekos::Error);
         m_isStarted = (status == Ekos::Success || status == Ekos::Pending);
         if (status == Ekos::Success)
@@ -252,6 +272,7 @@ Manager::Manager(QWidget * parent) : QDialog(parent), m_networkManager(this)
         {
             processINDIB->setIcon(QIcon::fromTheme("media-playback-start"));
             processINDIB->setToolTip(i18n("Start"));
+            processINDIB->setEnabled(true);
         }
         else
         {
@@ -286,9 +307,9 @@ Manager::Manager(QWidget * parent) : QDialog(parent), m_networkManager(this)
     connect(dialog->button(QDialogButtonBox::Ok), &QPushButton::clicked, this, &Ekos::Manager::updateDebugInterfaces);
 
     // Profiles
-    connect(addProfileB, &QPushButton::clicked, this, &Ekos::Manager::addProfile);
-    connect(editProfileB, &QPushButton::clicked, this, &Ekos::Manager::editProfile);
-    connect(deleteProfileB, &QPushButton::clicked, this, &Ekos::Manager::deleteProfile);
+    connect(addProfileB, &QPushButton::clicked, this, qOverload<>(&Ekos::Manager::addProfile));
+    connect(editProfileB, &QPushButton::clicked, this, qOverload<>(&Ekos::Manager::editProfile));
+    connect(deleteProfileB, &QPushButton::clicked, this, qOverload<>(&Ekos::Manager::deleteProfile));
     connect(profileCombo, static_cast<void(QComboBox::*)(const QString &)>(&QComboBox::currentTextChanged), this,
             [ = ](const QString & text)
     {
@@ -313,7 +334,7 @@ Manager::Manager(QWidget * parent) : QDialog(parent), m_networkManager(this)
         if (m_settleStatus != Ekos::Success)
         {
             m_settleStatus = Ekos::Success;
-            emit settleStatusChanged(m_settleStatus);
+            Q_EMIT settleStatusChanged(m_settleStatus);
         }
     });
 
@@ -343,6 +364,47 @@ Manager::Manager(QWidget * parent) : QDialog(parent), m_networkManager(this)
 
     // Load add driver profiles
     loadProfiles();
+
+    // On startup, silently import any profiles that exist in the INDI Web Manager but
+    // not yet in KStars.  We do this once per unique Web Manager endpoint (host:port)
+    // so that a user who creates profiles on a remote StellarMate/INDI server sees them
+    // appear here automatically.  The operation is non-blocking and KStars profiles
+    // always win (existing ones are never overwritten).
+    {
+        // Allow test suites (or CI) to opt-out of the async Web Manager sync so that
+        // a locally running INDI Web Manager does not inject profiles into the fresh
+        // test database and prevent the ProfileWizard from appearing.
+        if (qEnvironmentVariable("KSTARS_NO_WEB_MANAGER_SYNC") != "1")
+        {
+            QSet<QString> syncedManagers;
+            for (const auto &pi : profiles)
+            {
+                if (pi->INDIWebManagerPort > 0)
+                {
+                    const QString key =
+                        QString("%1:%2").arg(pi->host).arg(pi->INDIWebManagerPort);
+                    if (!syncedManagers.contains(key))
+                    {
+                        syncedManagers.insert(key);
+                        syncProfilesFromWebManager(pi);
+                    }
+                }
+            }
+
+            // Also probe the default local Web Manager endpoint (localhost:8624) so that
+            // a fresh KStars with only the "Simulators" profile can still auto-import
+            // profiles from a locally running INDI Web Manager.
+            // syncProfilesFromWebManager() is fully async and silently no-ops if nothing
+            // is listening on that port.
+            if (!syncedManagers.contains("localhost:8624"))
+            {
+                QSharedPointer<ProfileInfo> localPI(new ProfileInfo(-1, "local-wm"));
+                localPI->host               = "localhost";
+                localPI->INDIWebManagerPort = 8624;
+                syncProfilesFromWebManager(localPI);
+            }
+        }
+    }
 
     // INDI Control Panel and Ekos Options
     optionsB->setIcon(QIcon::fromTheme("configure", QIcon(":/icons/ekos_setup.png")));
@@ -464,7 +526,7 @@ Manager::Manager(QWidget * parent) : QDialog(parent), m_networkManager(this)
                 disconnect(&extensionTimer, &QTimer::timeout, this, nullptr);
         }
         m_extensionStatus = state;
-        emit extensionStatusChanged();
+        Q_EMIT extensionStatusChanged();
     });
     connect(extensionCombo, &QComboBox::currentTextChanged, this, [this] (QString text)
     {
@@ -574,6 +636,51 @@ void Manager::hideEvent(QHideEvent * /*event*/)
 
 // Returns true if the url will result in a successful get.
 // Times out after 3 seconds.
+void Manager::updateMCPStatusLabel()
+{
+    if (!opsEkos)
+        return;
+    if (m_MCPServer && m_MCPServer->isListening())
+        opsEkos->setMCPState(true, m_MCPServer->port());
+    else
+        opsEkos->setMCPState(false, 0);
+}
+
+MCP::Server *Manager::mcpServer() const
+{
+    return m_MCPServer.get();
+}
+
+void Manager::ensureMCPServer()
+{
+    if (!m_MCPServer)
+    {
+        m_MCPServer = std::make_unique<MCP::Server>(this);
+        MCP::Tools::initEkosTools(m_MCPServer->registry(), this);
+        MCP::Tools::initCatalogTools(m_MCPServer->registry());
+        MCP::Tools::initMountTools(m_MCPServer->registry(), this);
+        MCP::Tools::initFocuserTools(m_MCPServer->registry());
+        MCP::Tools::initImageTools(m_MCPServer->registry(), m_MCPServer.get());
+        MCP::Tools::initAlignTools(m_MCPServer->registry(), this);
+        MCP::Tools::initSchedulerTools(m_MCPServer->registry(), this);
+        MCP::Tools::initCaptureTools(m_MCPServer->registry(), this);
+        MCP::Tools::initFocusTools(m_MCPServer->registry(), this);
+    }
+
+    if (m_MCPServer->isListening())
+        return;
+
+    if (!m_MCPServer->start(Options::mCPPort()))
+    {
+        qCWarning(KSTARS_EKOS) << "MCP server failed to start on port" << Options::mCPPort();
+        if (opsEkos)
+            opsEkos->setMCPState(false, 0, i18n("Failed: port in use"));
+        return;
+    }
+    qCInfo(KSTARS_EKOS) << "MCP server started on port" << Options::mCPPort();
+    updateMCPStatusLabel();
+}
+
 bool Manager::checkIfPageExists(const QString &urlString)
 {
     if (urlString.isEmpty())
@@ -701,6 +808,220 @@ void Manager::loadProfiles()
     profileCombo->setCurrentIndex(index);
 }
 
+void Manager::syncProfilesFromWebManager(const QSharedPointer<ProfileInfo> &pi)
+{
+    // Build the set of profile names already in KStars so we can skip duplicates.
+    // KStars profiles always take precedence over Web Manager profiles.
+    QSet<QString> existingNames;
+    for (const auto &p : profiles)
+        existingNames.insert(p->name);
+
+    const QString wmHost = pi->host;
+    const int     wmPort = pi->INDIWebManagerPort;
+
+    // Step 1: GET /api/profiles — list all profiles on the Web Manager.
+    //
+    // This uses the already-existing m_networkManager (a main-thread object) so
+    // there is NO QtConcurrent thread, NO QEventLoop::exec(), and NO blocking of
+    // any kind.  Every callback runs between normal event-loop iterations.
+    const QUrl listUrl(QString("http://%1:%2/api/profiles").arg(wmHost).arg(wmPort));
+    QNetworkReply *listReply = m_networkManager.get(QNetworkRequest(listUrl));
+
+    connect(listReply, &QNetworkReply::finished, this,
+            [this, listReply, wmHost, wmPort, existingNames]()
+    {
+        listReply->deleteLater();
+
+        if (listReply->error() != QNetworkReply::NoError)
+        {
+            qCDebug(KSTARS_EKOS) << "Web Manager sync: failed to list profiles:"
+                                 << listReply->errorString();
+            return;
+        }
+
+        QJsonParseError parseError;
+        const QJsonDocument doc =
+            QJsonDocument::fromJson(listReply->readAll(), &parseError);
+        if (parseError.error != QJsonParseError::NoError || !doc.isArray())
+            return;
+
+        // Collect only profile names that are new to KStars.
+        QStringList toImport;
+        for (const QJsonValue &val : doc.array())
+        {
+            const QString name = val.toObject()["name"].toString();
+            if (!name.isEmpty() && !existingNames.contains(name))
+                toImport.append(name);
+        }
+
+        if (toImport.isEmpty())
+            return;
+
+        // Step 2: For every new profile, chain two async GETs (info then labels)
+        // and write the result to the KStars DB when both have returned.
+        // A shared counter triggers a single loadProfiles() refresh at the end.
+        auto remaining = std::make_shared<int>(toImport.size());
+        auto anyAdded  = std::make_shared<bool>(false);
+
+        for (const QString &profileName : toImport)
+        {
+            // 2a: GET /api/profiles/<name>
+            const QUrl infoUrl(
+                QString("http://%1:%2/api/profiles/%3").arg(wmHost).arg(wmPort).arg(profileName));
+            QNetworkReply *infoReply = m_networkManager.get(QNetworkRequest(infoUrl));
+
+            connect(infoReply, &QNetworkReply::finished, this,
+                    [this, infoReply, wmHost, wmPort, profileName, remaining, anyAdded]()
+            {
+                infoReply->deleteLater();
+
+                int       port      = 7624;
+                bool      autoConn  = false;
+                QString   driverSrc = "system";
+                QByteArray scripts;
+
+
+                if (infoReply->error() == QNetworkReply::NoError)
+                {
+                    const QJsonObject info =
+                        QJsonDocument::fromJson(infoReply->readAll()).object();
+                    port      = info["port"].toInt(7624);
+                    autoConn  = info["autoconnect"].toInt(1) == 1;
+                    driverSrc = info["driver_source"].toString("system");
+                    if (info.contains("scripts") && info["scripts"].isArray())
+                        scripts = QJsonDocument(info["scripts"].toArray())
+                                  .toJson(QJsonDocument::Compact);
+                }
+
+                // 2b: GET /api/profiles/<name>/labels  — local driver labels
+                const QUrl labelsUrl(
+                    QString("http://%1:%2/api/profiles/%3/labels")
+                    .arg(wmHost).arg(wmPort).arg(profileName));
+                QNetworkReply *labelsReply =
+                    m_networkManager.get(QNetworkRequest(labelsUrl));
+
+                connect(labelsReply, &QNetworkReply::finished, this,
+                        [this, labelsReply, wmHost, wmPort, profileName,
+                         port, autoConn, driverSrc, scripts, remaining, anyAdded]()
+                {
+                    labelsReply->deleteLater();
+
+                    QStringList driverLabels;
+                    if (labelsReply->error() == QNetworkReply::NoError)
+                    {
+                        for (const QJsonValue &v :
+                                QJsonDocument::fromJson(labelsReply->readAll()).array())
+                        {
+                            const QString lbl = v.toObject()["label"].toString();
+                            if (!lbl.isEmpty())
+                                driverLabels.append(lbl);
+                        }
+                    }
+
+                    // 2c: GET /api/profiles/<name>/remote  — remote driver string
+                    //     Returns a JSON-encoded string: "device@host:port,device2@host:port2"
+                    const QUrl remoteUrl(
+                        QString("http://%1:%2/api/profiles/%3/remote")
+                        .arg(wmHost).arg(wmPort).arg(profileName));
+                    QNetworkReply *remoteReply =
+                        m_networkManager.get(QNetworkRequest(remoteUrl));
+
+                    connect(remoteReply, &QNetworkReply::finished, this,
+                            [this, remoteReply, wmHost, wmPort, profileName,
+                             port, autoConn, driverSrc, scripts,
+                             driverLabels, remaining, anyAdded]()
+                    {
+                        remoteReply->deleteLater();
+
+                        QString remoteDrivers;
+                        if (remoteReply->error() == QNetworkReply::NoError)
+                        {
+                            remoteDrivers = QString::fromUtf8(remoteReply->readAll()).trimmed();
+                            // The web manager returns the driver string JSON-encoded (with surrounding quotes).
+                            // Strip them to get the plain comma-separated driver string.
+                            if (remoteDrivers.startsWith('"') && remoteDrivers.endsWith('"') && remoteDrivers.length() >= 2)
+                                remoteDrivers = remoteDrivers.mid(1, remoteDrivers.length() - 2);
+                        }
+
+                        // 3: Import profile — runs on the main thread (this is a
+                        //    signal/slot callback, not a worker thread).
+                        //
+                        // Re-query the DB right before inserting so that a concurrent
+                        // callback (from another web manager sync) cannot create a
+                        // duplicate entry for the same profile name.
+                        {
+                            QList<QSharedPointer<ProfileInfo>> currentProfiles;
+                            KStarsData::Instance()->userdb()->GetAllProfiles(currentProfiles);
+                            const bool alreadyExists = std::any_of(
+                                                           currentProfiles.cbegin(), currentProfiles.cend(),
+                                                           [&profileName](const QSharedPointer<ProfileInfo> &p)
+                            {
+                                return p->name == profileName;
+                            });
+                            if (alreadyExists)
+                            {
+                                qCDebug(KSTARS_EKOS)
+                                        << "Web Manager sync: profile" << profileName
+                                        << "already exists — skipping duplicate import";
+                                if (--(*remaining) == 0 && *anyAdded)
+                                    loadProfiles();
+                                return;
+                            }
+                        }
+
+                        const int newId =
+                            KStarsData::Instance()->userdb()->AddProfile(profileName);
+                        if (newId >= 0)
+                        {
+                            QSharedPointer<ProfileInfo> newPI(
+                                new ProfileInfo(newId, profileName));
+                            newPI->host              = wmHost;
+                            newPI->port              = port;
+                            newPI->INDIWebManagerPort = wmPort;
+                            newPI->driverSource       = driverSrc;
+                            newPI->scripts            = scripts;
+                            newPI->autoConnect        = autoConn;
+
+                            // Local drivers (matched by label)
+                            for (const QString &label : driverLabels)
+                            {
+                                auto drv =
+                                    DriverManager::Instance()->findDriverByLabel(label);
+                                if (!drv.isNull())
+                                    newPI->addDriver(drv->getType(), label);
+                                else
+                                    qCDebug(KSTARS_EKOS)
+                                            << "Web Manager sync: label" << label
+                                            << "not found locally for profile"
+                                            << profileName << "— skipping";
+                            }
+
+                            // Remote drivers: comma-separated "device@host:port" specs
+                            if (!remoteDrivers.isEmpty())
+                                newPI->remotedrivers = remoteDrivers;
+
+                            KStarsData::Instance()->userdb()->SaveProfile(newPI);
+                            appendLogText(
+                                i18n("Imported profile '%1' from INDI Web Manager.",
+                                     profileName));
+                            *anyAdded = true;
+                        }
+                        else
+                        {
+                            qCWarning(KSTARS_EKOS)
+                                    << "Web Manager sync: failed to create profile" << profileName;
+                        }
+
+                        // Reload the profile combo once every import attempt is done.
+                        if (--(*remaining) == 0 && *anyAdded)
+                            loadProfiles();
+                    }); // remoteReply finished
+                }); // labelsReply finished
+            }); // infoReply finished
+        } // for each profile name
+    }); // listReply finished
+}
+
 int Manager::addModuleTab(Manager::EkosModule module, QWidget *tab, const QIcon &icon)
 {
     int index = 0;
@@ -784,22 +1105,19 @@ void Manager::reset()
     previousStatus = m_settleStatus;
     m_settleStatus = Ekos::Idle;
     if (previousStatus != m_settleStatus)
-        emit settleStatusChanged(m_settleStatus);
+        Q_EMIT settleStatusChanged(m_settleStatus);
 
     previousStatus = m_ekosStatus;
     m_ekosStatus   = Ekos::Idle;
     if (previousStatus != m_ekosStatus)
-        emit ekosStatusChanged(m_ekosStatus);
+        Q_EMIT ekosStatusChanged(m_ekosStatus);
 
     previousStatus = m_indiStatus;
     m_indiStatus = Ekos::Idle;
     if (previousStatus != m_indiStatus)
-        emit indiStatusChanged(m_indiStatus);
+        Q_EMIT indiStatusChanged(m_indiStatus);
 
-    connectB->setEnabled(false);
-    disconnectB->setEnabled(false);
-    extensionB->setEnabled(false);
-    extensionCombo->setEnabled(false);
+    updateConnectionControls();
     //controlPanelB->setEnabled(false);
     processINDIB->setEnabled(true);
 
@@ -986,7 +1304,7 @@ void Manager::start()
             KSNotification::error(i18n("Ekos requires at least one Camera to operate."));
             managedDrivers.clear();
             m_ekosStatus = Ekos::Error;
-            emit ekosStatusChanged(m_ekosStatus);
+            Q_EMIT ekosStatusChanged(m_ekosStatus);
             return;
         }
 
@@ -1011,7 +1329,7 @@ void Manager::start()
             KSNotification::error(i18n("Ekos requires at least one Camera to operate."));
             m_DriverDevicesCount = 0;
             m_ekosStatus = Ekos::Error;
-            emit ekosStatusChanged(m_ekosStatus);
+            Q_EMIT ekosStatusChanged(m_ekosStatus);
             return;
         }
 
@@ -1021,7 +1339,7 @@ void Manager::start()
 
     // Prioritize profile script drivers over other drivers
     QList<QSharedPointer<DriverInfo >> sortedList;
-    for (const auto &oneRule : qAsConst(profileScripts))
+    for (const auto &oneRule : std::as_const(profileScripts))
     {
         auto driver = oneRule.toObject()["Driver"].toString();
         auto matchingDriver = std::find_if(managedDrivers.begin(), managedDrivers.end(), [oneRule, driver](const auto & oneDriver)
@@ -1089,7 +1407,7 @@ void Manager::start()
             appendLogText(i18n("Starting INDI services..."));
 
             m_ekosStatus = Ekos::Pending;
-            emit ekosStatusChanged(m_ekosStatus);
+            Q_EMIT ekosStatusChanged(m_ekosStatus);
 
             DriverManager::Instance()->startDevices(managedDrivers);
         };
@@ -1134,7 +1452,8 @@ void Manager::start()
                 return;
 
             appendLogText(
-                i18n("Connecting to remote INDI server at %1 on port %2 ...", m_CurrentProfile->host, m_CurrentProfile->port));
+                i18n("Connecting to remote INDI server at %1 on port %2 ...", m_CurrentProfile->host,
+                     QString::number(m_CurrentProfile->port)));
 
             DriverManager::Instance()->connectRemoteHost(managedDrivers.first());
         };
@@ -1166,7 +1485,7 @@ void Manager::start()
         };
 
         m_ekosStatus = Ekos::Pending;
-        emit ekosStatusChanged(m_ekosStatus);
+        Q_EMIT ekosStatusChanged(m_ekosStatus);
 
         // If we need to use INDI Web Manager
         if (m_CurrentProfile->INDIWebManagerPort > 0)
@@ -1187,12 +1506,15 @@ void Manager::start()
                 {
                     runProfile();
                 }
-                // Else, try to connect directly to INDI server as there could be a chance
-                // that it is already running.
+                // If web manager was explicitly configured but is not online, fail instead of bypassing it
                 else
                 {
-                    appendLogText(i18n("Warning: INDI Web Manager is not online."));
-                    runConnection();
+                    auto message = i18n("Error: INDI Web Manager is not online at %1:%2", m_CurrentProfile->host,
+                                        QString::number(m_CurrentProfile->INDIWebManagerPort));
+                    appendLogText(message);
+                    KSNotification::event(QLatin1String("IndiServerMessage"), message, KSNotification::General, KSNotification::Alert);
+                    m_ekosStatus = Ekos::Error;
+                    Q_EMIT ekosStatusChanged(m_ekosStatus);
                 }
 
             });
@@ -1209,7 +1531,7 @@ void Manager::start()
     // Search for extensions
     if (m_extensions.discover())
     {
-        foreach (QString extension, m_extensions.found->keys())
+        for (auto extension : m_extensions.found->keys())
         {
             extensions::extDetails m_ext = m_extensions.found->value(extension);
             extensionCombo->addItem(m_ext.icon, extension);
@@ -1228,37 +1550,38 @@ void Manager::setClientStarted(const QString &host, int port)
         if (m_LocalMode)
         {
             if (m_CurrentProfile->autoConnect)
-                appendLogText(i18n("INDI services started on port %1.", port));
+                appendLogText(i18n("INDI services started on port %1.", QString::number(port)));
             else
                 appendLogText(
-                    i18n("INDI services started on port %1. Please connect devices.", port));
+                    i18n("INDI services started on port %1. Please connect devices.", QString::number(port)));
         }
         else
         {
             appendLogText(
-                i18n("INDI services started. Connection to remote INDI server %1:%2 is successful. Waiting for devices...", host, port));
+                i18n("INDI services started. Connection to remote INDI server %1:%2 is successful. Waiting for devices...", host,
+                     QString::number(port)));
         }
     }
 
-    auto maxTimeout = MAX_LOCAL_INDI_TIMEOUT;
+    auto maxTimeout = m_LocalMode ? MAX_LOCAL_INDI_TIMEOUT : (MAX_LOCAL_INDI_TIMEOUT * 2);
 
-    // Parse script, if any
+    // Parse script, if any, and sum all rule delays to determine if we need to extend the timeout.
+    // If the total delay from all profile script rules exceeds the base timeout, extend accordingly.
     QJsonParseError jsonError;
     QJsonArray profileScripts;
     QJsonDocument doc = QJsonDocument::fromJson(m_CurrentProfile->scripts, &jsonError);
 
-    // If we have any rules that delay startup of drivers, we need to take that into account
-    // otherwise Ekos would prematurely declare that drivers failed to connect.
     if (jsonError.error == QJsonParseError::NoError)
     {
         profileScripts = doc.array();
-        for (const auto &oneRule : qAsConst(profileScripts))
+        double totalScriptDelay = 0;
+        for (const auto &oneRule : std::as_const(profileScripts))
         {
             const auto &oneRuleObj = oneRule.toObject();
-            auto totalDelay = (oneRuleObj["PreDelay"].toDouble(0) + oneRuleObj["PostDelay"].toDouble(0)) * 1000;
-            if (totalDelay >= maxTimeout)
-                maxTimeout = totalDelay + MAX_LOCAL_INDI_TIMEOUT;
+            totalScriptDelay += (oneRuleObj["PreDelay"].toDouble(0) + oneRuleObj["PostDelay"].toDouble(0)) * 1000;
         }
+        if (totalScriptDelay >= maxTimeout)
+            maxTimeout += totalScriptDelay;
     }
 
     QTimer::singleShot(maxTimeout, this, &Ekos::Manager::checkINDITimeout);
@@ -1267,30 +1590,30 @@ void Manager::setClientStarted(const QString &host, int port)
 void Manager::setClientFailed(const QString &host, int port, const QString &errorMessage)
 {
     if (m_LocalMode)
-        appendLogText(i18n("Failed to connect to local INDI server %1:%2", host, port));
+        appendLogText(i18n("Failed to connect to local INDI server %1:%2", host, QString::number(port)));
     else
-        appendLogText(i18n("Failed to connect to remote INDI server %1:%2", host, port));
+        appendLogText(i18n("Failed to connect to remote INDI server %1:%2", host, QString::number(port)));
 
     //INDIListener::Instance()->disconnect(this);
     //    qDeleteAll(managedDrivers);
     //    managedDrivers.clear();
     m_ekosStatus = Ekos::Error;
-    emit ekosStatusChanged(m_ekosStatus);
+    Q_EMIT ekosStatusChanged(m_ekosStatus);
     KSNotification::error(errorMessage, i18n("Error"), 15);
 }
 
 void Manager::setClientTerminated(const QString &host, int port, const QString &errorMessage)
 {
     if (m_LocalMode)
-        appendLogText(i18n("Lost connection to local INDI server %1:%2", host, port));
+        appendLogText(i18n("Lost connection to local INDI server %1:%2", host, QString::number(port)));
     else
-        appendLogText(i18n("Lost connection to remote INDI server %1:%2", host, port));
+        appendLogText(i18n("Lost connection to remote INDI server %1:%2", host, QString::number(port)));
 
     //INDIListener::Instance()->disconnect(this);
     //    qDeleteAll(managedDrivers);
     //    managedDrivers.clear();
     m_ekosStatus = Ekos::Error;
-    emit ekosStatusChanged(m_ekosStatus);
+    Q_EMIT ekosStatusChanged(m_ekosStatus);
     KSNotification::error(errorMessage, i18n("Error"), 15);
 }
 
@@ -1306,7 +1629,7 @@ void Manager::setServerFailed(const QString &host, int port, const QString &mess
     Q_UNUSED(port)
     managedDrivers.clear();
     m_ekosStatus = Ekos::Error;
-    emit ekosStatusChanged(m_ekosStatus);
+    Q_EMIT ekosStatusChanged(m_ekosStatus);
     KSNotification::error(message, i18n("Error"), 15);
 }
 
@@ -1344,6 +1667,10 @@ void Manager::checkINDITimeout()
                 disconnectedDevices << oneDevice->getDeviceName();
         }
 
+        // If all devices are connected, nothing to report
+        if (disconnectedDevices.isEmpty())
+            return;
+
         QString message;
 
         if (disconnectedDevices.count() == 1)
@@ -1354,6 +1681,17 @@ void Manager::checkINDITimeout()
 
         appendLogText(message);
         KSNotification::event(QLatin1String("IndiServerMessage"), message, KSNotification::General, KSNotification::Warn);
+
+        // Only set ekosStatus to Error if the profile is not already running successfully.
+        // When a single peripheral device fails to connect after all modules are initialized,
+        // the profile should remain operational and the button should stay as Stop.
+        if (m_ekosStatus != Ekos::Success)
+        {
+            m_ekosStatus = Ekos::Error;
+            Q_EMIT ekosStatusChanged(m_ekosStatus);
+            m_indiStatus = Ekos::Error;
+            Q_EMIT indiStatusChanged(m_indiStatus);
+        }
         return;
     }
 
@@ -1361,7 +1699,7 @@ void Manager::checkINDITimeout()
     if (m_DriverDevicesCount <= 0)
     {
         m_ekosStatus = Ekos::Success;
-        emit ekosStatusChanged(m_ekosStatus);
+        Q_EMIT ekosStatusChanged(m_ekosStatus);
         return;
     }
 
@@ -1435,6 +1773,9 @@ void Manager::checkINDITimeout()
     }
 
     m_ekosStatus = Ekos::Error;
+    Q_EMIT ekosStatusChanged(m_ekosStatus);
+    m_indiStatus = Ekos::Error;
+    Q_EMIT indiStatusChanged(m_indiStatus);
 }
 
 bool Manager::isINDIReady()
@@ -1454,15 +1795,47 @@ bool Manager::isINDIReady()
     if (devices.count() == nConnected)
     {
         m_indiStatus = Ekos::Success;
-        emit indiStatusChanged(m_indiStatus);
+        Q_EMIT indiStatusChanged(m_indiStatus);
         return true;
     }
 
     m_indiStatus = Ekos::Pending;
     if (previousStatus != m_indiStatus)
-        emit indiStatusChanged(m_indiStatus);
+        Q_EMIT indiStatusChanged(m_indiStatus);
 
     return false;
+}
+
+void Manager::updateConnectionControls()
+{
+    int total = 0, connected = 0;
+
+    for (auto &device : INDIListener::devices())
+    {
+        // Only devices belonging to the current profile determine the button states, matching
+        // the set that disconnectDevices() acts upon.
+        if (m_ProfileManagedDevices.contains(device->getDeviceName()) == false)
+            continue;
+
+        total++;
+        if (device->isConnected())
+            connected++;
+    }
+
+    // Nothing to operate on until Ekos is up and the profile owns at least one device.
+    const bool active = (m_ekosStatus == Ekos::Success && total > 0);
+
+    // While some devices are still disconnected there is something left to connect, and as long as
+    // at least one is connected there is something left to disconnect. Both are enabled in between.
+    connectB->setEnabled(active && connected < total);
+    disconnectB->setEnabled(active && connected > 0);
+
+    // While an extension is running its own state machine owns these two controls.
+    if (m_extensionStatus == EXTENSION_STOPPED)
+    {
+        extensionCombo->setEnabled(active && connected > 0);
+        extensionB->setEnabled(extensionCombo->isEnabled() && extensionCombo->currentText() != "");
+    }
 }
 
 void Manager::connectDevices()
@@ -1478,11 +1851,11 @@ void Manager::connectDevices()
         device->Connect();
     }
 
+    updateConnectionControls();
+    // Connect() is asynchronous, so no device reports as connected yet. Suppress the button until
+    // the first device reports in to avoid issuing a second round of connection requests; every
+    // subsequent connection state change recomputes it from the real state.
     connectB->setEnabled(false);
-    disconnectB->setEnabled(true);
-    extensionCombo->setEnabled(true);
-    if (extensionCombo->currentText() != "")
-        extensionB->setEnabled(true);
 
     appendLogText(i18n("Connecting INDI devices..."));
 }
@@ -1567,9 +1940,14 @@ void Manager::processNewDevice(const QSharedPointer<ISD::GenericDevice> &device)
     // Always reset INDI Connection status if we receive a new device
     m_indiStatus = Ekos::Idle;
     if (previousStatus != m_indiStatus)
-        emit indiStatusChanged(m_indiStatus);
+        Q_EMIT indiStatusChanged(m_indiStatus);
 
-    m_DriverDevicesCount--;
+    // Counts down the devices still expected, so it stops at zero: a remote INDI server may publish
+    // more devices than the profile lists drivers, because a single driver binary can serve several
+    // devices. Letting it go negative only made "<= 0" and "== 0" tests disagree about the very same
+    // state.
+    if (m_DriverDevicesCount > 0)
+        m_DriverDevicesCount--;
 
     connect(device.get(), &ISD::GenericDevice::ready, this, &Ekos::Manager::setDeviceReady, Qt::UniqueConnection);
     connect(device.get(), &ISD::GenericDevice::newMount, this, &Ekos::Manager::addMount, Qt::UniqueConnection);
@@ -1579,6 +1957,7 @@ void Manager::processNewDevice(const QSharedPointer<ISD::GenericDevice> &device)
     connect(device.get(), &ISD::GenericDevice::newFocuser, this, &Ekos::Manager::addFocuser, Qt::UniqueConnection);
     connect(device.get(), &ISD::GenericDevice::newDome, this, &Ekos::Manager::addDome, Qt::UniqueConnection);
     connect(device.get(), &ISD::GenericDevice::newRotator, this, &Ekos::Manager::addRotator, Qt::UniqueConnection);
+    connect(device.get(), &ISD::GenericDevice::newPAC, this, &Ekos::Manager::addPAC, Qt::UniqueConnection);
     connect(device.get(), &ISD::GenericDevice::newWeather, this, &Ekos::Manager::addWeather, Qt::UniqueConnection);
     connect(device.get(), &ISD::GenericDevice::newDustCap, this, &Ekos::Manager::addDustCap, Qt::UniqueConnection);
     connect(device.get(), &ISD::GenericDevice::newLightBox, this, &Ekos::Manager::addLightBox, Qt::UniqueConnection);
@@ -1591,40 +1970,45 @@ void Manager::processNewDevice(const QSharedPointer<ISD::GenericDevice> &device)
             Qt::UniqueConnection);
     connect(device.get(), &ISD::GenericDevice::propertyUpdated, this, &Ekos::Manager::processUpdateProperty,
             Qt::UniqueConnection);
-    connect(device.get(), &ISD::GenericDevice::messageUpdated, this, &Ekos::Manager::processMessage, Qt::UniqueConnection);
+    connect(device.get(), &ISD::GenericDevice::messageUpdated, this, &Ekos::Manager::processMessage,
+            Qt::UniqueConnection);
+
+    // A device that is already connected when Ekos attaches to the server never emits Connected(),
+    // since INDIListener replays the existing properties before handing the device over. Watching
+    // its DEBUG property is therefore never set up by deviceConnected(), and driver side logging
+    // stops following the log settings. Hook it up here instead.
+    if (device->isConnected())
+        connect(device.get(), &ISD::GenericDevice::propertyUpdated, this, &Ekos::Manager::watchDebugProperty,
+                Qt::UniqueConnection);
 
     if (m_DriverDevicesCount <= 0)
     {
+        // All expected devices have arrived. Any further device is a genuine addition to an already
+        // started profile, so announce the start only on the transition.
+        const bool justStarted = (m_ekosStatus != Ekos::Success);
+
         m_ekosStatus = Ekos::Success;
-        emit ekosStatusChanged(m_ekosStatus);
+        if (justStarted)
+            Q_EMIT ekosStatusChanged(m_ekosStatus);
 
-        connectB->setEnabled(true);
-        disconnectB->setEnabled(false);
-        extensionCombo->setEnabled(false);
-        extensionB->setEnabled(false);
-
-        if (m_LocalMode == false && m_DriverDevicesCount == 0)
+        if (justStarted && m_LocalMode == false)
         {
             if (m_CurrentProfile->autoConnect)
-            {
-                connectB->setEnabled(false);
-                disconnectB->setEnabled(true);
                 appendLogText(i18n("Remote devices established."));
-            }
             else
                 appendLogText(i18n("Remote devices established. Please connect devices."));
         }
+
+        // Derive the button states from the devices that actually arrived, since the number of
+        // devices still expected says nothing about how many the server will publish.
+        updateConnectionControls();
     }
 }
 
 void Manager::deviceConnected()
 {
-    connectB->setEnabled(false);
-    disconnectB->setEnabled(true);
+    updateConnectionControls();
     processINDIB->setEnabled(false);
-    extensionCombo->setEnabled(true);
-    if (extensionCombo->currentText() != "")
-        extensionB->setEnabled(true);
 
     auto device = qobject_cast<ISD::GenericDevice *>(sender());
 
@@ -1691,13 +2075,12 @@ void Manager::deviceDisconnected()
         m_indiStatus = Ekos::Idle;
 
     if (previousStatus != m_indiStatus)
-        emit indiStatusChanged(m_indiStatus);
+        Q_EMIT indiStatusChanged(m_indiStatus);
 
-    connectB->setEnabled(true);
-    disconnectB->setEnabled(false);
+    // A single device dropping out does not mean the profile is disconnected, so let the remaining
+    // devices decide whether Disconnect stays available.
+    updateConnectionControls();
     processINDIB->setEnabled(true);
-    extensionCombo->setEnabled(false);
-    extensionB->setEnabled(false);
 }
 
 void Manager::addMount(ISD::Mount *device)
@@ -1706,7 +2089,7 @@ void Manager::addMount(ISD::Mount *device)
 
     appendLogText(i18n("%1 is online.", device->getDeviceName()));
 
-    emit newDevice(device->getDeviceName(), device->getDriverInterface());
+    Q_EMIT newDevice(device->getDeviceName(), device->getDriverInterface());
 }
 
 void Manager::addCamera(ISD::Camera * device)
@@ -1715,7 +2098,7 @@ void Manager::addCamera(ISD::Camera * device)
 
     appendLogText(i18n("%1 is online.", device->getDeviceName()));
 
-    emit newDevice(device->getDeviceName(), device->getDriverInterface());
+    Q_EMIT newDevice(device->getDeviceName(), device->getDriverInterface());
 }
 
 void Manager::addFilterWheel(ISD::FilterWheel * device)
@@ -1725,14 +2108,14 @@ void Manager::addFilterWheel(ISD::FilterWheel * device)
 
     createFilterManager(device);
 
-    emit newDevice(name, device->getDriverInterface());
+    Q_EMIT newDevice(name, device->getDriverInterface());
 }
 
 void Manager::addFocuser(ISD::Focuser *device)
 {
     appendLogText(i18n("%1 focuser is online.", device->getDeviceName()));
 
-    emit newDevice(device->getDeviceName(), device->getDriverInterface());
+    Q_EMIT newDevice(device->getDeviceName(), device->getDriverInterface());
 }
 
 void Manager::addRotator(ISD::Rotator *device)
@@ -1741,28 +2124,35 @@ void Manager::addRotator(ISD::Rotator *device)
 
     // createRotatorControl(device);
 
-    emit newDevice(device->getDeviceName(), device->getDriverInterface());
+    Q_EMIT newDevice(device->getDeviceName(), device->getDriverInterface());
 }
 
 void Manager::addDome(ISD::Dome * device)
 {
     appendLogText(i18n("%1 is online.", device->getDeviceName()));
 
-    emit newDevice(device->getDeviceName(), device->getDriverInterface());
+    Q_EMIT newDevice(device->getDeviceName(), device->getDriverInterface());
 }
 
 void Manager::addWeather(ISD::Weather * device)
 {
     appendLogText(i18n("%1 Weather is online.", device->getDeviceName()));
 
-    emit newDevice(device->getDeviceName(), device->getDriverInterface());
+    Q_EMIT newDevice(device->getDeviceName(), device->getDriverInterface());
 }
 
 void Manager::addGPS(ISD::GPS * device)
 {
     appendLogText(i18n("%1 GPS is online.", device->getDeviceName()));
 
-    emit newDevice(device->getDeviceName(), device->getDriverInterface());
+    Q_EMIT newDevice(device->getDeviceName(), device->getDriverInterface());
+}
+
+void Manager::addPAC(ISD::PAC * device)
+{
+    appendLogText(i18n("%1 PAC is online.", device->getDeviceName()));
+
+    Q_EMIT newDevice(device->getDeviceName(), device->getDriverInterface());
 }
 
 void Manager::addDustCap(ISD::DustCap * device)
@@ -1771,78 +2161,62 @@ void Manager::addDustCap(ISD::DustCap * device)
 
     appendLogText(i18n("%1 Dust cap is online.", device->getDeviceName()));
 
-    emit newDevice(device->getDeviceName(), device->getDriverInterface());
+    Q_EMIT newDevice(device->getDeviceName(), device->getDriverInterface());
 }
 
 void Manager::addLightBox(ISD::LightBox * device)
 {
     appendLogText(i18n("%1 Light box is online.", device->getDeviceName()));
 
-    emit newDevice(device->getDeviceName(), device->getDriverInterface());
+    Q_EMIT newDevice(device->getDeviceName(), device->getDriverInterface());
 }
 
-void Manager::syncGenericDevice(const QSharedPointer<ISD::GenericDevice> &device)
+void Manager::bindDeviceToModules(const QSharedPointer<ISD::GenericDevice> &device)
 {
-    if (m_syncedDevices.contains(device->getDeviceName()))
-    {
-        return;
-    }
+    qCDebug(KSTARS_EKOS) << "Binding device to modules:" << device->getDeviceName();
 
-    qCDebug(KSTARS_EKOS) << "Syncing Generic Device" << device->getDeviceName();
-    m_syncedDevices.insert(device->getDeviceName());
-
-    createModules(device);
+    // This function ONLY performs device-to-module binding.
+    // Module creation is handled separately by createModulesForDevice().
+    // It is safe to call multiple times — all setters are idempotent and the
+    // downstream "add" functions guard against duplicate entries.
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////
     /// Cameras
     ////////////////////////////////////////////////////////////////////////////////////////////////////
     auto camera = device->getCamera();
-    if (camera)
+    if (camera && focusProcess)
     {
-        // Focus Module
-        if (focusProcess)
+        if (camera->hasCooler())
         {
-            if (camera->hasCooler())
-            {
-                QSharedPointer<ISD::GenericDevice> generic;
-                if (INDIListener::findDevice(camera->getDeviceName(), generic))
-                    focusModule()->addTemperatureSource(generic);
-            }
+            QSharedPointer<ISD::GenericDevice> generic;
+            if (INDIListener::findDevice(camera->getDeviceName(), generic))
+                focusModule()->addTemperatureSource(generic);
         }
-
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////
     /// Mount
     ////////////////////////////////////////////////////////////////////////////////////////////////////
     auto mount = device->getMount();
-    if (mount)
+    if (mount && mountProcess)
     {
-        if (mountProcess)
+        QSharedPointer<ISD::GenericDevice> generic;
+        if (INDIListener::findDevice(mount->getDeviceName(), generic))
         {
-            QSharedPointer<ISD::GenericDevice> generic;
-            if (INDIListener::findDevice(mount->getDeviceName(), generic))
-            {
-                mountModule()->addTimeSource(generic);
-                mountModule()->addLocationSource(generic);
-            }
+            mountModule()->addTimeSource(generic);
+            mountModule()->addLocationSource(generic);
         }
-
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////
     /// Focuser
     ////////////////////////////////////////////////////////////////////////////////////////////////////
     auto focuser = device->getFocuser();
-    if (focuser)
+    if (focuser && focusProcess)
     {
-        if (focusProcess)
-        {
-            // Temperature sources.
-            QSharedPointer<ISD::GenericDevice> generic;
-            if (INDIListener::findDevice(focuser->getDeviceName(), generic))
-                focusModule()->addTemperatureSource(generic);
-        }
+        QSharedPointer<ISD::GenericDevice> generic;
+        if (INDIListener::findDevice(focuser->getDeviceName(), generic))
+            focusModule()->addTemperatureSource(generic);
     }
 
     ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1888,19 +2262,22 @@ void Manager::syncGenericDevice(const QSharedPointer<ISD::GenericDevice> &device
     /// GPS
     ////////////////////////////////////////////////////////////////////////////////////////////////////
     auto gps = device->getGPS();
-    if (gps)
+    if (gps && mountProcess)
     {
-        if (mountProcess)
+        QSharedPointer<ISD::GenericDevice> generic;
+        if (INDIListener::findDevice(gps->getDeviceName(), generic))
         {
-            QSharedPointer<ISD::GenericDevice> generic;
-            if (INDIListener::findDevice(gps->getDeviceName(), generic))
-            {
-                mountModule()->addTimeSource(generic);
-                mountModule()->addLocationSource(generic);
-            }
+            mountModule()->addTimeSource(generic);
+            mountModule()->addLocationSource(generic);
         }
-
     }
+
+    ////////////////////////////////////////////////////////////////////////////////////////////////////
+    /// PAC (Polar Alignment Corrector)
+    ////////////////////////////////////////////////////////////////////////////////////////////////////
+    auto pac = device->getPAC();
+    if (pac && alignProcess)
+        alignProcess->setPAC(pac);
 }
 
 void Manager::removeDevice(const QSharedPointer<ISD::GenericDevice> &device)
@@ -1949,7 +2326,7 @@ void Manager::processDeleteProperty(INDI::Property prop)
     ekosLiveClient.get()->message()->processDeleteProperty(prop);
 }
 
-void Manager::processMessage(int id)
+void Manager::processMessage(const QString &message)
 {
     auto origin = static_cast<ISD::GenericDevice *>(sender());
     // Shouldn't happen
@@ -1959,7 +2336,7 @@ void Manager::processMessage(int id)
     if (!INDIListener::findDevice(origin->getDeviceName(), device))
         return;
 
-    ekosLiveClient.get()->message()->processMessage(device, id);
+    ekosLiveClient.get()->message()->processMessage(device, message);
 }
 
 void Manager::processUpdateProperty(INDI::Property prop)
@@ -2000,6 +2377,11 @@ void Manager::processNewProperty(INDI::Property prop)
         {
             m_PortSelector.reset(new Selector::Dialog(KStars::Instance()));
             connect(m_PortSelector.get(), &Selector::Dialog::accepted, this, &Manager::setPortSelectionComplete);
+            // However the dialog is closed (locally or via EkosLive invoke_method), tell clients to close theirs.
+            connect(m_PortSelector.get(), &Selector::Dialog::finished, this, [this]()
+            {
+                ekosLiveClient.get()->message()->requestPortSelection(false);
+            });
         }
         m_PortSelectorTimer.start();
         portSelectorB->setEnabled(true);
@@ -2049,6 +2431,16 @@ void Manager::processNewProperty(INDI::Property prop)
                 alignModule()->setAstrometryDevice(oneDevice);
                 break;
             }
+        }
+
+        // initAlign() may have just created the align module outside the normal
+        // setDeviceReady() flow.  Sweep all already-connected devices through
+        // bindDeviceToModules() so that PAC, Dome, etc. get properly assigned
+        // to the new module.
+        for (auto &oneDevice : INDIListener::devices())
+        {
+            if (oneDevice->isConnected() && oneDevice->isReady())
+                bindDeviceToModules(oneDevice);
         }
 
         return;
@@ -2126,7 +2518,7 @@ void Manager::appendLogText(const QString &text)
 
     qCInfo(KSTARS_EKOS) << text;
 
-    emit newLog(text);
+    Q_EMIT newLog(text);
 
     updateLog();
 }
@@ -2165,7 +2557,7 @@ void Manager::initCapture()
 
     captureProcess.reset(new Capture());
 
-    emit newModule("Capture");
+    Q_EMIT newModule("Capture");
 
     // retrieve the meridian flip state machine from the mount module if the module is already present
     if (mountModule() != nullptr)
@@ -2222,7 +2614,7 @@ void Manager::initAlign()
 
     alignProcess.reset(new Ekos::Align(m_CurrentProfile));
 
-    emit newModule("Align");
+    Q_EMIT newModule("Align");
 
     int index = addModuleTab(EkosModule::Align, alignModule(), QIcon(":/icons/ekos_align.png"));
     toolsWidget->tabBar()->setTabToolTip(index, i18n("Align"));
@@ -2245,6 +2637,7 @@ void Manager::initAlign()
 
         ekosLiveClient.get()->message()->updateAlignStatus(cStatus);
     });
+    connect(alignModule(), &Ekos::Align::driverTimedout, this, &Ekos::Manager::restartDriver);
     if (Options::ekosLeftIcons())
     {
         QTransform trans;
@@ -2265,7 +2658,7 @@ void Manager::initFocus()
 
     focusProcess.reset(new Ekos::FocusModule());
 
-    emit newModule("Focus");
+    Q_EMIT newModule("Focus");
 
     int index    = addModuleTab(EkosModule::Focus, focusModule(), QIcon(":/icons/ekos_focus.png"));
 
@@ -2277,6 +2670,7 @@ void Manager::initFocus()
             &Ekos::FocusProgressWidget::updateFocusStarPixmap);
     connect(focusModule()->mainFocuser().get(), &Ekos::Focus::newHFR, this, &Ekos::Manager::updateCurrentHFR);
     connect(focusModule()->mainFocuser().get(), &Ekos::Focus::focuserTimedout, this, &Ekos::Manager::restartDriver);
+    connect(focusModule()->mainFocuser().get(), &Ekos::Focus::driverTimedout, this, &Ekos::Manager::restartDriver);
     connect(focusModule(), &Ekos::FocusModule::newLog, this, [this]()
     {
         // update the logging in the client
@@ -2286,6 +2680,23 @@ void Manager::initFocus()
         {
             {"log", focusModule()->getLogText()}
         };
+
+        ekosLiveClient.get()->message()->updateFocusStatus(cStatus);
+    });
+    connect(focusModule()->mainFocuser().get(), &Ekos::Focus::newFocusTemperatureDelta, this,
+            [this](double delta, double absTemperature, const QString &/*trainname*/)
+    {
+        QJsonObject cStatus =
+        {
+            {"absoluteTemperature", absTemperature},
+            {"deltaTemperature", delta}
+        };
+
+        // deltaTemperature is the magnitude (used for refocus thresholds), so send the signed
+        // value too for clients that display it the way the Focus module does (e.g. +5.00 °C).
+        const QJsonObject temperatureState = focusModule()->mainFocuser()->temperatureState();
+        if (temperatureState.contains("signedDeltaTemperature"))
+            cStatus["signedDeltaTemperature"] = temperatureState["signedDeltaTemperature"];
 
         ekosLiveClient.get()->message()->updateFocusStatus(cStatus);
     });
@@ -2411,7 +2822,7 @@ void Manager::initMount()
     if (captureModule() != nullptr)
         captureModule()->setMeridianFlipState(mountModule()->getMeridianFlipState());
 
-    emit newModule("Mount");
+    Q_EMIT newModule("Mount");
 
     int index    = addModuleTab(EkosModule::Mount, mountModule(), QIcon(":/icons/ekos_mount.png"));
 
@@ -2481,7 +2892,7 @@ void Manager::initGuide()
     {
         guideProcess.reset(new Ekos::Guide());
 
-        emit newModule("Guide");
+        Q_EMIT newModule("Guide");
     }
 
     if (toolsWidget->indexOf(guideModule()) == -1)
@@ -2525,6 +2936,22 @@ void Manager::initGuide()
             toolsWidget->setTabIcon(index, icon);
         }
         guideManager->init(guideModule());
+
+        // Wire AI Guider progress/log/complete signals
+        connect(guideModule(), &Ekos::Guide::newAIGuideProgress, ekosLiveClient.get()->message(),
+                &EkosLive::Message::sendAIGuideProgress);
+        connect(guideModule(), &Ekos::Guide::newAIGuideLog, ekosLiveClient.get()->message(),
+                &EkosLive::Message::sendAIGuideLog);
+        connect(guideModule(), &Ekos::Guide::newAIGuideComplete, ekosLiveClient.get()->message(),
+                &EkosLive::Message::sendAIGuideComplete);
+
+        // Wire AI Guider training signals
+        connect(guideModule(), &Ekos::Guide::newAIGuideTrainingProgress, ekosLiveClient.get()->message(),
+                &EkosLive::Message::sendAIGuideTrainingProgress);
+        connect(guideModule(), &Ekos::Guide::newAIGuideTrainingComplete, ekosLiveClient.get()->message(),
+                &EkosLive::Message::sendAIGuideTrainingComplete);
+        connect(guideModule(), &Ekos::Guide::newAIGuideTrainingError, ekosLiveClient.get()->message(),
+                &EkosLive::Message::sendAIGuideTrainingError);
     }
 
     connectModules();
@@ -2537,7 +2964,7 @@ void Manager::initObservatory()
         // Initialize the Observatory Module
         observatoryProcess.reset(new Ekos::Observatory());
 
-        emit newModule("Observatory");
+        Q_EMIT newModule("Observatory");
 
         int index = addModuleTab(EkosModule::Observatory, observatoryProcess.get(), QIcon(":/icons/ekos_observatory.png"));
         toolsWidget->tabBar()->setTabToolTip(index, i18n("Observatory"));
@@ -2655,10 +3082,37 @@ void Manager::deleteNamedProfile(const QString &name)
         if (pi->name == "Simulators" || pi->name != name || (pi.get() == m_CurrentProfile && ekosStatus() != Idle))
             continue;
 
-        KStarsData::Instance()->userdb()->PurgeProfile(pi);
-        profiles.clear();
-        loadProfiles();
-        getCurrentProfile(m_CurrentProfile);
+        // If the profile is linked to a Web Manager, delete it there first so it
+        // cannot be re-imported on the next startup sync.
+        if (pi->INDIWebManagerPort > 0)
+        {
+            QFutureWatcher<bool> *watcher = new QFutureWatcher<bool>();
+            connect(watcher, &QFutureWatcher<bool>::finished, this, [this, pi, watcher]()
+            {
+                watcher->deleteLater();
+
+                if (watcher->result() == false)
+                {
+                    qCWarning(KSTARS_EKOS) << "Failed to delete profile" << pi->name << "from Web Manager";
+                }
+
+                // Proceed to delete from local DB regardless of Web Manager result
+                KStarsData::Instance()->userdb()->PurgeProfile(pi);
+                profiles.clear();
+                loadProfiles();
+                getCurrentProfile(m_CurrentProfile);
+            });
+
+            QFuture<bool> result = INDI::AsyncWebManager::deleteProfile(pi, pi->name);
+            watcher->setFuture(result);
+        }
+        else
+        {
+            KStarsData::Instance()->userdb()->PurgeProfile(pi);
+            profiles.clear();
+            loadProfiles();
+            getCurrentProfile(m_CurrentProfile);
+        }
         return;
     }
 }
@@ -2675,6 +3129,26 @@ QJsonObject Manager::getNamedProfile(const QString &name)
     }
 
     return QJsonObject();
+}
+
+void Manager::addProfile(const QString &profileJSON)
+{
+    addNamedProfile(QJsonDocument::fromJson(profileJSON.toUtf8()).object());
+}
+
+void Manager::editProfile(const QString &profileJSON)
+{
+    editNamedProfile(QJsonDocument::fromJson(profileJSON.toUtf8()).object());
+}
+
+void Manager::deleteProfile(const QString &name)
+{
+    deleteNamedProfile(name);
+}
+
+QString Manager::getProfile(const QString &name)
+{
+    return QJsonDocument(getNamedProfile(name)).toJson(QJsonDocument::Compact);
 }
 
 QStringList Manager::getProfiles()
@@ -2731,12 +3205,39 @@ void Manager::deleteProfile()
     if (m_CurrentProfile->name == "Simulators")
         return;
 
-    auto executeDeleteProfile = [&]()
+    auto executeDeleteProfile = [this]()
     {
-        KStarsData::Instance()->userdb()->PurgeProfile(m_CurrentProfile);
-        profiles.clear();
-        loadProfiles();
-        getCurrentProfile(m_CurrentProfile);
+        // If the profile is linked to a Web Manager, delete it there first so it
+        // cannot be re-imported on the next startup sync.
+        if (m_CurrentProfile->INDIWebManagerPort > 0)
+        {
+            QFutureWatcher<bool> *watcher = new QFutureWatcher<bool>();
+            connect(watcher, &QFutureWatcher<bool>::finished, this, [this, watcher]()
+            {
+                watcher->deleteLater();
+
+                if (watcher->result() == false)
+                {
+                    qCWarning(KSTARS_EKOS) << "Failed to delete profile" << m_CurrentProfile->name << "from Web Manager";
+                }
+
+                // Proceed to delete from local DB regardless of Web Manager result
+                KStarsData::Instance()->userdb()->PurgeProfile(m_CurrentProfile);
+                profiles.clear();
+                loadProfiles();
+                getCurrentProfile(m_CurrentProfile);
+            });
+
+            QFuture<bool> result = INDI::AsyncWebManager::deleteProfile(m_CurrentProfile, m_CurrentProfile->name);
+            watcher->setFuture(result);
+        }
+        else
+        {
+            KStarsData::Instance()->userdb()->PurgeProfile(m_CurrentProfile);
+            profiles.clear();
+            loadProfiles();
+            getCurrentProfile(m_CurrentProfile);
+        }
     };
 
     connect(KSMessageBox::Instance(), &KSMessageBox::accepted, this, [this, executeDeleteProfile]()
@@ -3252,8 +3753,21 @@ void Manager::connectModules()
         // Solver data
         connect(alignModule(), &Ekos::Align::newSolverResults, captureModule(),  &Ekos::Capture::setAlignResults,
                 Qt::UniqueConnection);
+        // Rotator command
+        connect(alignModule(), &Ekos::Align::newRotatorCommand, captureModule(), &Ekos::Capture::commandRotator,
+                Qt::UniqueConnection);
         // Capture Status
         connect(captureModule(), &Ekos::Capture::newStatus, alignModule(), &Ekos::Align::setCaptureStatus,
+                Qt::UniqueConnection);
+    }
+
+    // Align <---> Guide connections
+    if (alignProcess && guideProcess)
+    {
+        // Reset a stored guide calibration when the field rotates (electronic rotator or manual
+        // rotation), detected from the plate-solved position angle. newSolverResults fires on every
+        // successful solve regardless of whether a rotator device is present.
+        connect(alignModule(), &Ekos::Align::newSolverResults, guideModule(), &Ekos::Guide::checkCalibrationRotation,
                 Qt::UniqueConnection);
     }
 
@@ -3378,6 +3892,9 @@ void Manager::connectModules()
 
         connect(alignModule(), &Ekos::Align::manualRotatorChanged, ekosLiveClient.get()->message(),
                 &EkosLive::Message::sendManualRotatorStatus, Qt::UniqueConnection);
+
+        connect(alignModule(), &Ekos::Align::mountModelProgressUpdated, ekosLiveClient.get()->message(),
+                &EkosLive::Message::sendMountModelSettings, Qt::UniqueConnection);
     }
 
     // Focus <--> EkosLive Connections
@@ -3409,6 +3926,13 @@ void Manager::connectModules()
 
         connect(guideModule(), &Ekos::Guide::newImage, ekosLiveClient.get()->media(), &EkosLive::Media::sendModuleFrame,
                 Qt::UniqueConnection);
+
+        // AI cloud-training round-trip: wizard sysid data -> EkosLive train -> returned weights.
+        connect(guideModule(), &Ekos::Guide::newTrainingData, ekosLiveClient.get(),
+                &EkosLive::Client::trainSession, Qt::UniqueConnection);
+
+        connect(ekosLiveClient.get(), &EkosLive::Client::trainSessionResult, guideModule(),
+                &Ekos::Guide::updateTrainingWeight, Qt::UniqueConnection);
     }
 
     // Analyze connections.
@@ -3431,6 +3955,12 @@ void Manager::connectModules()
                     analyzeProcess.get(), &Ekos::Analyze::captureStarting, Qt::UniqueConnection);
             connect(captureModule(), &Ekos::Capture::captureAborted,
                     analyzeProcess.get(), &Ekos::Analyze::captureAborted, Qt::UniqueConnection);
+            connect(captureModule(), &Ekos::Capture::cameraDeviceActive,
+                    analyzeProcess.get(), &Ekos::Analyze::addActiveCamera, Qt::UniqueConnection);
+            // Prime Analyze with whatever camera tabs already exist -- the
+            // signal above only fires on the next tab creation/train change.
+            for (const auto &cam : captureModule()->cameras())
+                analyzeProcess->addActiveCamera(captureModule()->resolveCameraDevice(cam->opticalTrain()));
 #if 0
             // Meridian Flip
             connect(captureModule(), &Ekos::Capture::meridianFlipStarted,
@@ -3453,18 +3983,28 @@ void Manager::connectModules()
 
 
     // Focus <---> Analyze connections
+    // Connect to the FocusModule's forwarded signals (not to mainFocuser() directly),
+    // so autofocus events from any optical train reach Analyze. Otherwise, scheduler-
+    // or capture-driven refocus that is dispatched to a non-main focuser is missing
+    // from the .analyze log entirely.
     if (focusProcess && analyzeProcess)
     {
-        connect(focusModule()->mainFocuser().get(), &Ekos::Focus::autofocusComplete,
+        connect(focusModule(), &Ekos::FocusModule::autofocusComplete,
                 analyzeProcess.get(), &Ekos::Analyze::autofocusComplete, Qt::UniqueConnection);
-        connect(focusModule()->mainFocuser().get(), &Ekos::Focus::adaptiveFocusComplete,
+        connect(focusModule(), &Ekos::FocusModule::adaptiveFocusComplete,
                 analyzeProcess.get(), &Ekos::Analyze::adaptiveFocusComplete, Qt::UniqueConnection);
-        connect(focusModule()->mainFocuser().get(), &Ekos::Focus::autofocusStarting,
+        connect(focusModule(), &Ekos::FocusModule::autofocusStarting,
                 analyzeProcess.get(), &Ekos::Analyze::autofocusStarting, Qt::UniqueConnection);
-        connect(focusModule()->mainFocuser().get(), &Ekos::Focus::autofocusAborted,
+        connect(focusModule(), &Ekos::FocusModule::autofocusAborted,
                 analyzeProcess.get(), &Ekos::Analyze::autofocusAborted, Qt::UniqueConnection);
-        connect(focusModule()->mainFocuser().get(), &Ekos::Focus::newFocusTemperatureDelta,
+        connect(focusModule(), &Ekos::FocusModule::newFocusTemperatureDelta,
                 analyzeProcess.get(), &Ekos::Analyze::newTemperature, Qt::UniqueConnection);
+        connect(focusModule(), &Ekos::FocusModule::focuserDeviceActive,
+                analyzeProcess.get(), &Ekos::Analyze::addActiveFocuser, Qt::UniqueConnection);
+        // Prime Analyze with whatever focuser tabs already exist -- the
+        // signal above only fires on the next tab creation/train change.
+        for (int i = 0; i < focusModule()->focuserCount(); ++i)
+            analyzeProcess->addActiveFocuser(focusModule()->resolveFocuserDevice(focusModule()->focuser(i)->opticalTrain()));
     }
 
     // Align <---> Analyze connections
@@ -3505,6 +4045,21 @@ void Manager::setEkosLiveUser(const QString &username, const QString &password)
 bool Manager::ekosLiveStatus()
 {
     return ekosLiveClient.get()->isConnected();
+}
+
+bool Manager::ekosLiveOnlineStatus()
+{
+    return ekosLiveClient.get()->isOnlineConnected();
+}
+
+bool Manager::ekosLiveOfflineStatus()
+{
+    return ekosLiveClient.get()->isOfflineConnected();
+}
+
+void Manager::reloadEkosLiveCredentials()
+{
+    ekosLiveClient.get()->reloadCredentialsAndReconnect();
 }
 
 bool Manager::checkUniqueBinaryDriver(const QSharedPointer<DriverInfo> &primaryDriver,
@@ -3649,7 +4204,7 @@ void Manager::activateModule(const QString &name, bool popup)
     }
 }
 
-void Manager::createModules(const QSharedPointer<ISD::GenericDevice> &device)
+void Manager::createModulesForDevice(const QSharedPointer<ISD::GenericDevice> &device)
 {
     if (device->isConnected())
     {
@@ -3703,6 +4258,12 @@ void Manager::createModules(const QSharedPointer<ISD::GenericDevice> &device)
         {
             initMount();
         }
+#if KSTARS_HAS_INDI_PAC_INTERFACE
+        if (device->getDriverInterface() & INDI::BaseDevice::PAC_INTERFACE)
+        {
+            initAlign();
+        }
+#endif
     }
 }
 
@@ -3770,15 +4331,49 @@ void Manager::setDeviceReady()
     // If port selector is active, then do not show optical train dialog unless it is dismissed first.
     if (m_DriverDevicesCount <= 0 && (m_CurrentProfile->portSelector == false || !m_PortSelector))
     {
+        // Phase 1: Create Ekos modules for any newly-ready device.
+        // m_syncedDevices guards this so each device only triggers module creation once.
+        // Track whether any new module was actually created so Phase 2 knows whether
+        // a full re-sweep is necessary.
+        bool newModuleCreated = false;
         for (auto &oneDevice : INDIListener::devices())
         {
-            // Sync all devices that are connected and ready. The syncGenericDevice function
-            // itself will ensure that each device is only processed once.
-            if (oneDevice->isConnected() && oneDevice->isReady())
+            if (oneDevice->isConnected() && oneDevice->isReady() &&
+                    !m_syncedDevices.contains(oneDevice->getDeviceName()))
             {
-                syncGenericDevice(oneDevice);
+                m_syncedDevices.insert(oneDevice->getDeviceName());
+                createModulesForDevice(oneDevice);
+                newModuleCreated = true;
             }
         }
+
+        // Phase 2: Bind devices to modules.
+        // If a new module was just created we must sweep ALL ready devices so that
+        // devices that were already synced (and therefore skipped in Phase 1) are
+        // also bound to the brand-new module.
+        // If no new module was created, only bind the single device that just became
+        // ready — this avoids the O(N²) log spam where every device-ready event
+        // re-logs "Binding device to modules" for all N devices.
+        if (newModuleCreated)
+        {
+            for (auto &oneDevice : INDIListener::devices())
+            {
+                if (oneDevice->isConnected() && oneDevice->isReady())
+                    bindDeviceToModules(oneDevice);
+            }
+        }
+        else
+        {
+            // Only the device that triggered setDeviceReady() needs binding.
+            auto senderDevice = static_cast<ISD::GenericDevice *>(sender());
+            if (senderDevice)
+            {
+                QSharedPointer<ISD::GenericDevice> sharedDevice;
+                if (INDIListener::findDevice(senderDevice->getDeviceName(), sharedDevice))
+                    bindDeviceToModules(sharedDevice);
+            }
+        }
+
         // Set the profile for OpticalTrainManager only once after all devices have been processed.
         OpticalTrainManager::Instance()->setProfile(m_CurrentProfile);
     }
@@ -3791,6 +4386,20 @@ void Manager::createFilterManager(ISD::FilterWheel *device)
     {
         QSharedPointer<FilterManager> newFM(new FilterManager());
         newFM->setFilterWheel(device);
+
+        // Forward BuildFilterOffsets progress to EkosLive
+        if (ekosLiveClient)
+        {
+            connect(newFM.data(), &FilterManager::progressUpdated,
+                    ekosLiveClient->message(), &EkosLive::Message::sendFilterOffsetProgress,
+                    Qt::UniqueConnection);
+
+            // Forward per-filter offset calculated signal to EkosLive
+            connect(newFM.data(), &FilterManager::filterOffsetCalculated,
+                    ekosLiveClient->message(), &EkosLive::Message::sendFilterOffsetCalculated,
+                    Qt::UniqueConnection);
+        }
+
         m_FilterManagers.insert(name, std::move(newFM));
     }
     else

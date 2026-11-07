@@ -15,6 +15,7 @@
 #include "fitsviewer/fitsdata.h"
 #include "fitsviewer/fitsview.h"
 #include "guidealgorithms.h"
+#include "kstarsdata.h"
 #include "ksnotification.h"
 #include "ekos/auxiliary/stellarsolverprofileeditor.h"
 #include "fitsviewer/fitsdata.h"
@@ -41,11 +42,13 @@ InternalGuider::InternalGuider()
     pmath.reset(new cgmath());
     connect(pmath.get(), &cgmath::newStarPosition, this, &InternalGuider::newStarPosition);
     connect(pmath.get(), &cgmath::guideStats, this, &InternalGuider::guideStats);
+    connect(pmath.get(), &cgmath::newLog, this, &InternalGuider::newLog);
+    connect(pmath.get(), &cgmath::newAIState, this, &InternalGuider::newAIState);
 
     state = GUIDE_IDLE;
     m_DitherOrigin = QVector3D(0, 0, 0);
 
-    emit guideInfo("");
+    Q_EMIT guideInfo("");
 
     m_darkGuideTimer = std::make_unique<QTimer>(this);
     m_captureTimer = std::make_unique<QTimer>(this);
@@ -76,7 +79,12 @@ void InternalGuider::setTimer(std::unique_ptr<QTimer> &timer, Seconds seconds)
 void InternalGuider::setDarkGuideTimerInterval()
 {
     constexpr double kMinInterval = 0.5;  // 0.5s is the shortest allowed dark-guiding period.
-    const Seconds seconds(std::max(kMinInterval, Options::gPGDarkGuidingInterval()));
+    double interval = Options::gPGDarkGuidingInterval();
+    if (Options::aIDarkGuiding() && Options::rAGuidePulseAlgorithm() == Ekos::OpsGuide::AI_ALGORITHM)
+    {
+        interval = Options::aIDarkGuidingInterval();
+    }
+    const Seconds seconds(std::max(kMinInterval, interval));
     setTimer(m_darkGuideTimer, seconds);
 }
 
@@ -105,7 +113,23 @@ bool InternalGuider::guide()
     m_GuideFrame->disconnect(this);
 
     pmath->start();
-    emit guideInfo("");
+    // A fresh guiding session must never inherit a suspension. The scheduler restarts guiding with
+    // connectGuider() + guide() while guiding is suspended (e.g. after a block of flats), and Connect()
+    // resets the state to IDLE without clearing it, so cgmath silently skipped every frame: no
+    // corrections and no guide stats for the rest of the session (bug 526397).
+    pmath->suspend(false);
+
+    // AI algorithm selected but the AI guider could not be loaded (no/invalid weights): abort the
+    // session rather than silently guiding with the standard algorithm. cgmath has already logged
+    // the reason and shown a notification.
+    if (pmath->aiRequiredButUnavailable())
+    {
+        state = GUIDE_ABORTED;
+        Q_EMIT newStatus(state);
+        return false;
+    }
+
+    Q_EMIT guideInfo("");
 
     m_starLostCounter = 0;
     m_highRMSCounter = 0;
@@ -123,9 +147,9 @@ bool InternalGuider::guide()
     }
     state = GUIDE_GUIDING;
 
-    emit newStatus(state);
+    Q_EMIT newStatus(state);
 
-    emit frameCaptureRequested();
+    Q_EMIT frameCaptureRequested();
 
     startDarkGuiding();
 
@@ -147,7 +171,7 @@ bool InternalGuider::abort()
 
     logFile.close();
     guideLog.endGuiding();
-    emit guideInfo("");
+    Q_EMIT guideInfo("");
 
     if (state == GUIDE_CALIBRATING ||
             state == GUIDE_GUIDING ||
@@ -156,14 +180,14 @@ bool InternalGuider::abort()
             state == GUIDE_REACQUIRE)
     {
         if (state == GUIDE_DITHERING || state == GUIDE_MANUAL_DITHERING)
-            emit newStatus(GUIDE_DITHERING_ERROR);
-        emit newStatus(GUIDE_ABORTED);
+            Q_EMIT newStatus(GUIDE_DITHERING_ERROR);
+        Q_EMIT newStatus(GUIDE_ABORTED);
 
         qCDebug(KSTARS_EKOS_GUIDE) << "Aborting" << getGuideStatusString(state);
     }
     else
     {
-        emit newStatus(GUIDE_IDLE);
+        Q_EMIT newStatus(GUIDE_IDLE);
         qCDebug(KSTARS_EKOS_GUIDE) << "Stopping internal guider.";
     }
 
@@ -194,17 +218,20 @@ bool InternalGuider::suspend()
     state = GUIDE_SUSPENDED;
 
     resetDarkGuiding();
-    emit newStatus(state);
+    Q_EMIT newStatus(state);
 
     pmath->suspend(true);
-    emit guideInfo("");
+    Q_EMIT guideInfo("");
 
     return true;
 }
 
 void InternalGuider::startDarkGuiding()
 {
-    if (Options::gPGDarkGuiding())
+    bool gpgReady = Options::gPGDarkGuiding();
+    bool aiReady = (Options::aIDarkGuiding() && Options::rAGuidePulseAlgorithm() == Ekos::OpsGuide::AI_ALGORITHM);
+
+    if (gpgReady || aiReady)
     {
         connect(m_darkGuideTimer.get(), &QTimer::timeout, this, &InternalGuider::darkGuide, Qt::UniqueConnection);
 
@@ -218,10 +245,10 @@ void InternalGuider::startDarkGuiding()
 bool InternalGuider::resume()
 {
     qCDebug(KSTARS_EKOS_GUIDE) << "Resuming...";
-    emit guideInfo("");
+    Q_EMIT guideInfo("");
     guideLog.resumeInfo();
     state = GUIDE_GUIDING;
-    emit newStatus(state);
+    Q_EMIT newStatus(state);
 
     pmath->suspend(false);
 
@@ -229,7 +256,7 @@ bool InternalGuider::resume()
 
     setExposureTime();
 
-    emit frameCaptureRequested();
+    Q_EMIT frameCaptureRequested();
 
     return true;
 }
@@ -251,14 +278,14 @@ bool InternalGuider::ditherXY(double x, double y)
 
     do
     {
-        if (fabs(targetX - x) > oneJump)
+        if (std::abs(targetX - x) > oneJump)
             targetX += oneJump * xSign;
-        else if (fabs(targetX - x) < oneJump)
+        else if (std::abs(targetX - x) < oneJump)
             targetX = x;
 
-        if (fabs(targetY - y) > oneJump)
+        if (std::abs(targetY - y) > oneJump)
             targetY += oneJump * ySign;
-        else if (fabs(targetY - y) < oneJump)
+        else if (std::abs(targetY - y) < oneJump)
             targetY = y;
 
         m_ProgressiveDither.enqueue(GuiderUtils::Vector(targetX, targetY, -1));
@@ -271,7 +298,7 @@ bool InternalGuider::ditherXY(double x, double y)
     guideLog.ditherInfo(x, y, m_DitherTargetPosition.x, m_DitherTargetPosition.y);
 
     state = GUIDE_MANUAL_DITHERING;
-    emit newStatus(state);
+    Q_EMIT newStatus(state);
 
     processGuiding();
 
@@ -302,7 +329,7 @@ bool InternalGuider::dither(double pixels)
             return abortDither();
         }
         qCDebug(KSTARS_EKOS_GUIDE) << "Dither lost star. Trying again.";
-        emit frameCaptureRequested();
+        Q_EMIT frameCaptureRequested();
         return true;
     }
     else
@@ -330,7 +357,7 @@ bool InternalGuider::dither(double pixels)
                 ((diff_x + totalXOffset < -MAX_DITHER_TRAVEL) && (diff_x < 0)))
         {
             qCDebug(KSTARS_EKOS_GUIDE)
-                    << QString("Dithering target off by too much in X (abs(%1 + %2) > %3), adjust diff_x from %4 to %5")
+                    << QString("Dithering target off by too much in X (std::abs(%1 + %2) > %3), adjust diff_x from %4 to %5")
                     .arg(diff_x).arg(totalXOffset).arg(MAX_DITHER_TRAVEL).arg(diff_x).arg(diff_x * -1.5);
             diff_x *= -1.5;
         }
@@ -338,7 +365,7 @@ bool InternalGuider::dither(double pixels)
                 ((diff_y + totalYOffset < -MAX_DITHER_TRAVEL) && (diff_y < 0)))
         {
             qCDebug(KSTARS_EKOS_GUIDE)
-                    << QString("Dithering target off by too much in Y (abs(%1 + %2) > %3), adjust diff_y from %4 to %5")
+                    << QString("Dithering target off by too much in Y (std::abs(%1 + %2) > %3), adjust diff_y from %4 to %5")
                     .arg(diff_y).arg(totalYOffset).arg(MAX_DITHER_TRAVEL).arg(diff_y).arg(diff_y * -1.5);
             diff_y *= -1.5;
         }
@@ -361,7 +388,7 @@ bool InternalGuider::dither(double pixels)
             pmath->getGPG().startDithering(diff_x, diff_y, pmath->getCalibration());
 
         state = GUIDE_DITHERING;
-        emit newStatus(state);
+        Q_EMIT newStatus(state);
 
         processGuiding();
 
@@ -386,7 +413,7 @@ bool InternalGuider::dither(double pixels)
             .arg(star_position.x - m_DitherOrigin.x(), 5, 'f', 1)
             .arg(star_position.y - m_DitherOrigin.y(), 5, 'f', 1);
 
-    if (Options::ditherWithOnePulse() || (fabs(driftRA) < 1 && fabs(driftDEC) < 1))
+    if (Options::ditherWithOnePulse() || (std::abs(driftRA) < 1 && std::abs(driftDEC) < 1))
     {
         pmath->setTargetPosition(star_position.x, star_position.y);
 
@@ -402,7 +429,7 @@ bool InternalGuider::dither(double pixels)
         {
             state = GUIDE_DITHERING_SETTLE;
             guideLog.settleStartedInfo();
-            emit newStatus(state);
+            Q_EMIT newStatus(state);
         }
 
         if (Options::rAGuidePulseAlgorithm() == OpsGuide::GPG_ALGORITHM)
@@ -426,7 +453,7 @@ bool InternalGuider::onePulseDither(double pixels)
     qCDebug(KSTARS_EKOS_GUIDE) << "OnePulseDither(" << "pixels" << ")";
 
     // Cancel any current guide exposures.
-    emit abortExposure();
+    Q_EMIT abortExposure();
 
     double ret_x, ret_y;
     pmath->getTargetPosition(&ret_x, &ret_y);
@@ -452,7 +479,7 @@ bool InternalGuider::onePulseDither(double pixels)
             ((diff_x + totalXOffset < -MAX_DITHER_TRAVEL) && (diff_x < 0)))
     {
         qCDebug(KSTARS_EKOS_GUIDE)
-                << QString("OPD: Dithering target off by too much in X (abs(%1 + %2) > %3), adjust diff_x from %4 to %5")
+                << QString("OPD: Dithering target off by too much in X (std::abs(%1 + %2) > %3), adjust diff_x from %4 to %5")
                 .arg(diff_x).arg(totalXOffset).arg(MAX_DITHER_TRAVEL).arg(diff_x).arg(diff_x * -1.5);
         diff_x *= -1.5;
     }
@@ -460,7 +487,7 @@ bool InternalGuider::onePulseDither(double pixels)
             ((diff_y + totalYOffset < -MAX_DITHER_TRAVEL) && (diff_y < 0)))
     {
         qCDebug(KSTARS_EKOS_GUIDE)
-                << QString("OPD: Dithering target off by too much in Y (abs(%1 + %2) > %3), adjust diff_y from %4 to %5")
+                << QString("OPD: Dithering target off by too much in Y (std::abs(%1 + %2) > %3), adjust diff_y from %4 to %5")
                 .arg(diff_y).arg(totalYOffset).arg(MAX_DITHER_TRAVEL).arg(diff_y).arg(diff_y * -1.5);
         diff_y *= -1.5;
     }
@@ -482,12 +509,12 @@ bool InternalGuider::onePulseDither(double pixels)
         pmath->getGPG().startDithering(diff_x, diff_y, pmath->getCalibration());
 
     state = GUIDE_DITHERING;
-    emit newStatus(state);
+    Q_EMIT newStatus(state);
 
     const GuiderUtils::Vector xyMove(diff_x, diff_y, 0);
     const GuiderUtils::Vector raDecMove = pmath->getCalibration().rotateToRaDec(xyMove);
-    double raPulse = fabs(raDecMove.x * pmath->getCalibration().raPulseMillisecondsPerArcsecond());
-    double decPulse = fabs(raDecMove.y * pmath->getCalibration().decPulseMillisecondsPerArcsecond());
+    double raPulse = std::abs(raDecMove.x * pmath->getCalibration().raPulseMillisecondsPerArcsecond());
+    double decPulse = std::abs(raDecMove.y * pmath->getCalibration().decPulseMillisecondsPerArcsecond());
     auto raDir = raDecMove.x > 0 ? RA_INC_DIR : RA_DEC_DIR;
     auto decDir = raDecMove.y < 0 ? DEC_DEC_DIR : DEC_INC_DIR;
 
@@ -504,13 +531,13 @@ bool InternalGuider::onePulseDither(double pixels)
                                .arg(decPulse, 0, 'f', 0).arg(decDirString);
 
     // Don't capture because the single shot timer below will trigger a capture.
-    emit newMultiPulse(raDir, raPulse, decDir, decPulse, DontCaptureAfterPulses);
+    Q_EMIT newMultiPulse(raDir, raPulse, decDir, decPulse, DontCaptureAfterPulses);
 
     double totalMSecs = 1000.0 * Options::ditherSettle() + std::max(raPulse, decPulse) + 100;
 
     state = GUIDE_DITHERING_SETTLE;
     guideLog.settleStartedInfo();
-    emit newStatus(state);
+    Q_EMIT newStatus(state);
 
     if (Options::rAGuidePulseAlgorithm() == OpsGuide::GPG_ALGORITHM)
         pmath->getGPG().ditheringSettled(true);
@@ -523,20 +550,20 @@ bool InternalGuider::abortDither()
 {
     if (Options::ditherFailAbortsAutoGuide())
     {
-        emit newStatus(Ekos::GUIDE_DITHERING_ERROR);
+        Q_EMIT newStatus(Ekos::GUIDE_DITHERING_ERROR);
         abort();
         return false;
     }
     else
     {
-        emit newLog(i18n("Warning: Dithering failed. Autoguiding shall continue as set in the options in case "
-                         "of dither failure."));
+        Q_EMIT newLog(i18n("Warning: Dithering failed. Autoguiding shall continue as set in the options in case "
+                           "of dither failure."));
 
         if (Options::ditherSettle() > 0)
         {
             state = GUIDE_DITHERING_SETTLE;
             guideLog.settleStartedInfo();
-            emit newStatus(state);
+            Q_EMIT newStatus(state);
         }
 
         if (Options::rAGuidePulseAlgorithm() == OpsGuide::GPG_ALGORITHM)
@@ -562,7 +589,7 @@ bool InternalGuider::processManualDithering()
 
     qCDebug(KSTARS_EKOS_GUIDE) << "Manual Dithering in progress. Diff star X:" << driftRA << "Y:" << driftDEC;
 
-    if (fabs(driftRA) < guideBoxSize / 5.0 && fabs(driftDEC) < guideBoxSize / 5.0)
+    if (std::abs(driftRA) < guideBoxSize / 5.0 && std::abs(driftDEC) < guideBoxSize / 5.0)
     {
         if (m_ProgressiveDither.empty() == false)
         {
@@ -576,7 +603,7 @@ bool InternalGuider::processManualDithering()
             return true;
         }
 
-        if (fabs(driftRA) < 1 && fabs(driftDEC) < 1)
+        if (std::abs(driftRA) < 1 && std::abs(driftDEC) < 1)
         {
             pmath->setTargetPosition(cur_x, cur_y);
             qCDebug(KSTARS_EKOS_GUIDE) << "Manual Dither complete.";
@@ -585,7 +612,7 @@ bool InternalGuider::processManualDithering()
             {
                 state = GUIDE_DITHERING_SETTLE;
                 guideLog.settleStartedInfo();
-                emit newStatus(state);
+                Q_EMIT newStatus(state);
             }
 
             startDitherSettleTimer(Options::ditherSettle() * 1000);
@@ -599,13 +626,13 @@ bool InternalGuider::processManualDithering()
     {
         if (++m_DitherRetries > Options::ditherMaxIterations())
         {
-            emit newLog(i18n("Warning: Manual Dithering failed."));
+            Q_EMIT newLog(i18n("Warning: Manual Dithering failed."));
 
             if (Options::ditherSettle() > 0)
             {
                 state = GUIDE_DITHERING_SETTLE;
                 guideLog.settleStartedInfo();
-                emit newStatus(state);
+                Q_EMIT newStatus(state);
             }
 
             startDitherSettleTimer(Options::ditherSettle() * 1000);
@@ -639,12 +666,20 @@ void InternalGuider::setDitherSettled()
     if (state != GUIDE_IDLE && state != GUIDE_ABORTED && state != GUIDE_SUSPENDED)
     {
         guideLog.settleCompletedInfo();
-        emit newStatus(Ekos::GUIDE_DITHERING_SUCCESS);
+        Q_EMIT newStatus(Ekos::GUIDE_DITHERING_SUCCESS);
 
         // Back to guiding
         state = GUIDE_GUIDING;
     }
 }
+
+// (*) [reverseDecOnPierChange] describes a feature of the mount. If after a flip
+// the mount returns a reversed DEC direction (for coordinate and pulse) the option
+// has to be set to true and there is no DecSwap needed (i.e. DecSwap remains false).
+// Otherwise internalguider must reverse DEC direction and the option has to be set
+// to false which in turn reverts the DecSwap of the calibration in case the current pierside differs
+// from the one used for calibration.
+// Doing it this way makes the option consistent with other programs the user may be familiar with (PHD2).
 
 bool InternalGuider::calibrate()
 {
@@ -680,7 +715,8 @@ bool InternalGuider::calibrate()
             new CalibrationProcess(calibrationStartX, calibrationStartY,
                                    !Options::twoAxisEnabled()));
         state = GUIDE_CALIBRATING;
-        emit newStatus(GUIDE_CALIBRATING);
+        m_calibrationStarLostCounter = 0;
+        Q_EMIT newStatus(GUIDE_CALIBRATING);
     }
 
     if (calibrationProcess->inProgress())
@@ -692,7 +728,7 @@ bool InternalGuider::calibrate()
     if (restoreCalibration())
     {
         calibrationProcess.reset();
-        emit newStatus(Ekos::GUIDE_CALIBRATION_SUCCESS);
+        Q_EMIT newStatus(Ekos::GUIDE_CALIBRATION_SUCCESS);
         KSNotification::event(QLatin1String("CalibrationRestored"),
                               i18n("Guiding calibration restored"), KSNotification::Guide);
         reset();
@@ -710,7 +746,7 @@ bool InternalGuider::calibrate()
     m_GuideFrame->disconnect(this);
 
     // Must reset dec swap before we run any calibration procedure!
-    emit DESwapChanged(false);
+    Q_EMIT DESwapChanged(false);
     pmath->setLostStar(false);
 
     if (Options::saveGuideLog())
@@ -742,17 +778,33 @@ void InternalGuider::iterateCalibration()
                    .arg(gs.getNumReferencesFound())
                    .arg(gs.getNumReferences());
         }
-        emit guideInfo(info);
+        Q_EMIT guideInfo(info);
 
         if (pmath->isStarLost())
         {
-            emit newLog(i18n("Lost track of the guide star. Try increasing the square size or reducing pulse duration."));
-            emit newStatus(Ekos::GUIDE_CALIBRATION_ERROR);
-            emit calibrationUpdate(GuideInterface::CALIBRATION_MESSAGE_ONLY,
-                                   i18n("Guide Star lost."));
-            reset();
+            // A single lost-star frame used to abort calibration unconditionally, discarding
+            // every step already completed (West/East/North could all be done and South
+            // would still throw all of it away on one bad frame). Tolerate the same number
+            // of consecutive misses guiding/dithering already do before giving up, since a
+            // transient blip (seeing, a passing cloud) is common and calibration itself
+            // takes long enough that restarting it from scratch each time is expensive.
+            if (++m_calibrationStarLostCounter > MAX_LOST_STAR_THRESHOLD)
+            {
+                qCDebug(KSTARS_EKOS_GUIDE) << "Too many consecutive lost stars during calibration."
+                                           << m_calibrationStarLostCounter << "Aborting.";
+                Q_EMIT newLog(i18n("Lost track of the guide star. "
+                                   "Try increasing binning, square size or reducing pulse duration."));
+                Q_EMIT newStatus(Ekos::GUIDE_CALIBRATION_ERROR);
+                Q_EMIT calibrationUpdate(GuideInterface::CALIBRATION_MESSAGE_ONLY,
+                                         i18n("Guide Star lost."));
+                reset();
+                return;
+            }
+            qCDebug(KSTARS_EKOS_GUIDE) << "Calibration lost star, try" << m_calibrationStarLostCounter
+                                       << "of" << static_cast<int>(MAX_LOST_STAR_THRESHOLD) << "; waiting for next frame.";
             return;
         }
+        m_calibrationStarLostCounter = 0;
     }
     double starX, starY;
     pmath->getStarScreenPosition(&starX, &starY);
@@ -760,24 +812,29 @@ void InternalGuider::iterateCalibration()
 
     auto status = calibrationProcess->getStatus();
     if (status != GUIDE_CALIBRATING)
-        emit newStatus(status);
+        Q_EMIT newStatus(status);
 
     QString logStatus = calibrationProcess->getLogStatus();
     if (logStatus.length())
-        emit newLog(logStatus);
+        Q_EMIT newLog(logStatus);
 
     QString updateMessage;
     double x, y;
     GuideInterface::CalibrationUpdateType type;
     calibrationProcess->getCalibrationUpdate(&type, &updateMessage, &x, &y);
     if (updateMessage.length())
-        emit calibrationUpdate(type, updateMessage, x, y);
+        Q_EMIT calibrationUpdate(type, updateMessage, x, y);
 
     GuideDirection pulseDirection;
     int pulseMsecs;
     calibrationProcess->getPulse(&pulseDirection, &pulseMsecs);
     if (pulseDirection != NO_DIR)
-        emit newSinglePulse(pulseDirection, pulseMsecs, StartCaptureAfterPulses);
+    {
+        // In streaming mode frames arrive continuously — don't trigger an extra capture after
+        // the pulse. In single-capture mode the pulse timer must request the next frame.
+        const auto captureMode = m_StreamingMode ? DontCaptureAfterPulses : StartCaptureAfterPulses;
+        Q_EMIT newSinglePulse(pulseDirection, pulseMsecs, captureMode);
+    }
 
     if (status == GUIDE_CALIBRATION_ERROR)
     {
@@ -789,7 +846,7 @@ void InternalGuider::iterateCalibration()
     {
         KSNotification::event(QLatin1String("CalibrationSuccessful"),
                               i18n("Guiding calibration completed successfully"), KSNotification::Guide);
-        emit DESwapChanged(pmath->getCalibration().declinationSwapEnabled());
+        Q_EMIT DESwapChanged(pmath->getCalibration().declinationSwapEnabled());
         pmath->setTargetPosition(calibrationStartX, calibrationStartY);
         reset();
     }
@@ -844,7 +901,7 @@ bool InternalGuider::restoreCalibration()
                        pierSide, Options::reverseDecOnPierSideChange(),
                        subBinX, subBinY, &mountDEC);
     if (success)
-        emit DESwapChanged(pmath->getCalibration().declinationSwapEnabled());
+        Q_EMIT DESwapChanged(pmath->getCalibration().declinationSwapEnabled());
     return success;
 }
 
@@ -874,6 +931,30 @@ void InternalGuider::trackingStarSelected(int x, int y)
 void InternalGuider::setDECSwap(bool enable)
 {
     pmath->getMutableCalibration()->setDeclinationSwapEnabled(enable);
+}
+
+void InternalGuider::setMountCoords(const SkyPoint &position, ISD::Mount::PierSide side)
+{
+    GuideInterface::setMountCoords(position, side);
+
+    if (!pmath)
+        return;
+
+    // The AI feed-forward physics model needs altitude (refraction), declination and site latitude
+    // (parallactic angle) and the pier side (to reset its state across a meridian flip). Sourcing them
+    // here rather than from FITS header keywords means they are available for every guide frame -- the
+    // header values only exist when the camera driver snoops the mount -- and that they match the
+    // values OpsAIGuide recorded during data collection.
+    cgmath::MountState state;
+    state.altitude_deg    = mountAltitude.Degrees();
+    state.azimuth_deg     = mountAzimuth.Degrees();
+    state.declination_deg = mountDEC.Degrees();
+    state.pier_side_east  = (side == ISD::Mount::PIER_EAST);
+    if (KStarsData::Instance() && KStarsData::Instance()->geo() && KStarsData::Instance()->geo()->lat())
+        state.latitude_deg = KStarsData::Instance()->geo()->lat()->Degrees();
+    state.valid = true;
+
+    pmath->setMountState(state);
 }
 
 void InternalGuider::setStarDetectionAlgorithm(int index)
@@ -935,7 +1016,7 @@ void InternalGuider::emitAxisPulse(const cproc_out_params * out)
     if(out->pulse_dir[GUIDE_DEC] == DEC_DEC_DIR)
         dePulse = -dePulse;
 
-    emit newAxisPulse(raPulse, dePulse);
+    Q_EMIT newAxisPulse(raPulse, dePulse);
 }
 
 bool InternalGuider::processGuiding()
@@ -976,7 +1057,7 @@ bool InternalGuider::processGuiding()
                    .arg(gs.getNumReferencesFound())
                    .arg(gs.getNumReferences());
 
-            emit guideInfo(info);
+            Q_EMIT guideInfo(info);
         }
 
         // Restart the dark-guiding timer, so we get the full interval on its 1st timeout.
@@ -986,8 +1067,9 @@ bool InternalGuider::processGuiding()
 
     if (state == GUIDE_SUSPENDED)
     {
-        if (Options::rAGuidePulseAlgorithm() == OpsGuide::GPG_ALGORITHM)
-            emit frameCaptureRequested();
+        // In streaming mode the next frame is already on its way — no need to request a capture.
+        if (!m_StreamingMode && Options::rAGuidePulseAlgorithm() == OpsGuide::GPG_ALGORITHM)
+            Q_EMIT frameCaptureRequested();
         return true;
     }
     else
@@ -1012,13 +1094,19 @@ bool InternalGuider::processGuiding()
     bool sendPulses = !pmath->isStarLost();
 
     // Send pulse if we have one active direction at least.
+    // In streaming mode: always use DontCaptureAfterPulses because the next frame arrives automatically.
+    // In single-capture mode: use StartCaptureAfterPulses so a new exposure is triggered after the mount settles.
     if (sendPulses && (out->pulse_dir[GUIDE_RA] != NO_DIR || out->pulse_dir[GUIDE_DEC] != NO_DIR))
     {
-        emit newMultiPulse(out->pulse_dir[GUIDE_RA], out->pulse_length[GUIDE_RA],
-                           out->pulse_dir[GUIDE_DEC], out->pulse_length[GUIDE_DEC], StartCaptureAfterPulses);
+        const auto captureMode = m_StreamingMode ? DontCaptureAfterPulses : StartCaptureAfterPulses;
+        Q_EMIT newMultiPulse(out->pulse_dir[GUIDE_RA], out->pulse_length[GUIDE_RA],
+                             out->pulse_dir[GUIDE_DEC], out->pulse_length[GUIDE_DEC], captureMode);
     }
-    else
-        emit frameCaptureRequested();
+    else if (!m_StreamingMode)
+    {
+        // In streaming mode there is nothing to request — frames keep coming continuously.
+        Q_EMIT frameCaptureRequested();
+    }
 
     if (state == GUIDE_DITHERING || state == GUIDE_MANUAL_DITHERING || state == GUIDE_DITHERING_SETTLE)
         return true;
@@ -1032,12 +1120,12 @@ bool InternalGuider::processGuiding()
         // out->delta[] is saved as STAR drift in the camera sensor coordinate system in
         // gmath->processAxis(). To get these values in the RADEC system they have to be negated.
         // But we want the MOUNT drift (cf. PHD2) and hence the values have to be negated once more! So...
-        emit newAxisDelta(out->delta[GUIDE_RA], out->delta[GUIDE_DEC]);
+        Q_EMIT newAxisDelta(out->delta[GUIDE_RA], out->delta[GUIDE_DEC]);
 
     emitAxisPulse(out);
-    emit newAxisSigma(out->sigma[GUIDE_RA], out->sigma[GUIDE_DEC]);
+    Q_EMIT newAxisSigma(out->sigma[GUIDE_RA], out->sigma[GUIDE_DEC]);
     if (SEPMultiStarEnabled())
-        emit newSNR(pmath->getGuideStarSNR());
+        Q_EMIT newSNR(pmath->getGuideStarSNR());
 
     return true;
 }
@@ -1053,7 +1141,11 @@ std::pair<Seconds, Seconds> InternalGuider::calculateGPGTimeStep()
     auto const captureInterval = Seconds(m_captureTimer->intervalAsDuration()) + guideDelay;
     auto const darkGuideInterval = Seconds(m_darkGuideTimer->intervalAsDuration());
 
-    if (!Options::gPGDarkGuiding() || !isInferencePeriodFinished())
+    bool gpgReady = (Options::gPGDarkGuiding() && isInferencePeriodFinished());
+    bool aiReady = (Options::aIDarkGuiding() && Options::rAGuidePulseAlgorithm() == Ekos::OpsGuide::AI_ALGORITHM
+                    && pmath->getAIGuider() && pmath->getAIGuider()->isLoaded());
+
+    if (!gpgReady && !aiReady)
     {
         return std::pair<Seconds, Seconds>(captureInterval, captureInterval);
     }
@@ -1088,14 +1180,20 @@ void InternalGuider::darkGuide()
     if (state != GUIDE_GUIDING)
         return;
 
-    if(Options::gPGDarkGuiding() && isInferencePeriodFinished())
+    bool gpgReady = (Options::gPGDarkGuiding() && isInferencePeriodFinished());
+    bool aiReady = (Options::aIDarkGuiding() && Options::rAGuidePulseAlgorithm() == Ekos::OpsGuide::AI_ALGORITHM
+                    && pmath->getAIGuider() && pmath->getAIGuider()->isLoaded());
+
+    if(gpgReady || aiReady)
     {
         const cproc_out_params *out;
         auto const timeStep = calculateGPGTimeStep();
         pmath->performDarkGuiding(state, timeStep);
 
         out = pmath->getOutputParameters();
-        emit newSinglePulse(out->pulse_dir[GUIDE_RA], out->pulse_length[GUIDE_RA], DontCaptureAfterPulses);
+        // DarkGuidePulse (not DontCaptureAfterPulses): in streaming this must not arm the frame gate,
+        // or each between-frame prediction would drop the next real frame and starve the measurement loop.
+        Q_EMIT newSinglePulse(out->pulse_dir[GUIDE_RA], out->pulse_length[GUIDE_RA], DarkGuidePulse);
 
         emitAxisPulse(out);
     }
@@ -1120,14 +1218,14 @@ bool InternalGuider::isPoorGuiding(const cproc_out_params * out)
                                    << "delta_rms" << delta_rms;
 
         if (m_starLostCounter > abortStarLostThreshold)
-            emit newLog(i18n("Lost track of the guide star. Searching for guide stars..."));
+            Q_EMIT newLog(i18n("Lost track of the guide star. Searching for guide stars..."));
         else
-            emit newLog(i18n("Delta RMS threshold value exceeded. Searching for guide stars..."));
+            Q_EMIT newLog(i18n("Delta RMS threshold value exceeded. Searching for guide stars..."));
 
         reacquireTimer.start();
         rememberState = state;
         state = GUIDE_REACQUIRE;
-        emit newStatus(state);
+        Q_EMIT newStatus(state);
         return true;
     }
     return false;
@@ -1139,7 +1237,7 @@ bool InternalGuider::selectAutoStarSEPMultistar()
     QVector3D newStarCenter = pmath->selectGuideStar(m_ImageData);
     if (newStarCenter.x() >= 0)
     {
-        emit newStarPosition(newStarCenter, true);
+        Q_EMIT newStarPosition(newStarCenter, true);
         return true;
     }
     return false;
@@ -1230,12 +1328,12 @@ bool InternalGuider::selectAutoStar()
             }
 
             // Moderately reject stars close to other stars
-            foreach (Edge *edge, starCenters)
+            for (auto edge : starCenters)
             {
                 if (edge == center)
                     continue;
 
-                if (fabs(center->x - edge->x) < center->width * 2 && fabs(center->y - edge->y) < center->width * 2)
+                if (std::abs(center->x - edge->x) < center->width * 2 && std::abs(center->y - edge->y) < center->width * 2)
                 {
                     score -= 15;
                     break;
@@ -1272,7 +1370,7 @@ bool InternalGuider::selectAutoStar()
     if (useNativeDetection == false)
         qDeleteAll(starCenters);
 
-    emit newStarPosition(newStarCenter, true);
+    Q_EMIT newStarPosition(newStarCenter, true);
 
     return true;
 }
@@ -1292,7 +1390,7 @@ bool InternalGuider::reacquire()
             {
                 state = GUIDE_DITHERING_SETTLE;
                 guideLog.settleStartedInfo();
-                emit newStatus(state);
+                Q_EMIT newStatus(state);
             }
 
             startDitherSettleTimer(Options::ditherSettle() * 1000);
@@ -1300,18 +1398,22 @@ bool InternalGuider::reacquire()
         else
         {
             state = GUIDE_GUIDING;
-            emit newStatus(state);
+            Q_EMIT newStatus(state);
         }
 
     }
     else if (reacquireTimer.elapsed() > static_cast<int>(Options::guideLostStarTimeout() * 1000))
     {
-        emit newLog(i18n("Failed to find any suitable guide stars. Aborting..."));
+        Q_EMIT newLog(i18n("Failed to find any suitable guide stars. Aborting..."));
         abort();
         return false;
     }
 
-    emit frameCaptureRequested();
+    // In streaming mode the next frame arrives automatically from the stream pipeline.
+    // Emitting frameCaptureRequested() would trigger an unnecessary Guide::capture() call
+    // that restarts the m_captureTimer and can disrupt GPG time-step accounting.
+    if (!m_StreamingMode)
+        Q_EMIT frameCaptureRequested();
     return rc;
 }
 

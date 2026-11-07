@@ -229,7 +229,7 @@ class MeridianFlipState : public QObject
             m_hasCaptureInterface = present;
         }
 
-    public slots:
+    public Q_SLOTS:
         /**
          * @brief Slot for receiving an update of the capture status
          */
@@ -253,7 +253,7 @@ class MeridianFlipState : public QObject
          */
         void updateTelescopeCoord(const SkyPoint &position, ISD::Mount::PierSide pierSide, const dms &ha);
 
-    signals:
+    Q_SIGNALS:
         // mount meridian flip status update event
         void newMountMFStatus(MeridianFlipMountState status);
         // Communicate a new meridian flip mount status message
@@ -300,7 +300,8 @@ class MeridianFlipState : public QObject
         // current target position (might be different from current position!)
         MountPosition targetPosition;
 
-        static void updatePosition(MountPosition &pos, const SkyPoint &position, ISD::Mount::PierSide pierSide, const dms &ha, const bool isValid);
+        static void updatePosition(MountPosition &pos, const SkyPoint &position, ISD::Mount::PierSide pierSide, const dms &ha,
+                                   const bool isValid);
 
         // A meridian flip requires a slew of 180 degrees in the hour angle axis so will take a certain
         // amount of time. Within this time, a slewing state change will be ignored for pier side change checks.

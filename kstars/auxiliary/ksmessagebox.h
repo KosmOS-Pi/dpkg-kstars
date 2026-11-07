@@ -53,7 +53,7 @@ class KSMessageBox: public QMessageBox
          */
         bool selectResponse(const QString &button);
 
-    signals:
+    Q_SIGNALS:
         void newMessage(const QJsonObject &message);
 
     protected:
@@ -62,6 +62,11 @@ class KSMessageBox: public QMessageBox
     private:
         // Dialog timeout in seconds
         quint32 m_Timeout {60};
+
+        // True while a button response is being processed. Guards against duplicate
+        // or stale programmatic responses (e.g. from a remote EkosLive client) that
+        // would otherwise click a button on an already-dismissed dialog.
+        bool m_ResponseInProgress {false};
 
         static KSMessageBox *m_Instance;
 
@@ -81,4 +86,3 @@ class KSMessageBox: public QMessageBox
 
         QTimer m_ProgressTimer;
 };
-

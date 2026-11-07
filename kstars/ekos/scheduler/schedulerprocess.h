@@ -52,7 +52,6 @@ class SchedulerProcess : public QObject, public ModuleLogger
                          QueueManager *queueManager = nullptr, QueueExecutor *queueExecutor = nullptr);
         ~SchedulerProcess();
 
-
         // ////////////////////////////////////////////////////////////////////
         // external DBUS interface
         // ////////////////////////////////////////////////////////////////////
@@ -499,6 +498,8 @@ class SchedulerProcess : public QObject, public ModuleLogger
         {
             m_captureInterface = newInterface;
         }
+        QString getOpticalTranName(); // Get the optical train name from the captureInterface
+
         QPointer<QDBusInterface> mountInterface() const
         {
             return m_mountInterface;
@@ -587,7 +588,7 @@ class SchedulerProcess : public QObject, public ModuleLogger
 
         QStringList logText();
 
-    signals:
+    Q_SIGNALS:
         // new log text for the module log window
         void newLog(const QString &text);
         // status updates
@@ -617,7 +618,7 @@ class SchedulerProcess : public QObject, public ModuleLogger
         void jobEnded(const QString &jobName, const QString &endReason);
 
 
-    private slots:
+    private Q_SLOTS:
         void setINDICommunicationStatus(Ekos::CommunicationStatus status);
         void setEkosCommunicationStatus(Ekos::CommunicationStatus status);
 
@@ -811,5 +812,28 @@ class SchedulerProcess : public QObject, public ModuleLogger
 
         // Standalone safety monitor monitoring (before equipment profile starts)
         SchedulerSafetyMonitor *m_StandaloneSafetyMonitor {nullptr};
+
+        // Startup queue error tracking
+        QString m_lastStartupQueueError;
+        bool m_startupQueueFailurePopupShown = false;
+
+        /// Reentrancy guard for updateCompletedJobsCount().
+        /// QCoreApplication::processEvents() inside that function can dispatch timer events
+        /// which call evaluateJobs() → updateCompletedJobsCount() again. A re-entrant call
+        /// would iterate over a job list that is already being iterated, causing undefined
+        /// behaviour if the list is mutated. The flag makes the nested call a no-op.
+        bool m_updatingJobCount {false};
+
+        /**
+         * @brief showStartupQueueFailurePopup Display a popup notification for startup queue failure.
+         * Only shows the popup once per failure cycle.
+         */
+        void showStartupQueueFailurePopup();
+
+        /**
+         * @brief resetLatchedStartupErrorIfQueuesDisabled Clear the latched startup error state
+         * when startup queues are disabled in options, allowing recovery.
+         */
+        void resetLatchedStartupErrorIfQueuesDisabled();
 };
 }

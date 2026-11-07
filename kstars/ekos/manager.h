@@ -37,6 +37,11 @@ class Message;
 class Media;
 }
 
+namespace MCP
+{
+class Server;
+}
+
 class DriverInfo;
 class ProfileInfo;
 class KPageWidgetItem;
@@ -85,6 +90,8 @@ class Manager : public QDialog, public Ui::Manager
         Q_SCRIPTABLE Q_PROPERTY(Ekos::CommunicationStatus ekosStatus READ ekosStatus NOTIFY ekosStatusChanged)
         Q_SCRIPTABLE Q_PROPERTY(Ekos::CommunicationStatus settleStatus READ settleStatus NOTIFY settleStatusChanged)
         Q_SCRIPTABLE Q_PROPERTY(bool ekosLiveStatus READ ekosLiveStatus NOTIFY ekosLiveStatusChanged)
+        Q_SCRIPTABLE Q_PROPERTY(bool ekosLiveOnlineStatus READ ekosLiveOnlineStatus NOTIFY ekosLiveOnlineStatusChanged)
+        Q_SCRIPTABLE Q_PROPERTY(bool ekosLiveOfflineStatus READ ekosLiveOfflineStatus NOTIFY ekosLiveOfflineStatusChanged)
         Q_SCRIPTABLE Q_PROPERTY(Ekos::ExtensionState extensionStatus READ extensionStatus NOTIFY extensionStatusChanged)
         Q_SCRIPTABLE Q_PROPERTY(QStringList logText READ logText NOTIFY newLog)
 
@@ -102,6 +109,11 @@ class Manager : public QDialog, public Ui::Manager
         };
     public:
         static Manager *Instance();
+        /** @return true if the Ekos Manager exists, without creating it as Instance() would. */
+        static bool hasInstance()
+        {
+            return _Manager != nullptr;
+        }
         static void release();
 
         // No OP
@@ -112,8 +124,13 @@ class Manager : public QDialog, public Ui::Manager
         {
             ekosOptionsWidget = ops;
             opsEkos = opsEkosPtr;
+            updateMCPStatusLabel();
         }
         void addObjectToScheduler(SkyObject *object);
+
+        MCP::Server *mcpServer() const;
+        void ensureMCPServer();
+        void updateMCPStatusLabel();
 
         Scheduler *schedulerModule()
         {
@@ -148,6 +165,10 @@ class Manager : public QDialog, public Ui::Manager
         void createFilterManager(ISD::FilterWheel *device);
         bool getFilterManager(const QString &name, QSharedPointer<FilterManager> &fm);
         bool getFilterManager(QSharedPointer<FilterManager> &fm);
+        const QMap<QString, QSharedPointer<FilterManager>> &filterManagers() const
+        {
+            return m_FilterManagers;
+        }
 
         // Rotator Control
         void createRotatorController(ISD::Rotator *device);
@@ -167,32 +188,29 @@ class Manager : public QDialog, public Ui::Manager
         void activateModule(const QString &name, bool popup = false);
 
         /**
-         * @brief addProfile Add a new profile to the database.
-         * @param profileInfo Collection of profile parameters to include the following:
-         * 1. name: Profile name
-         * 2. auto_connect: True of False for Autoconnect?
-         * 3. Mode: "local" or "remote"
-         * 4. remote_host: Optional. remote host (default localhost)
-         * 5. remote_port: Optional. remote port (default 7624)
-         * 6. guiding: 0 for "Internal", 1 for "PHD2", or 2 for "LinGuider"
-         * 7. remote_guiding_host: Optional. remote host for guider application (default localhost)
-         * 8. remote_guide_port: Optional. remote port for guider application.
-         * 9. use_web_manager: True or False?
-         * 10. web_manager_port. Optional. INDI Web Manager port (default 8624)
-         * 12. primary_scope: ID of primary scope to use. This is the ID from OAL::Scope list in the database.
-         * 13. guide_scope: ID of guide scope to use. This is the ID from OAL::Scope list in the database.
-         * 14. mount: Mount driver label (default --).
-         * 15. ccd: CCD driver label (default --).
-         * 16. guider: Guider driver label (default --).
-         * 17. focuser: Focuser driver label (default --).
-         * 18. filter: Filter Wheel driver label (default --).
-         * 19. ao: Adaptive Optics driver label (default --).
-         * 20. dome: Dome driver label (default --).
-         * 21. Weather: Weather station driver label (default --).
-         * 22. aux1: aux1 driver label (default --).
-         * 23. aux2: aux2 driver label (default --).
-         * 24. aux3: aux3 driver label (default --).
-         * 25. aux4: aux4 driver label (default --).
+         * @brief addNamedProfile Add a new profile to the database.
+         * @param profileInfo Collection of profile parameters:
+         * - name: Profile name (required)
+         * - auto_connect: true or false for Auto-connect (default true)
+         * - port_selector: true or false for Port Selector (default false)
+         * - mode: "local" or "remote" (default "local")
+         * - remote_host: Remote host, only for remote mode (default "localhost")
+         * - remote_port: Remote port, only for remote mode (default "7624")
+         * - guiding: 0 for Internal, 1 for PHD2, 2 for LinGuider (default 0)
+         * - remote_guiding_host: External guider host (default "localhost")
+         * - remote_guiding_port: External guider port (default "4400")
+         * - use_web_manager: true or false for INDI Web Manager (default false)
+         * - web_manager_port: INDI Web Manager port (default 8624)
+         * - primary_scope: ID of primary scope from OAL::Scope database list
+         * - guide_scope: ID of guide scope from OAL::Scope database list
+         * - remote: Comma-separated list of remote drivers in "driver\@host:port" format
+         * - driver_source: Driver source, "system" or custom path (default "system")
+         * - drivers: Preferred format. Either:
+         *     * An array of driver labels: ["Telescope Simulator", "CCD Simulator", ...]
+         *     * An object keyed by device family: {"Telescopes": ["Telescope Simulator"], "CCDs": ["CCD Simulator"]}
+         *
+         * @note The legacy per-role keys (mount, ccd, guider, focuser, filter, ao, dome, weather, aux1..aux4)
+         *       are still accepted as a fallback but are deprecated. Use the "drivers" array instead.
          */
         void addNamedProfile(const QJsonObject &profileInfo);
 
@@ -233,6 +251,35 @@ class Manager : public QDialog, public Ui::Manager
          * @return List of device profiles
          */
         Q_SCRIPTABLE QStringList getProfiles();
+
+        /**
+         * DBUS interface function.
+         * @brief addProfile Add a new equipment profile from a JSON string.
+         * @param profileJSON JSON-encoded string with profile details. See addNamedProfile for the list of supported fields.
+         */
+        Q_SCRIPTABLE Q_NOREPLY void addProfile(const QString &profileJSON);
+
+        /**
+         * DBUS interface function.
+         * @brief editProfile Edit an existing equipment profile from a JSON string.
+         * @param profileJSON JSON-encoded string with profile details. Must include the "name" field to identify the profile.
+         */
+        Q_SCRIPTABLE Q_NOREPLY void editProfile(const QString &profileJSON);
+
+        /**
+         * DBUS interface function.
+         * @brief deleteProfile Delete an existing equipment profile by name.
+         * @param name Profile name. The "Simulators" profile and any currently running profile cannot be deleted.
+         */
+        Q_SCRIPTABLE Q_NOREPLY void deleteProfile(const QString &name);
+
+        /**
+         * DBUS interface function.
+         * @brief getProfile Get the details of a named equipment profile as a JSON string.
+         * @param name Profile name.
+         * @return JSON-encoded string of profile details, or an empty string if not found.
+         */
+        Q_SCRIPTABLE QString getProfile(const QString &name);
 
         /** @}*/
 
@@ -333,6 +380,20 @@ class Manager : public QDialog, public Ui::Manager
 
         /**
          * DBUS interface function.
+         * @return True if the ONLINE (ekoslive.com) server is connected, false otherwise.
+         * Unlike ekosLiveStatus(), this is not affected by the offline server state, so callers
+         * can distinguish which EkosLive server is actually down.
+         */
+        Q_SCRIPTABLE bool ekosLiveOnlineStatus();
+
+        /**
+         * DBUS interface function.
+         * @return True if the OFFLINE (local) EkosLive server is connected, false otherwise.
+         */
+        Q_SCRIPTABLE bool ekosLiveOfflineStatus();
+
+        /**
+         * DBUS interface function.
          * @return Settle status (0 EXTENSION_START_REQUESTED, 1 EXTENSION_STARTED, 2 EXTENSION_STOP_REQUESTED, 3 EXTENSION_STOPPED)
          */
         Q_SCRIPTABLE Ekos::ExtensionState extensionStatus()
@@ -361,16 +422,26 @@ class Manager : public QDialog, public Ui::Manager
         Q_SCRIPTABLE void setEkosLiveUser(const QString &username, const QString &password);
 
         /**
+         * @brief reloadEkosLiveCredentials Re-read device_secret / enrollment_token from disk and
+         * re-authenticate only the EkosLive servers that are currently disconnected.
+         * Call this after the StellarMate App writes a freshly-issued enrollment token so a running
+         * KStars picks it up immediately, without a restart and without dropping healthy connections.
+         */
+        Q_SCRIPTABLE void reloadEkosLiveCredentials();
+
+        /**
          * @brief acceptPortSelection Accept current port selection settings in the Selector Dialog
          */
         Q_SCRIPTABLE void acceptPortSelection();
 
-    signals:
+    Q_SIGNALS:
         // Have to use full Ekos::CommunicationStatus for DBus signal to work
         void ekosStatusChanged(Ekos::CommunicationStatus status);
         void indiStatusChanged(Ekos::CommunicationStatus status);
         void settleStatusChanged(Ekos::CommunicationStatus status);
         void ekosLiveStatusChanged(bool status);
+        void ekosLiveOnlineStatusChanged(bool status);
+        void ekosLiveOfflineStatusChanged(bool status);
         void extensionStatusChanged(bool = true);
 
         void newLog(const QString &text);
@@ -383,7 +454,7 @@ class Manager : public QDialog, public Ui::Manager
         void showEvent(QShowEvent *) override;
         void resizeEvent(QResizeEvent *) override;
 
-    public slots:
+    public Q_SLOTS:
 
         /**
          * DBUS interface function.
@@ -419,14 +490,14 @@ class Manager : public QDialog, public Ui::Manager
         void processNewProperty(INDI::Property);
         void processUpdateProperty(INDI::Property);
         void processDeleteProperty(INDI::Property);
-        void processMessage(int id);
+        void processMessage(const QString &message);
 
 
         void setDeviceReady();
 
         void restartDriver(const QString &deviceName);
 
-    private slots:
+    private Q_SLOTS:
 
         void changeAlwaysOnTop(Qt::ApplicationState state);
 
@@ -468,13 +539,26 @@ class Manager : public QDialog, public Ui::Manager
         void addLightBox(ISD::LightBox *device);
         void addGuider(ISD::Guider *device);
         void addGPS(ISD::GPS *device);
+        void addPAC(ISD::PAC *device);
 
         /**
-         * @brief syncGenericDevice Check if this device needs to be added to any Ekos module.
+         * @brief createModulesForDevice Inspect the device's interface flags and create any Ekos
+         *        modules that are needed.  Called exactly once per device (guarded by m_syncedDevices).
+         *        Does zero device-to-module binding — that is done by bindDeviceToModules().
          * @param device pointer to generic device.
          */
-        void syncGenericDevice(const QSharedPointer<ISD::GenericDevice> &device);
-        void createModules(const QSharedPointer<ISD::GenericDevice> &device);
+        void createModulesForDevice(const QSharedPointer<ISD::GenericDevice> &device);
+
+        /**
+         * @brief bindDeviceToModules Bind an already-connected device to every Ekos module that
+         *        currently exists and is interested in it (PAC → Align, Dome → Capture/Align/Observatory,
+         *        GPS → Mount, Weather → Observatory/Focus, camera cooler / focuser → Focus, etc.).
+         *        Safe to call any number of times — all setters are idempotent and all adders guard
+         *        against duplicates in the downstream module code.
+         *        Does zero module creation — that is done by createModulesForDevice().
+         * @param device pointer to generic device.
+         */
+        void bindDeviceToModules(const QSharedPointer<ISD::GenericDevice> &device);
 
         // Profiles
         void addProfile();
@@ -519,6 +603,13 @@ class Manager : public QDialog, public Ui::Manager
 
         void loadDrivers();
         void loadProfiles();
+        /**
+         * @brief syncProfilesFromWebManager Fetch all profiles from the INDI Web Manager and import
+         *        any that do not already exist in the local KStars database. Profiles that exist in
+         *        KStars (matched by name) are never overwritten — KStars takes precedence.
+         * @param pi The profile used to reach the Web Manager (provides host and port info).
+         */
+        void syncProfilesFromWebManager(const QSharedPointer<ProfileInfo> &pi);
         int addModuleTab(EkosModule module, QWidget *tab, const QIcon &icon);
 
         /**
@@ -526,6 +617,19 @@ class Manager : public QDialog, public Ui::Manager
          * @return True if all INDI devices are connected and ready.
          */
         bool isINDIReady();
+
+        /**
+         * @brief updateConnectionControls Derive the enabled state of the Connect/Disconnect buttons
+         *        and the extension controls from the actual connection state of the profile's devices.
+         *
+         * This is the single writer for those controls. It is idempotent, so it may be called from
+         * any point where either the Ekos status or a device's connection state may have changed,
+         * without the callers needing to know how many devices are still to arrive. In particular a
+         * remote INDI server may publish more devices than the profile lists drivers (a single driver
+         * binary can serve several devices), so the number of devices still expected is not a usable
+         * basis for the button states.
+         */
+        void updateConnectionControls();
 
         // Connect Signals/Slots of Ekos modules
         void connectModules();
@@ -565,6 +669,7 @@ class Manager : public QDialog, public Ui::Manager
         std::unique_ptr<Scheduler> schedulerProcess;
         std::unique_ptr<Observatory> observatoryProcess;
         std::unique_ptr<EkosLive::Client> ekosLiveClient;
+        std::unique_ptr<MCP::Server> m_MCPServer;
 
         bool m_LocalMode { true };
         bool m_isStarted { false };

@@ -16,6 +16,7 @@
 #include <cmath>
 #include <algorithm>
 #include <ekos_capture_debug.h>
+#include <qcontainerfwd.h>
 
 namespace
 {
@@ -64,7 +65,7 @@ QString PlaceholderPath::defaultFormat(bool useFilter, bool useExposure, bool us
     return tempFormat;
 }
 
-void PlaceholderPath::processJobInfo(SequenceJob *job)
+void PlaceholderPath::processJobInfo(SequenceJob *job, const QString &opticalTrain, const QString &cameraName)
 {
     QString jobTargetName = job->getCoreProperty(SequenceJob::SJ_TargetName).toString();
     auto frameType = getFrameType(job->getFrameType());
@@ -126,7 +127,7 @@ void PlaceholderPath::processJobInfo(SequenceJob *job)
 
     job->setCoreProperty(SequenceJob::SJ_FullPrefix, imagePrefix);
 
-    QString signature = generateSequenceFilename(*job, true, true, 1, ".fits", "", false, true);
+    QString signature = generateSequenceFilename(*job, true, true, 1, ".fits", "", false, true, opticalTrain, cameraName);
     job->setCoreProperty(SequenceJob::SJ_Signature, signature);
 }
 
@@ -197,13 +198,16 @@ QString PlaceholderPath::generateSequenceFilename(const SequenceJob &job,
         const QString &extension,
         const QString &filename,
         const bool glob,
-        const bool gettingSignature)
+        const bool gettingSignature,
+        const QString &opticalTrain,
+        const QString &cameraName)
 {
     QMap<PathProperty, QVariant> pathPropertyMap;
     setGenerateFilenameSettings(job, pathPropertyMap, local, gettingSignature);
 
     return generateFilenameInternal(pathPropertyMap, local, batch_mode, nextSequenceID, extension, filename, glob,
-                                    gettingSignature, job.isVideo());
+                                    gettingSignature, job.isVideo(),
+                                    opticalTrain, cameraName);
 }
 
 QString PlaceholderPath::generateOutputFilename(const bool local, const bool batch_mode, const int nextSequenceID,
@@ -289,7 +293,9 @@ QString PlaceholderPath::generateFilenameInternal(const QMap<PathProperty, QVari
         const QString &filename,
         const bool glob,
         const bool gettingSignature,
-        const bool isVideo) const
+        const bool isVideo,
+        const QString &opticalTrain,
+        const QString &cameraname) const
 {
     QString targetNameSanitized = KSUtils::sanitize(pathPropertyMap[PP_TARGETNAME].toString());
     int i = 0;
@@ -322,9 +328,9 @@ QString PlaceholderPath::generateFilenameInternal(const QMap<PathProperty, QVari
     QRegularExpressionMatch match;
     QRegularExpression
 #if defined(Q_OS_WIN)
-    re("(?<replace>\\%(?<name>(filename|f|Datetime|D|Type|T|exposure|e|exp|E|Filter|F|target|t|temperature|C|bin|B|gain|G|offset|O|iso|I|pierside|P|sequence|s))(?<level>\\d+)?)(?<sep>[_\\\\])?");
+    re("(?<replace>\\%(?<name>(filename|f|Datetime|D|Type|T|exposure|e|exp|E|Filter|F|target|t|temperature|C|bin|B|gain|G|offset|O|iso|I|pierside|P|sequence|s|cameraname|c|opticaltrain|o))(?<level>\\d+)?)(?<sep>[_\\\\])?");
 #else
-    re("(?<replace>\\%(?<name>(filename|f|Datetime|D|Type|T|exposure|e|exp|E|Filter|F|target|t|temperature|C|bin|B|gain|G|offset|O|iso|I|pierside|P|hostname|H|sequence|s))(?<level>\\d+)?)(?<sep>[_/])?");
+    re("(?<replace>\\%(?<name>(filename|f|Datetime|D|Type|T|exposure|e|exp|E|Filter|F|target|t|temperature|C|bin|B|gain|G|offset|O|iso|I|pierside|P|hostname|H|sequence|s|cameraname|c|opticaltrain|o))(?<level>\\d+)?)(?<sep>[_/])?");
 #endif
 
     while ((i = tempFormat.indexOf(re, i, &match)) != -1)
@@ -355,18 +361,32 @@ QString PlaceholderPath::generateFilenameInternal(const QMap<PathProperty, QVari
         else if ((match.captured("name") == "exposure") || (match.captured("name") == "e") ||
                  (match.captured("name") == "exp") || (match.captured("name") == "E"))
         {
-            double fractpart, intpart;
-            double exposure = pathPropertyMap[PP_EXPOSURE].toDouble();
-            fractpart = std::modf(exposure, &intpart);
-            if (fractpart == 0)
-                replacement = QString::number(exposure, 'd', 0);
-            else if (exposure >= 1e-3)
-                replacement = QString::number(exposure, 'f', 3);
+            // For FLAT frames with ADU-based calibration, exposure time changes dynamically
+            // to reach target ADU. When generating signatures for file matching, use a pattern
+            // instead of specific exposure value to match files with varying exposures.
+            if (gettingSignature && frameType == FRAME_FLAT)
+            {
+                // Use pattern that matches integers and decimals: e.g., "1", "0.056", "2.500"
+                replacement = "[\\d.]+";
+                // append _secs for placeholders "exposure" and "e"
+                if ((match.captured("name") == "exposure") || (match.captured("name") == "e"))
+                    replacement += "_secs";
+            }
             else
-                replacement = QString::number(exposure, 'f', 6);
-            // append _secs for placeholders "exposure" and "e"
-            if ((match.captured("name") == "exposure") || (match.captured("name") == "e"))
-                replacement += QString("_secs");
+            {
+                double fractpart, intpart;
+                double exposure = pathPropertyMap[PP_EXPOSURE].toDouble();
+                fractpart = std::modf(exposure, &intpart);
+                if (fractpart == 0)
+                    replacement = QString::number(exposure, 'd', 0);
+                else if (exposure >= 1e-3)
+                    replacement = QString::number(exposure, 'f', 3);
+                else
+                    replacement = QString::number(exposure, 'f', 6);
+                // append _secs for placeholders "exposure" and "e"
+                if ((match.captured("name") == "exposure") || (match.captured("name") == "e"))
+                    replacement += QString("_secs");
+            }
         }
         else if ((match.captured("name") == "Filter") || (match.captured("name") == "F"))
         {
@@ -387,8 +407,13 @@ QString PlaceholderPath::generateFilenameInternal(const QMap<PathProperty, QVari
         }
         else if (((match.captured("name") == "temperature") || (match.captured("name") == "C")))
         {
+            // The sensor temperature drifts between exposures of the same sequence (unless a
+            // target temperature is enforced), so when scanning for existing files to determine
+            // the next sequence ID, always match it as a wildcard rather than a specific value.
+            // Otherwise a temperature change mid-sequence would make the scan miss previously
+            // captured files and restart the sequence numbering from 1.
             replacement = generateReplacement(pathPropertyMap, PP_TEMPERATURE,
-                                              (glob || gettingSignature) && pathPropertyMap[PP_TEMPERATURE].isValid() == false);
+                                              glob || (gettingSignature && pathPropertyMap[PP_TEMPERATURE].isValid() == false));
         }
         else if (((match.captured("name") == "bin") || (match.captured("name") == "B")))
         {
@@ -452,6 +477,25 @@ QString PlaceholderPath::generateFilenameInternal(const QMap<PathProperty, QVari
                 replacement = isVideo ? "" : "XXX";
             }
         }
+        else if (((match.captured("name") == "cameraname") || (match.captured("name") == "c")))
+        {
+            QString replacement_raw = generateReplacement(pathPropertyMap, PP_CAMERANAME,
+                                      (glob || gettingSignature) && pathPropertyMap[PP_CAMERANAME].isValid() == false);
+            if (replacement_raw.isEmpty())
+                replacement_raw = cameraname;
+
+            replacement = KSUtils::sanitize(replacement_raw);
+        }
+        else if (((match.captured("name") == "opticaltrain") || (match.captured("name") == "o")))
+        {
+            QString replacement_raw = generateReplacement(pathPropertyMap, PP_OPTICALTRAIN,
+                                      (glob || gettingSignature) && pathPropertyMap[PP_OPTICALTRAIN].isValid() == false);
+
+            if (replacement_raw.isEmpty())
+                replacement_raw = opticalTrain;
+
+            replacement = KSUtils::sanitize(replacement_raw);
+        }
         else
             qWarning() << "Unknown replacement string: " << match.captured("replace");
 
@@ -486,9 +530,11 @@ void PlaceholderPath::setGenerateFilenameSettings(const SequenceJob &job, QMap<P
     setPathProperty(pathPropertyMap, PP_PIERSIDE, QVariant(job.getPierSide()));
     setPathProperty(pathPropertyMap, PP_ISO, job.getCoreProperty(SequenceJob::SJ_ISO));
     setPathProperty(pathPropertyMap, PP_HOSTNAME, QHostInfo::localHostName());
+    setPathProperty(pathPropertyMap, PP_CAMERANAME, job.getActiveCamera());
+    setPathProperty(pathPropertyMap, PP_OPTICALTRAIN, job.getOpticalTrain());
 
     // handle optional parameters
-    if (job.getCoreProperty(SequenceJob::SJ_EnforceTemperature).toBool())
+    if (job.getTargetTemperature() != Ekos::INVALID_VALUE)
         setPathProperty(pathPropertyMap, PP_TEMPERATURE, QVariant(job.getTargetTemperature()));
     else if (job.currentTemperature() != Ekos::INVALID_VALUE && !gettingSignature)
         setPathProperty(pathPropertyMap, PP_TEMPERATURE, QVariant(job.currentTemperature()));
@@ -592,7 +638,12 @@ int PlaceholderPath::getCompletedFiles(const SequenceJob &job)
 
 int PlaceholderPath::getCompletedFiles(const QString &path)
 {
-    int seqFileCount = 0;
+    QHash<QString, QStringList> localCache;
+    return getCompletedFiles(path, localCache);
+}
+
+int PlaceholderPath::getCompletedFiles(const QString &path, QHash<QString, QStringList> &dirCache)
+{
 #ifdef Q_OS_WIN
     // Splitting directory and baseName in QFileInfo does not distinguish regular expression backslash from directory separator on Windows.
     // So do not use QFileInfo for the code that separates directory and basename for Windows.
@@ -612,50 +663,58 @@ int PlaceholderPath::getCompletedFiles(const QString &path)
     {
         sig_file = path;
     }
-    // remove extension
-    index = sig_file.lastIndexOf('.');
-    if (0 <= index)
-    {
-        // found '.', then remove extension
-        sig_file = sig_file.left(index);
-    }
+    // Note: no extension to strip here - the signature is built without one (see
+    // generateFilenameInternal's gettingSignature branch). Stripping at the last '.'
+    // would wrongly truncate signatures for targets whose name contains a dot
+    // (e.g. "SNR_G108.2-0.6"), discarding everything after it - filter, camera, date, etc.
     qCDebug(KSTARS_EKOS_CAPTURE) << "Scheduler::PlaceholderPath path:" << path << " sig_dir:" << sig_dir << " sig_file:" <<
                                  sig_file;
 #else
     QFileInfo const path_info(path);
     QString const sig_dir(path_info.dir().path());
-    QString const sig_file(path_info.completeBaseName());
+    // Note: fileName(), not completeBaseName() - the signature is built without an
+    // extension (see generateFilenameInternal's gettingSignature branch), so there is
+    // nothing to strip. completeBaseName() would wrongly truncate at the last '.' in the
+    // filename, which can land inside the target name itself (e.g. "SNR_G108.2-0.6"),
+    // discarding everything after it - filter, camera, date, etc.
+    QString const sig_file(path_info.fileName());
 #endif
-    QRegularExpression re(sig_file);
-
-    QDirIterator it(sig_dir, QDir::Files);
 
     if (sig_dir.contains(PierSideStr))
     {
-        QString tempPath = sig_dir;
-        tempPath.replace(PierSideStr, "East");
-        QString newPath = tempPath + QDir::separator() + sig_file;
-        int count = getCompletedFiles(newPath);
-        tempPath = sig_dir;
-        tempPath.replace(PierSideStr, "West");
-        newPath = tempPath + QDir::separator() + sig_file;
-        count += getCompletedFiles(newPath);
-        tempPath = sig_dir;
-        tempPath.replace(PierSideStr, "Unknown");
-        newPath = tempPath + QDir::separator() + sig_file;
-        count += getCompletedFiles(newPath);
+        int count = 0;
+        for (const char *side :
+                { "East", "West", "Unknown"
+                })
+        {
+            QString tempPath = sig_dir;
+            tempPath.replace(PierSideStr, QLatin1String(side));
+            // Skip recursion into pier-side variants whose directory does not exist on disk;
+            // otherwise every load would scan three phantom subtrees per sequence job.
+            if (!QFileInfo::exists(tempPath))
+                continue;
+            count += getCompletedFiles(tempPath + QDir::separator() + sig_file, dirCache);
+        }
         return count;
     }
-    /* FIXME: this counts all files with prefix in the storage location, not just captures. DSS analysis files are counted in, for instance. */
-    while (it.hasNext())
-    {
-        QString const fileName = QFileInfo(it.next()).completeBaseName();
 
-        QRegularExpressionMatch match = re.match(fileName);
-        if (match.hasMatch())
+    // Avoid constructing a QDirIterator for a non-existent directory — on slow storage
+    // (SD card / network mount) that alone is a measurable cost when repeated per sequence job.
+    if (sig_dir.isEmpty() || !QFileInfo::exists(sig_dir))
+        return 0;
+
+    auto cacheIt = dirCache.find(sig_dir);
+    if (cacheIt == dirCache.end())
+        cacheIt = dirCache.insert(sig_dir, QDir(sig_dir).entryList(QDir::Files));
+
+    QRegularExpression re(sig_file);
+    int seqFileCount = 0;
+    /* FIXME: this counts all files with prefix in the storage location, not just captures. DSS analysis files are counted in, for instance. */
+    for (const QString &entry : cacheIt.value())
+    {
+        if (re.match(QFileInfo(entry).completeBaseName()).hasMatch())
             seqFileCount++;
     }
-
     return seqFileCount;
 }
 
@@ -678,6 +737,8 @@ PlaceholderPath::PathPropertyType PlaceholderPath::propertyType(PathProperty pro
         case PP_FILTER:
         case PP_PIERSIDE:
         case PP_HOSTNAME:
+        case PP_CAMERANAME:
+        case PP_OPTICALTRAIN:
             return PP_TYPE_STRING;
 
         case PP_DARKFLAT:

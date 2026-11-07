@@ -11,6 +11,7 @@
 #include "drivermanager.h"
 #include "auxiliary/kspaths.h"
 #include "auxiliary/ksmessagebox.h"
+#include "auxiliary/ksutils.h"
 #include "Options.h"
 #include "ksnotification.h"
 
@@ -34,6 +35,15 @@ ServerManager::ServerManager(const QString &inHost, int inPort) : host(inHost), 
 
 ServerManager::~ServerManager()
 {
+    // Ensure no QtConcurrent-dispatched call (e.g. startDriver/stopDriver) is mid-flight
+    // on m_ManagedDrivers/m_PendingDrivers before they get torn down below. This closes
+    // the race where a background task is already running when this object is deleted;
+    // it does not protect against a task that hasn't started running yet.
+    {
+        QMutexLocker driverLocker(&m_DriverMutex);
+        QMutexLocker pendingLocker(&m_PendingMutex);
+    }
+
     serverSocket.close();
     indiFIFO.close();
 
@@ -53,7 +63,11 @@ bool ServerManager::start()
 
     if (serverProcess.get() == nullptr)
     {
-        serverBuffer.open();
+        if (!serverBuffer.open())
+        {
+            qCCritical(KSTARS_INDI) << "Failed to open temporary server buffer:" << serverBuffer.errorString();
+            return false;
+        }
 
         serverProcess.reset(new QProcess(this));
 #ifdef Q_OS_MACOS
@@ -82,11 +96,11 @@ bool ServerManager::start()
 
     args << "-v" << "-p" << QString::number(port);
 
-    QString fifoFile = QString("/tmp/indififo%1").arg(QUuid::createUuid().toString().mid(1, 8));
+    QString fifoFile = QString("%1/indififo%2").arg(QDir::tempPath(), QUuid::createUuid().toString().mid(1, 8));
 
     if (mkfifo(fifoFile.toLatin1(), S_IRUSR | S_IWUSR) < 0)
     {
-        emit failed(i18n("Error making FIFO file %1: %2.", fifoFile, strerror(errno)));
+        Q_EMIT failed(i18n("Error making FIFO file %1: %2.", fifoFile, strerror(errno)));
         return false;
     }
 
@@ -95,7 +109,7 @@ bool ServerManager::start()
     if (!indiFIFO.open(QIODevice::ReadWrite | QIODevice::Text))
     {
         qCCritical(KSTARS_INDI) << "Unable to create INDI FIFO file: " << fifoFile;
-        emit failed(i18n("Unable to create INDI FIFO file %1", fifoFile));
+        Q_EMIT failed(i18n("Unable to create INDI FIFO file %1", fifoFile));
         return false;
     }
 
@@ -119,11 +133,11 @@ bool ServerManager::start()
     {
         connect(serverProcess.get(), &QProcess::errorOccurred, this, &ServerManager::processServerError);
         connect(serverProcess.get(), &QProcess::readyReadStandardError, this, &ServerManager::processStandardError);
-        emit started();
+        Q_EMIT started();
     }
     else
     {
-        emit failed(i18n("INDI server failed to start: %1", serverProcess->errorString()));
+        Q_EMIT failed(i18n("INDI server failed to start: %1", serverProcess->errorString()));
     }
 
     qCDebug(KSTARS_INDI) << "INDI Server Started? " << connected;
@@ -203,12 +217,12 @@ void ServerManager::startDriver(const QSharedPointer<DriverInfo> &driver)
                          &loop, &QEventLoop::quit);
         QObject::connect(&script, &QProcess::errorOccurred, &loop, &QEventLoop::quit);
         qCDebug(KSTARS_INDI) << driver->getUniqueLabel() << ": Executing pre-driver script" << PreScript;
-        script.start(PreScript, QStringList());
+        KSUtils::startProcess(script, PreScript);
         loop.exec();
 
         if (script.exitCode() != 0)
         {
-            emit driverFailed(driver, i18n("Pre driver startup script failed with exit code: %1", script.exitCode()));
+            Q_EMIT driverFailed(driver, i18n("Pre driver startup script failed with exit code: %1", script.exitCode()));
             return;
         }
     }
@@ -232,9 +246,9 @@ void ServerManager::startDriver(const QSharedPointer<DriverInfo> &driver)
         {
             if (QStandardPaths::findExecutable(driver->getExecutable(), paths).isEmpty())
             {
-                emit driverFailed(driver, i18n("Driver %1 was not found on the system. Please make sure the package that "
-                                               "provides the '%1' binary is installed.",
-                                               driver->getExecutable()));
+                Q_EMIT driverFailed(driver, i18n("Driver %1 was not found on the system. Please make sure the package that "
+                                                 "provides the '%1' binary is installed.",
+                                                 driver->getExecutable()));
                 return;
             }
         }
@@ -259,7 +273,7 @@ void ServerManager::startDriver(const QSharedPointer<DriverInfo> &driver)
     // Sleep for PostDelay seconds if required.
     if (PostDelay > 0)
     {
-        emit scriptDriverStarted(driver);
+        Q_EMIT scriptDriverStarted(driver);
         qCDebug(KSTARS_INDI) << driver->getUniqueLabel() << ": Executing post-driver delay for" << PreDelay << "second(s)";
         std::this_thread::sleep_for(std::chrono::seconds(PostDelay));
     }
@@ -274,12 +288,12 @@ void ServerManager::startDriver(const QSharedPointer<DriverInfo> &driver)
                          &loop, &QEventLoop::quit);
         QObject::connect(&script, &QProcess::errorOccurred, &loop, &QEventLoop::quit);
         qCDebug(KSTARS_INDI) << driver->getUniqueLabel() << ": Executing post-driver script" << PreScript;
-        script.start(PostScript, QStringList());
+        KSUtils::startProcess(script, PostScript);
         loop.exec();
 
         if (script.exitCode() != 0)
         {
-            emit driverFailed(driver, i18n("Post driver startup script failed with exit code: %1", script.exitCode()));
+            Q_EMIT driverFailed(driver, i18n("Post driver startup script failed with exit code: %1", script.exitCode()));
             return;
         }
     }
@@ -292,7 +306,7 @@ void ServerManager::startDriver(const QSharedPointer<DriverInfo> &driver)
             return driver == oneDriver;
         }), m_PendingDrivers.end());
     }
-    emit driverStarted(driver);
+    Q_EMIT driverStarted(driver);
 }
 
 void ServerManager::stopDriver(const QSharedPointer<DriverInfo> &driver)
@@ -311,12 +325,12 @@ void ServerManager::stopDriver(const QSharedPointer<DriverInfo> &driver)
                          &loop, &QEventLoop::quit);
         QObject::connect(&script, &QProcess::errorOccurred, &loop, &QEventLoop::quit);
         qCDebug(KSTARS_INDI) << driver->getUniqueLabel() << ": Executing pre-shutdown driver script" << StoppingScript;
-        script.start(StoppingScript, QStringList());
+        KSUtils::startProcess(script, StoppingScript);
         loop.exec();
 
         if (script.exitCode() != 0)
         {
-            emit driverFailed(driver, i18n("Pre driver shutdown script failed with exit code: %1", script.exitCode()));
+            Q_EMIT driverFailed(driver, i18n("Pre driver shutdown script failed with exit code: %1", script.exitCode()));
             return;
         }
     }
@@ -326,7 +340,8 @@ void ServerManager::stopDriver(const QSharedPointer<DriverInfo> &driver)
     // Sleep for StoppingDelay seconds if required.
     if (StoppingDelay > 0)
     {
-        qCDebug(KSTARS_INDI) << driver->getUniqueLabel() << ": Executing pre-driver shutdown delay for" << StoppingDelay << "second(s)";
+        qCDebug(KSTARS_INDI) << driver->getUniqueLabel() << ": Executing pre-driver shutdown delay for" << StoppingDelay <<
+                                                            "second(s)";
         std::this_thread::sleep_for(std::chrono::seconds(StoppingDelay));
     }
 
@@ -345,7 +360,14 @@ void ServerManager::stopDriver(const QSharedPointer<DriverInfo> &driver)
         QMutexLocker locker(&m_DriverMutex);
         m_ManagedDrivers.erase(std::remove_if(m_ManagedDrivers.begin(), m_ManagedDrivers.end(), [exec](const auto & driver)
         {
-            return driver->getExecutable() == exec;
+            if( !driver )
+            {
+                return true;
+            }
+            else
+            {
+                return driver->getExecutable() == exec;
+            }
         }));
     }
 
@@ -354,13 +376,14 @@ void ServerManager::stopDriver(const QSharedPointer<DriverInfo> &driver)
     // Sleep for StoppedDelay seconds if required.
     if (StoppedDelay > 0)
     {
-        emit scriptDriverStarted(driver);
-        qCDebug(KSTARS_INDI) << driver->getUniqueLabel() << ": Executing post-driver shutdown delay for" << StoppedDelay << "second(s)";
+        Q_EMIT scriptDriverStarted(driver);
+        qCDebug(KSTARS_INDI) << driver->getUniqueLabel() << ": Executing post-driver shutdown delay for" << StoppedDelay <<
+                                                            "second(s)";
         std::this_thread::sleep_for(std::chrono::seconds(StoppedDelay));
     }
 
     // Post Startdown Script?
-    auto StoppedScript = startupShutdownRule["Stoppedcript"].toString();
+    auto StoppedScript = startupShutdownRule["StoppedScript"].toString();
     if (!StoppedScript.isEmpty())
     {
         QProcess script;
@@ -369,16 +392,16 @@ void ServerManager::stopDriver(const QSharedPointer<DriverInfo> &driver)
                          &loop, &QEventLoop::quit);
         QObject::connect(&script, &QProcess::errorOccurred, &loop, &QEventLoop::quit);
         qCDebug(KSTARS_INDI) << driver->getUniqueLabel() << ": Executing post-driver shutdown script" << StoppedScript;
-        script.start(StoppedScript, QStringList());
+        KSUtils::startProcess(script, StoppedScript);
         loop.exec();
 
         if (script.exitCode() != 0)
         {
-            emit driverFailed(driver, i18n("Post driver shutdown script failed with exit code: %1", script.exitCode()));
+            Q_EMIT driverFailed(driver, i18n("Post driver shutdown script failed with exit code: %1", script.exitCode()));
             return;
         }
     }
-    emit driverStopped(driver);
+    Q_EMIT driverStopped(driver);
 }
 
 
@@ -411,7 +434,14 @@ bool ServerManager::restartDriver(const QSharedPointer<DriverInfo> &driver)
             QMutexLocker locker(&m_DriverMutex);
             m_ManagedDrivers.erase(std::remove_if(m_ManagedDrivers.begin(), m_ManagedDrivers.end(), [exec](const auto & driver)
             {
-                return driver->getExecutable() == exec;
+                if( !driver )
+                {
+                    return true;
+                }
+                else
+                {
+                    return driver->getExecutable() == exec;
+                }
             }));
         }
     }
@@ -480,7 +510,7 @@ bool ServerManager::restartDriver(const QSharedPointer<DriverInfo> &driver)
         }
     });
 
-    emit driverRestarted(driver);
+    Q_EMIT driverRestarted(driver);
     return true;
 }
 
@@ -511,15 +541,15 @@ void ServerManager::stop()
 
     indiFIFO.close();
     QFile::remove(indiFIFO.fileName());
-    emit stopped();
+    Q_EMIT stopped();
 
 }
 
 void ServerManager::processServerError(QProcess::ProcessError err)
 {
     Q_UNUSED(err)
-    emit terminated(i18n("Connection to INDI server %1:%2 terminated: %3.",
-                         getHost(), getPort(), serverProcess.get()->errorString()));
+    Q_EMIT terminated(i18n("Connection to INDI server %1:%2 terminated: %3.",
+                           getHost(), getPort(), serverProcess.get()->errorString()));
 }
 
 void ServerManager::processStandardError()
@@ -534,7 +564,7 @@ void ServerManager::processStandardError()
         qCDebug(KSTARS_INDI) << "INDI Server: " << msg;
 
     serverBuffer.write(stderr.toLatin1());
-    emit newServerLog();
+    Q_EMIT newServerLog();
 
     //if (driverCrashed == false && (stderr.contains("stdin EOF") || stderr.contains("stderr EOF")))
     QRegularExpression re("Driver (.*): Terminated after #0 restarts");
@@ -591,7 +621,11 @@ QString ServerManager::getLogBuffer()
     serverBuffer.flush();
     serverBuffer.close();
 
-    serverBuffer.open();
+    if (!serverBuffer.open())
+    {
+        qCWarning(KSTARS_INDI) << "Failed to reopen server buffer for reading:" << serverBuffer.errorString();
+        return QString();
+    }
     return serverBuffer.readAll();
 }
 

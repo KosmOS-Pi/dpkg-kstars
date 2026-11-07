@@ -5,6 +5,7 @@
 */
 
 #include <QtConcurrent>
+#include <QThreadPool>
 
 #include "fitsstack.h"
 #include "fitsdata.h"
@@ -13,6 +14,8 @@
 #include "ekos/auxiliary/solverutils.h"
 #include "kstars.h"
 #include "../auxiliary/robuststatistics.h"
+#include "pipeline/denoiseoperation.h"
+#include "pipeline/stackmemoryestimator.h"
 
 #include <wcshdr.h>
 #include <fitsio.h>
@@ -54,7 +57,7 @@
  * - Stack management: setupRunningStack(), updateRunningStack(), tidyUpInitialStack()
  */
 
-FITSStack::FITSStack(FITSData *parent, LiveStackChannel channel, LiveStackData params)
+FITSStack::FITSStack(FITSData *parent, StackChannel channel, StackData params)
     : QObject(parent)
 {
     m_Data = parent;
@@ -100,6 +103,7 @@ void FITSStack::setupNextSub(const LiveStackFile &sub)
     imageData.image = cv::Mat();
     imageData.status = PLATESOLVE_IN_PROGRESS;
     imageData.isCalibrated = false;
+    imageData.isCorrected = false;
     imageData.isAligned = false;
     imageData.wcsprm = nullptr;
     imageData.hfr = -1;
@@ -142,9 +146,13 @@ bool FITSStack::addSub(void * imageBuffer, const int cvType, const int width, co
         }
         else
         {
-            // Mono so we can just load up the image
+            // Mono so we can just load up the image. clone() is required: this Mat
+            // would otherwise just be a header wrapping the caller's imageBuffer, which
+            // is a single reused/short-lived buffer (FITSData::m_StackImageBuffer) that
+            // gets overwritten by the next sub's load — every previously-added sub would
+            // silently end up aliasing whatever was loaded last by the time stack() runs.
             size_t rowLen = width * bytesPerPixel * channels;
-            image = cv::Mat(height, width, cvType, imageBuffer, rowLen);
+            image = cv::Mat(height, width, cvType, imageBuffer, rowLen).clone();
         }
         if (image.empty())
         {
@@ -160,6 +168,33 @@ bool FITSStack::addSub(void * imageBuffer, const int cvType, const int width, co
         // Check the image is the correct shape
         if (!checkSub(newImage.cols, newImage.rows, bytesPerPixel, channels))
             return false;
+
+        if (m_StackData.rejectTrailedSubs)
+        {
+            // Downsample (box-filter average) before the elongation check. Debayer
+            // interpolation leaves pixel-scale directional artifacts on every star
+            // regardless of tracking quality, which raises the "round star" baseline
+            // enough to bury real trailing; averaging 2x2 blocks smooths that out while
+            // preserving the multi-pixel-scale shape a genuine trail has.
+            cv::Mat trailCheckImage;
+            cv::resize(newImage, trailCheckImage, cv::Size(), 0.5, 0.5, cv::INTER_AREA);
+            QElapsedTimer trailTimer;
+            trailTimer.start();
+            double medianElongation = -1.0;
+            int numSources = 0;
+            const bool trailOk = FITSData::detectStarTrailing(trailCheckImage, medianElongation, numSources);
+            qCDebug(KSTARS_FITS) << QString("Star trailing check: ok=%1 elongation=%2 sources=%3 (%4 ms)")
+                                 .arg(trailOk).arg(medianElongation).arg(numSources).arg(trailTimer.elapsed());
+            if (trailOk &&
+                    medianElongation > m_StackData.maxStarElongation)
+            {
+                qCDebug(KSTARS_FITS) << QString("Sub rejected: median star elongation %1 (from %2 sources) exceeds "
+                                                "threshold %3 - likely trailing/tracking error")
+                                     .arg(medianElongation).arg(numSources).arg(m_StackData.maxStarElongation);
+                m_StackImageData.last().status = TRAILING_REJECTED;
+                return false;
+            }
+        }
 
         snr = m_StackData.calcSNR ? FITSData::calcStackSNR(newImage) : 0.0;
         m_MaxSubSNR = std::max(m_MaxSubSNR, snr);
@@ -225,9 +260,13 @@ void FITSStack::addMaster(const bool dark, void * imageBuffer, const int width, 
         }
         else
         {
-            // Mono so we can just load up the image
+            // Mono so we can just load up the image. clone() is required: this Mat
+            // would otherwise just be a header wrapping the caller's imageBuffer, which
+            // is a single reused/short-lived buffer (FITSData::m_StackImageBuffer) that
+            // gets overwritten by the next sub's load — every previously-added sub would
+            // silently end up aliasing whatever was loaded last by the time stack() runs.
             size_t rowLen = width * bytesPerPixel * channels;
-            image = cv::Mat(height, width, cvType, imageBuffer, rowLen);
+            image = cv::Mat(height, width, cvType, imageBuffer, rowLen).clone();
         }
         if (image.empty())
         {
@@ -272,11 +311,11 @@ void FITSStack::addMaster(const bool dark, void * imageBuffer, const int width, 
                 values.assign((float*)channels[c].data, (float*)channels[c].data + channels[c].total());
 
                 float median = Mathematics::RobustStatistics::ComputeLocation(
-                                                Mathematics::RobustStatistics::LOCATION_MEDIAN, values);
+                                   Mathematics::RobustStatistics::LOCATION_MEDIAN, values);
 
                 if (median <= 0.0f)
                     qCDebug(KSTARS_FITS) << QString("%1 Unable to calculate median of Master flat channel %2")
-                                                .arg(__FUNCTION__).arg(c);
+                                         .arg(__FUNCTION__).arg(c);
                 else
                 {
                     channels[c] /= median;
@@ -307,7 +346,7 @@ bool FITSStack::convertMat(const cv::Mat &input, cv::Mat &output)
         // Convert the Mat to float type for upcoming calcs. This is our standard internal processing type
         input.convertTo(output, CV_MAKETYPE(CV_32F, input.channels()));
 
-        if (m_StackData.downscale != LiveStackDownscale::NONE)
+        if (m_StackData.downscale != StackDownscale::NONE)
         {
             // Downscale image (if required). Less data = faster...
             double downscaleFactor = getDownscaleFactor();
@@ -331,11 +370,11 @@ bool FITSStack::convertMat(const cv::Mat &input, cv::Mat &output)
 double FITSStack::getDownscaleFactor()
 {
     double factor = 1.0;
-    if (m_StackData.downscale == LiveStackDownscale::X2)
+    if (m_StackData.downscale == StackDownscale::X2)
         factor = 2.0;
-    else if (m_StackData.downscale == LiveStackDownscale::X3)
+    else if (m_StackData.downscale == StackDownscale::X3)
         factor = 3.0;
-    else if (m_StackData.downscale == LiveStackDownscale::X4)
+    else if (m_StackData.downscale == StackDownscale::X4)
         factor = 4.0;
     return factor;
 }
@@ -400,7 +439,8 @@ bool FITSStack::checkSub(const int width, const int height, const int bytesPerPi
 }
 
 // Update plate solving status
-bool FITSStack::solverDone(const wcsprm * wcsHandle, const bool timedOut, const bool success, const double hfr, const int numStars)
+bool FITSStack::solverDone(const wcsprm * wcsHandle, const bool timedOut, const bool success, const double hfr,
+                           const int numStars)
 {
     if (m_StackImageData.size() <= 0)
     {
@@ -449,12 +489,62 @@ void FITSStack::addSubStatus(const bool ok)
         return;
     }
 
-    (ok) ? m_StackImageData.last().status = OK : m_StackImageData.last().status = PLATESOLVE_FAILED;
+    if (ok)
+        m_StackImageData.last().status = OK;
+    // Don't clobber a more specific failure addSub() may have already recorded
+    // (e.g. TRAILING_REJECTED) with the generic PLATESOLVE_FAILED bucket.
+    else if (m_StackImageData.last().status == PLATESOLVE_IN_PROGRESS)
+        m_StackImageData.last().status = PLATESOLVE_FAILED;
+}
+
+namespace
+{
+// stack()/stackn() are themselves dispatched via QtConcurrent::run() (see
+// FITSData::nextStackAction()), so they already occupy one QThreadPool::globalInstance()
+// worker thread each — and both go on to make nested, blocking QtConcurrent calls of
+// their own (stackSubs()'s blockingMap() pixel-chunk combine, postProcessImage()'s
+// gradientCorrection()/deconvolution/ImageMM helpers), which need free worker threads to
+// actually run and block the calling thread until they do. With more than one channel
+// stacking concurrently (Mode A's "channels" — e.g. Ha + OIII stacked in the same
+// postprocess_stack call), each channel's outer stack()/stackn() call ties up one pool
+// thread for its entire duration; once the number of concurrently active channels (plus
+// whatever else is using the same global pool) reaches
+// QThreadPool::globalInstance()->maxThreadCount() — a real risk on a CPU-constrained
+// controller with few cores — every pool thread ends up blocked waiting on nested work
+// with none left to run it: a genuine deadlock, not just slowness, matching a report of
+// a channel's stack stalling partway through with no further progress ever.
+//
+// The fix is Qt's documented pattern for this "task inside a task" shape (the same one
+// QFutureInterfaceBase itself uses via its ThreadPoolThreadReleaser): while this thread
+// is blocked on nested work it must *give up* its pool slot, so the pool is free to start
+// a replacement worker for that nested work — releaseThread() on entry, reserveThread()
+// on exit. Doing it the other way round (reserving the slot while blocked) does the
+// opposite: it makes QThreadPoolPrivate::activeThreadCount() count the still-busy outer
+// thread twice, reaching areAllThreadsActive() sooner and refusing the very nested work
+// this thread is waiting for.
+//
+// Precondition: constructed on a worker thread of that pool. All three call sites are
+// dispatched with QtConcurrent::run() (FITSData::nextStackAction() and
+// FITSData::redoPostProcessStack()), so this always holds; calling it from a thread that
+// is not a pool worker would instead hand the pool a slot it never took.
+class ThreadPoolSlotRelinquisher
+{
+    public:
+        ThreadPoolSlotRelinquisher()
+        {
+            QThreadPool::globalInstance()->releaseThread();
+        }
+        ~ThreadPoolSlotRelinquisher()
+        {
+            QThreadPool::globalInstance()->reserveThread();
+        }
+};
 }
 
 // Perform the initial stack
 bool FITSStack::stack()
 {
+    ThreadPoolSlotRelinquisher threadPoolSlot;
     try
     {
         QElapsedTimer timer;
@@ -470,8 +560,8 @@ bool FITSStack::stack()
             // Signal the Wait Stack stage complete (waiting for enough subs to stack) to Stack Monitor
             QVector<LiveStackFile> subs { m_StackImageData[i].sub };
             QVector<LiveStackStageInfo> infos { LiveStackStageInfo::fromNow(-1, LSStage::WaitStack,
-                                                                            LSStatus::LSStatusOK) };
-            emit updateStackMon(subs, infos);
+                                                LSStatus::LSStatusOK) };
+            Q_EMIT updateStackMon(subs, infos);
 
             // Calibrate sub
             if (!m_StackImageData[i].isCalibrated)
@@ -485,7 +575,19 @@ bool FITSStack::stack()
                 }
             }
 
-            if (m_StackData.alignMethod == LiveStackAlignMethod::NONE || m_AlignMasterWCS.isNull())
+            // Correct sub (remove hot/cold pixels)
+            if (!m_StackImageData[i].isCorrected)
+            {
+                if (correctSub(m_StackImageData[i].sub, m_StackImageData[i].image))
+                    m_StackImageData[i].isCorrected = true;
+                else
+                {
+                    m_StackImageData[i].status = CORRECTION_FAILED;
+                    continue;
+                }
+            }
+
+            if (m_StackData.alignMethod == StackAlignMethod::NONE || m_AlignMasterWCS.isNull())
                 // No alignment needed (or not setup) so skip this stage
                 m_StackImageData[i].isAligned = true;
             else if (!m_StackImageData[i].isAligned)
@@ -497,8 +599,9 @@ bool FITSStack::stack()
                     m_StackImageData[i].status = ALIGNMENT_FAILED;
                 else
                 {
+                    // Use LINEAR interpolation. LANCZOS4 theoretically should be better but gives edge artifacts
                     cv::warpPerspective(m_StackImageData[i].image, warpedImage, warp,
-                                        m_StackImageData[i].image.size(), cv::INTER_LANCZOS4);
+                                        m_StackImageData[i].image.size(), cv::INTER_LINEAR);
                     m_StackImageData[i].image = warpedImage;
                     m_StackImageData[i].isAligned = true;
                 }
@@ -513,20 +616,28 @@ bool FITSStack::stack()
                 QVector<LiveStackStageInfo> infos { LiveStackStageInfo::fromNow(-1, LSStage::Aligned,
                                                     ok ? LSStatus::LSStatusOK : LSStatus::LSStatusError, extraData) };
                 QVector<LiveStackFile> subs { m_StackImageData[i].sub };
-                emit updateStackMon(subs, infos);
+                Q_EMIT updateStackMon(subs, infos);
             }
         }
         // Stack the aligned subs
         float totalWeight = 0.0;
-        stackSubs(true, totalWeight, m_StackedImage32F);
+        cv::Mat hitMap;
+        stackSubs(true, totalWeight, hitMap, m_StackedImage32F);
 
-        if (m_StackData.numInMem <= m_StackImageData.size())
+        // A live stack waits for a full numInMem of good subs. A batch has a fixed set of
+        // files, so a rejected sub shouldn't make it hold every sub of the next batch as
+        // well — enough good subs for sigma bounds completes the initial stack.
+        int initialStackSize = m_StackData.numInMem;
+        if (m_StackData.batchMode)
+            initialStackSize = std::min(initialStackSize,
+                                        StackMemoryEstimator::minFirstBatch(m_StackData.stackingMethod, m_StackData.numInMem));
+        if (m_StackImageData.size() > 0 && initialStackSize <= m_StackImageData.size())
         {
             // We've completed the initial stack so perform post processing such as sharpening / denoising
             cv::Mat finalImage = postProcessImage(m_StackedImage32F);
             finalImage.copyTo(m_StackedImageFinal);
             // Move to incremental stacking as new subs arrive
-            setupRunningStack(m_StackImageData.size(), totalWeight);
+            setupRunningStack(m_StackImageData.size(), totalWeight, hitMap);
         }
         else
             // Still more subs to stack so skip post-processing which is time consuming
@@ -546,6 +657,7 @@ bool FITSStack::stack()
 // Add 'n' new images to pre-existing stack
 bool FITSStack::stackn()
 {
+    ThreadPoolSlotRelinquisher threadPoolSlot;
     try
     {
         QElapsedTimer timer;
@@ -561,8 +673,8 @@ bool FITSStack::stackn()
             // Signal the Wait Stack stage complete (waiting for enough subs to stack) to Stack Monitor
             QVector<LiveStackFile> subs { m_StackImageData[i].sub };
             QVector<LiveStackStageInfo> infos { LiveStackStageInfo::fromNow(-1, LSStage::WaitStack,
-                                                                            LSStatus::LSStatusOK) };
-            emit updateStackMon(subs, infos);
+                                                LSStatus::LSStatusOK) };
+            Q_EMIT updateStackMon(subs, infos);
 
             // Calibrate sub
             if (!m_StackImageData[i].isCalibrated)
@@ -576,9 +688,21 @@ bool FITSStack::stackn()
                 }
             }
 
+            // Remove hot/cold pixels. Don't fail the sub if this step fails
+            if (!m_StackImageData[i].isCorrected)
+            {
+                if (correctSub(m_StackImageData[i].sub, m_StackImageData[i].image))
+                    m_StackImageData[i].isCorrected = true;
+                else
+                {
+                    m_StackImageData[i].status = CORRECTION_FAILED;
+                    continue;
+                }
+            }
+
             // Alignment stage
             cv::Mat warp, warpedImage;
-            if (m_StackData.alignMethod == LiveStackAlignMethod::NONE)
+            if (m_StackData.alignMethod == StackAlignMethod::NONE)
                 // No alignment needed so skip this stage
                 m_StackImageData[i].isAligned = true;
             else
@@ -588,8 +712,9 @@ bool FITSStack::stackn()
                     m_StackImageData[i].status = ALIGNMENT_FAILED;
                 else
                 {
+                    // Use LINEAR interpolation. LANCZOS4 theoretically should be better but gives edge artifacts
                     cv::warpPerspective(m_StackImageData[i].image, warpedImage, warp,
-                                        m_StackImageData[i].image.size(), cv::INTER_LANCZOS4);
+                                        m_StackImageData[i].image.size(), cv::INTER_LINEAR);
                     m_StackImageData[i].image = warpedImage;
                     m_StackImageData[i].isAligned = true;
                 }
@@ -604,12 +729,13 @@ bool FITSStack::stackn()
                 QVector<LiveStackStageInfo> infos { LiveStackStageInfo::fromNow(-1, LSStage::Aligned,
                                                     ok ? LSStatus::LSStatusOK : LSStatus::LSStatusError, extraData) };
                 QVector<LiveStackFile> subs { m_StackImageData[i].sub };
-                emit updateStackMon(subs, infos);
+                Q_EMIT updateStackMon(subs, infos);
             }
         }
         // Stack the aligned subs
         float totalWeight = m_RunningStackImageData.totalWeight;
-        if (stackSubs(false, totalWeight, m_StackedImage32F))
+        cv::Mat hitMap = m_RunningStackImageData.hitMap;
+        if (stackSubs(false, totalWeight, hitMap, m_StackedImage32F))
         {
             // Perform any post stacking processing such as sharpening / denoising
             cv::Mat finalImage = postProcessImage(m_StackedImage32F);
@@ -617,7 +743,7 @@ bool FITSStack::stackn()
             finalImage.copyTo(m_StackedImageFinal);
         }
 
-        updateRunningStack(m_StackImageData.size(), totalWeight);
+        updateRunningStack(m_StackImageData.size(), totalWeight, hitMap);
         qCDebug(KSTARS_FITS) << QString("Stacked %1 subs in %2 ms").arg(numSubs).arg(timer.elapsed());
     }
     catch (const cv::Exception &ex)
@@ -634,61 +760,126 @@ bool FITSStack::calcWarpMatrix(struct wcsprm * wcs1, struct wcsprm * wcs2, cv::M
 {
     try
     {
-        double X = m_Width - 1.0;
-        double Y = m_Height - 1.0;
+        std::vector<cv::Point2d> points1, points2;
+        int gridSize = 5;
 
-        // Define corners and centre of image 1 in pixels
-        std::vector<cv::Point2d> corners1;
-        corners1.push_back(cv::Point2d(0.0, 0.0));
-        corners1.push_back(cv::Point2d(X, 0.0));
-        corners1.push_back(cv::Point2d(X, Y));
-        corners1.push_back(cv::Point2d(0.0, Y));
-        corners1.push_back(cv::Point2d(X / 2.0, Y / 2.0));
-
-        // Convert pix points to world coordinates of image 1
-        double imgcrd[2], phi, theta, world[2], pixcrd[2];
-        int status, stat[2];
-        std::vector<cv::Point2d> worldCoords1;
-        for (unsigned int i = 0; i < corners1.size(); i++)
+        for (int i = 0; i < gridSize; i++)
         {
-            pixcrd[0] = corners1[i].x;
-            pixcrd[1] = corners1[i].y;
-            if ((status = wcsp2s(wcs1, 1, 2, pixcrd, imgcrd, &phi, &theta, world, stat)) != 0)
-                qCDebug(KSTARS_FITS) << QString("WCS wcsp2s error %1: %2").arg(status).arg(wcs_errmsg[status]);
-            worldCoords1.push_back(cv::Point2d(world[0], world[1]));
+            for (int j = 0; j < gridSize; j++)
+            {
+                // Calculate pixel coordinates (0-based)
+                double px = (double)i * (m_Width - 1.0) / (gridSize - 1);
+                double py = (double)j * (m_Height - 1.0) / (gridSize - 1);
+
+                double imgcrd[2], phi, theta, world[2], pixcrd[2];
+                int status, stat[2];
+
+                // Pixel (Ref) -> World
+                double pix1_fits[2] = { px + 1.0, py + 1.0 };
+                status = wcsp2s(wcs1, 1, 2, pix1_fits, imgcrd, &phi, &theta, world, stat);
+                if (status != 0)
+                {
+                    qCDebug(KSTARS_FITS) << QString("WCS wcsp2s error %1: %2").arg(status).arg(wcs_errmsg[status]);
+                    continue;
+                }
+
+                // World -> Pixel (Sub)
+                status = wcss2p(wcs2, 1, 2, world, &phi, &theta, imgcrd, pixcrd, stat);
+                if (status != 0)
+                {
+                    qCDebug(KSTARS_FITS) << QString("WCS wcss2p error %1: %2").arg(status).arg(wcs_errmsg[status]);
+                    continue;
+                }
+
+                points1.push_back(cv::Point2d(px, py));
+                points2.push_back(cv::Point2d(pixcrd[0] - 1.0, pixcrd[1] - 1.0));
+            }
         }
 
-        // Convert world coordinates to pixel coordinates in image 2
-        std::vector<cv::Point2d> corners2;
-        for (unsigned int i = 0; i < worldCoords1.size(); i++)
+        unsigned int minPoints = (gridSize * gridSize / 2) + 1;
+        if (points1.size() < minPoints)
         {
-            world[0] = worldCoords1[i].x;
-            world[1] = worldCoords1[i].y;
-            if ((status = wcss2p(wcs2, 1, 2, world, &phi, &theta, imgcrd, pixcrd, stat)) != 0)
-                qCDebug(KSTARS_FITS) << QString("WCS wcss2p error %1: %2").arg(status).arg(wcs_errmsg[status]);
-            corners2.push_back(cv::Point2d(pixcrd[0], pixcrd[1]));
+            qCDebug(KSTARS_FITS) << QString("Not enough datapoints [%1] to align image").arg(points1.size());
+            return false;
         }
 
-        // Compute the homography matrix using OpenCV to go from image 2 to image 1 (reference)
-        warp = cv::findHomography(corners2, corners1, 0);
-        if (warp.empty())
+        // Use estimateAffinePartial2D for a rigid (Rotation + Translation) transform
+        // This is much more stable for Alt-Az stacking than Homography.
+        cv::Mat inliers;
+        cv::Mat affine = cv::estimateAffinePartial2D(points2, points1, inliers, cv::RANSAC, 1.0);
+        if (affine.empty())
         {
-            qCDebug(KSTARS_FITS) << QString("openCV findHomography warp matrix empty");
+            qCDebug(KSTARS_FITS) << "openCV estimateAffinePartial2D matrix empty";
+            return false;
+        }
+
+        double inlierRatio = (double)cv::countNonZero(inliers) / points1.size();
+        if (inlierRatio < 0.8)
+        {
+            qCDebug(KSTARS_FITS) << "openCV estimateAffinePartial2D points do not form a consistent rigid body.";
+            return false;
+        }
+
+        // Reject an implausibly large true frame-center displacement — a wrong-target
+        // sub, or two subs that genuinely don't overlap. Neither check above catches
+        // this: a translation shifts all 25 correspondence points by the same amount,
+        // so they stay perfectly mutually consistent (100% RANSAC inliers), and the
+        // determinant check below only looks at the rotation/scale block.
+        //
+        // This must be measured as where the frame CENTER actually ends up, not the
+        // raw affine translation coefficients (tx, ty): those are defined relative to
+        // the pixel-coordinate origin at the corner, not the center, so a rotation by
+        // any angle about the center — including a full 180° meridian-flip rotation,
+        // which is a perfectly valid, correctable case — produces a large raw (tx, ty)
+        // (up to ~2x the center coordinate) even though the two frames are essentially
+        // perfectly aligned. Measuring the center's own displacement instead correctly
+        // reads as near-zero for a rotation about the center, and only flags a real
+        // mismatch (confirmed on real data: a genuine meridian-flip sub had raw
+        // (tx, ty) magnitude ~7537px against a 6252x4176 frame — comfortably over the
+        // old half-frame threshold — but its actual center displacement was ~32px).
+        const double cx = m_Width / 2.0;
+        const double cy = m_Height / 2.0;
+        const double cxWarped = affine.at<double>(0, 0) * cx + affine.at<double>(0, 1) * cy + affine.at<double>(0, 2);
+        const double cyWarped = affine.at<double>(1, 0) * cx + affine.at<double>(1, 1) * cy + affine.at<double>(1, 2);
+        const double centerDisplacement = std::sqrt((cxWarped - cx) * (cxWarped - cx) + (cyWarped - cy) * (cyWarped - cy));
+        const double maxCenterDisplacement = std::min(m_Width, m_Height) * 0.5;
+        if (centerDisplacement > maxCenterDisplacement)
+        {
+            qCDebug(KSTARS_FITS) << QString("Sub-frame center displacement too large (%1 px, limit %2 px), sub rejected")
+                                 .arg(centerDisplacement).arg(maxCenterDisplacement);
+            return false;
+        }
+
+        // Convert the 2x3 Affine matrix to a 3x3 Homography matrix
+        warp = cv::Mat::eye(3, 3, CV_64F);
+        affine.copyTo(warp.rowRange(0, 2));
+
+        // Extract the Top-left 2x2 matrix to check for distortion
+        // The determinant of the rotation/scale part tells us the area scaling factor
+        cv::Mat linearPart = warp.rowRange(0, 2).colRange(0, 2);
+        double det = cv::determinant(linearPart);
+
+        // Apply a tolerance check to det
+        // Ideal is 1.0. 0.9975 to 1.0025 allows for small changes.
+        double tolerance = 0.0025;
+        if (std::abs(det - 1.0) > tolerance)
+        {
+            qCDebug(KSTARS_FITS) << QString("Sub-frame distortion too high (Det: %1), sub rejected").arg(det);
             return false;
         }
 
         // If we are downscaling the image we need to adjust the warp matrix which is calculated from the un-downscaled images
-        if (m_StackData.downscale != LiveStackDownscale::NONE)
+        if (m_StackData.downscale != StackDownscale::NONE)
         {
             double scale = 1.0 / getDownscaleFactor();
-            cv::Mat S = (cv::Mat_<double>(3,3) <<
-                         scale, 0,     0,
-                         0,     scale, 0,
-                         0,     0,     1 );
+            cv::Mat S = cv::Mat(cv::Matx33d(scale, 0,     0,
+                                            0,     scale, 0,
+                                            0,     0,     1));
             cv::Mat S_inv;
             cv::invert(S, S_inv);
             warp = S * warp * S_inv;
         }
+
         // Uncomment to display warp matrix - useless for debugging alignment issues
         //cv::Ptr<cv::Formatter> fmt = cv::Formatter::get(cv::Formatter::FMT_DEFAULT);
         //std::cout << fmt->format(warp) << std::endl;
@@ -706,7 +897,8 @@ bool FITSStack::calcWarpMatrix(struct wcsprm * wcs1, struct wcsprm * wcs2, cv::M
 // One complexity is that the translation elements need to be adjusted as openCV rotates
 // about the top left but its more intuitive to display results for a rotation about the
 // image center.
-void FITSStack::decomposeWarpMatrix(const cv::Mat &warp, const cv::Size &imageSize, double &dx, double &dy, double &rotationDeg)
+void FITSStack::decomposeWarpMatrix(const cv::Mat &warp, const cv::Size &imageSize, double &dx, double &dy,
+                                    double &rotationDeg)
 {
     dx = dy = rotationDeg = 0.0;
     if (warp.rows != 3 || warp.cols != 3)
@@ -722,13 +914,13 @@ void FITSStack::decomposeWarpMatrix(const cv::Mat &warp, const cv::Size &imageSi
     rotationDeg = rotationRad * 180.0 / M_PI;
 
     // Adjust translation to be relative to image center - openCV warps about top left
-    double tx = warp.at<double>(0,2);
-    double ty = warp.at<double>(1,2);
+    double tx = warp.at<double>(0, 2);
+    double ty = warp.at<double>(1, 2);
 
-    cv::Point2d center(imageSize.width/2.0, imageSize.height/2.0);
+    cv::Point2d center(imageSize.width / 2.0, imageSize.height / 2.0);
 
     // The effective translation relative to the center
-    cv::Matx22d R(a, warp.at<double>(0,1), warp.at<double>(1,0), warp.at<double>(1,1));
+    cv::Matx22d R(a, warp.at<double>(0, 1), warp.at<double>(1, 0), warp.at<double>(1, 1));
     cv::Point2d newCenter = R * center + cv::Point2d(tx, ty);
     cv::Point2d delta = newCenter - center;
 
@@ -776,12 +968,103 @@ bool FITSStack::calibrateSub(const LiveStackFile &subFile, cv::Mat &sub)
     QVector<LiveStackFile> subs { subFile };
     QVector<LiveStackStageInfo> infos { LiveStackStageInfo::fromNow(-1, LSStage::Calibrated,
                                         (ok) ? LSStatus::LSStatusOK : LSStatus::LSStatusError, extraData) };
-    emit updateStackMon(subs, infos);
+    Q_EMIT updateStackMon(subs, infos);
+    return ok;
+}
+
+// Correct sub by removing hot/cold pixels
+bool FITSStack::correctSub(const LiveStackFile &subFile, cv::Mat &sub)
+{
+    bool ok = false;
+    bool workToDo = m_StackData.hotPixels || m_StackData.coldPixels;
+    int hotCount = 0, coldCount = 0;
+    try
+    {
+        if (workToDo)
+        {
+            const int kernelSize = 3;       // median kernel
+            double threshold = 25.0;
+
+            // Process per channel
+            std::vector<cv::Mat> channels;
+            cv::split(sub, channels);
+
+            for (auto &channel : channels)
+            {
+                cv::Mat median;
+                cv::medianBlur(channel, median, kernelSize);
+
+                cv::Mat diff;
+                cv::subtract(channel, median, diff, cv::noArray(), channel.type());
+
+                // Get the threshold to define a defective pixel
+                cv::Mat absDiff;
+                cv::absdiff(channel, median, absDiff);
+
+                // Flatten diff to 1D
+                cv::Mat diffFlat = absDiff.reshape(0, 1);
+                std::vector<ushort> v;
+                diffFlat.copyTo(v);
+
+                if (!v.empty())
+                {
+                    // Compute median of diff (MAD)
+                    std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+                    double mad = v[v.size() / 2];
+                    threshold =  std::max(mad * 5.0, 1.0); // 5-sigma threshold, min=1
+                }
+
+                cv::Mat hotMask, coldMask;
+                if (m_StackData.hotPixels)
+                {
+                    // Hot pixels: pixel > median + threshold
+                    cv::compare(diff, threshold, hotMask, cv::CMP_GT);
+                    hotCount += cv::countNonZero(hotMask);
+                }
+
+                if (m_StackData.coldPixels)
+                {
+                    // Cold pixels: pixel < median - threshold
+                    cv::compare(diff, -threshold, coldMask, cv::CMP_LT);
+                    coldCount += cv::countNonZero(coldMask);
+                    if (!coldMask.empty())
+                    {
+                        // Apply an isolation mask to reduce the chance of removing structure
+                        cv::Mat dilated;
+                        cv::dilate(coldMask, dilated, cv::Mat());
+                        coldMask &= (dilated == coldMask);
+                    }
+                }
+
+                // Combine the masks
+                cv::Mat mask = hotMask.empty() ? coldMask : coldMask.empty() ? hotMask : (hotMask | coldMask);
+
+                // Replace hot/cold pixels with local median
+                median.copyTo(channel, mask);
+            }
+            cv::merge(channels, sub);
+        }
+        ok = true;
+    }
+    catch (const cv::Exception &ex)
+    {
+        QString s1 = ex.what();
+        qCDebug(KSTARS_FITS) << QString("openCV exception %1 called from %2").arg(s1).arg(__FUNCTION__);
+        ok = false;
+    }
+    // Signal the Correction stage complete to Stack Monitor
+    QVariantMap extraData;
+    extraData.insert("hotpix", hotCount);
+    extraData.insert("coldpix", coldCount);
+    QVector<LiveStackFile> subs { subFile };
+    LSStatus status = (!ok) ? LSStatus::LSStatusError : (workToDo) ? LSStatus::LSStatusOK : LSStatus::LSStatusNA;
+    QVector<LiveStackStageInfo> infos { LiveStackStageInfo::fromNow(-1, LSStage::Correction, status, extraData) };
+    Q_EMIT updateStackMon(subs, infos);
     return ok;
 }
 
 // Stack the vector of subs
-bool FITSStack::stackSubs(const bool initial, float &totalWeight, cv::Mat &stack)
+bool FITSStack::stackSubs(const bool initial, float &totalWeight, cv::Mat &hitMap, cv::Mat &stack)
 {
     bool ok = false;
     QVector<float> weights;
@@ -798,9 +1081,16 @@ bool FITSStack::stackSubs(const bool initial, float &totalWeight, cv::Mat &stack
             return false;
 
         weights = getWeights();
+        cv::Mat origHitMap;
 
-        if (m_StackData.stackingMethod == LiveStackStackingMethod::SIGMA ||
-            m_StackData.stackingMethod == LiveStackStackingMethod::WINDSOR)
+        if (m_StackData.normalization == StackNormalization::LINEAR)
+        {
+            origHitMap = hitMap.clone();
+            normalizeSubs(initial, weights, hitMap, stack);
+        }
+
+        if (m_StackData.stackingMethod == StackingMethod::SIGMA ||
+                m_StackData.stackingMethod == StackingMethod::WINDSOR)
         {
             // Sigma clipping (standard or Windsorized
             if (initial)
@@ -808,46 +1098,65 @@ bool FITSStack::stackSubs(const bool initial, float &totalWeight, cv::Mat &stack
             else
                 stack = stacknSubsSigmaClipping(weights);
         }
-        else if (m_StackData.stackingMethod == LiveStackStackingMethod::IMAGEMM)
+        else if (m_StackData.stackingMethod == StackingMethod::IMAGEMM)
         {
             if (initial)
                 stack = stackSubsImageMM(weights, m_StackData);
             else
                 stack = stacknSubsImageMM(weights, m_StackData);
         }
-        else
+        else // Average stacking
         {
             // Add the pixels weighted per sub based on user setting. Then divide by the total weight
             // If its an initial stack then just use the subs, if not then include the existing partial stack
-            int start;
+            int start = 0;
             if (initial)
             {
-                totalWeight = weights[0];
-                stack = m_StackImageData[0].image;
                 start = 1;
+                totalWeight = weights[0];
+                stack = m_StackImageData[0].image.clone();
+            }
+            else if (m_StackData.normalization == StackNormalization::LINEAR && !origHitMap.empty())
+            {
+                std::vector<cv::Mat> chs;
+                cv::split(stack, chs);
+                for (auto &c : chs)
+                    cv::multiply(c, origHitMap, c, 1.0, CV_32F);
+                cv::merge(chs, stack);
             }
             else
-            {
-                totalWeight = m_RunningStackImageData.totalWeight;
-                stack = m_StackedImage32F * totalWeight;
-                start = 0;
-            }
+                stack *= totalWeight;
 
-            cv::Mat temp;
+            // Stacking loop
             for (int sub = start; sub < m_StackImageData.size(); sub++)
             {
-                if (m_StackData.weighting == LiveStackFrameWeighting::EQUAL)
-                    // No need to multiply by 1 for equal weighting
-                    cv::add(stack, m_StackImageData[sub].image, stack);
+                cv::Mat &currentSub = m_StackImageData[sub].image;
+                float w = weights[sub];
+
+                // Add the sub to the stack
+                if (m_StackData.weighting == StackFrameWeighting::EQUAL)
+                    cv::add(stack, currentSub, stack);
                 else
                 {
-                    cv::multiply(m_StackImageData[sub].image, weights[sub], temp, 1.0, m_CVType);
+                    cv::Mat temp;
+                    cv::multiply(currentSub, w, temp, 1.0, CV_32F);
                     cv::add(stack, temp, stack);
                 }
-                //stack += m_StackImageData[sub].image * weights[sub];
-                totalWeight += weights[sub];
+                totalWeight += w;
             }
-            cv::multiply(stack, 1.0 / totalWeight, stack, 1.0, m_CVType);
+
+            // Rescale the new stack
+            if (m_StackData.normalization == StackNormalization::LINEAR && !hitMap.empty())
+            {
+                std::vector<cv::Mat> channels;
+                cv::split(stack, channels);
+                for (auto &ch : channels)
+                    cv::divide(ch, hitMap, ch);
+                cv::merge(channels, stack);
+            }
+            else if (totalWeight > 0.0)
+                // Global average
+                cv::multiply(stack, 1.0 / totalWeight, stack, 1.0, m_CVType);
         }
         ok = true;
     }
@@ -871,7 +1180,7 @@ bool FITSStack::stackSubs(const bool initial, float &totalWeight, cv::Mat &stack
             infos << LiveStackStageInfo::fromNow(-1, LSStage::Stacked,
                                                  ok ? LSStatus::LSStatusOK : LSStatus::LSStatusError, extraData);
         }
-        emit updateStackMon(subs, infos);
+        Q_EMIT updateStackMon(subs, infos);
     }
     return ok;
 }
@@ -885,16 +1194,16 @@ QVector<float> FITSStack::getWeights()
     {
         switch (m_StackData.weighting)
         {
-            case LiveStackFrameWeighting::EQUAL:
+            case StackFrameWeighting::EQUAL:
                 weights[i] = 1.0;
                 break;
-            case LiveStackFrameWeighting::HFR:
+            case StackFrameWeighting::HFR:
                 if (m_StackImageData[i].hfr > 0.0)
                     weights[i] = 1.0 / m_StackImageData[i].hfr;
                 else
                     weights[i] = 1.0;
                 break;
-            case LiveStackFrameWeighting::NUM_STARS:
+            case StackFrameWeighting::NUM_STARS:
                 if (m_StackImageData[i].numStars > 0)
                     weights[i] = m_StackImageData[i].numStars;
                 else
@@ -906,6 +1215,139 @@ QVector<float> FITSStack::getWeights()
         }
     }
     return weights;
+}
+
+// Control routine to normalize subs before stacking
+void FITSStack::normalizeSubs(const bool initial, const QVector<float> &weights, cv::Mat &hitMap, cv::Mat &stack)
+{
+    try
+    {
+        cv::Mat element = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
+
+        int start = 0;
+        if (initial)
+        {
+            start = 1;
+            stack = m_StackImageData[0].image.clone();
+
+            // Get the mask for the stack
+            cv::Mat mask = getBinaryMask(stack);
+
+            // Update hitMap using the mask - note no need to use erosion because the alignment master isn't warped
+            hitMap = cv::Mat::zeros(stack.size(), CV_32F);
+            cv::multiply(mask, weights[0], mask);
+            cv::add(hitMap, mask, hitMap);
+        }
+
+        // Get the mask for the stack - we'll use stack starting with alignment master
+        cv::Mat stackMask = getBinaryMask(stack);
+
+        // Convert mask to CV_8U for later processing
+        stackMask.convertTo(stackMask, CV_8U, 255.0);
+
+        for (int sub = start; sub < m_StackImageData.size(); sub++)
+        {
+            // Generate the mask (slightly shrunken to hide edge artifacts)
+            cv::Mat subMask = getBinaryMask(m_StackImageData[sub].image);
+
+            // Convert mask to CV_8U for later processing
+            cv::Mat subMask8U;
+            subMask.convertTo(subMask8U, CV_8U, 255.0);
+
+            // Erode the mask by 1-2 pixels to remove interpolation edges
+            // This removes the horizontal/vertical lines at the boundaries
+            cv::Mat element = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(3, 3));
+            cv::erode(subMask8U, subMask8U, element);
+
+            // Normalize the current image
+            linearNormalization(m_StackImageData[sub].image, subMask8U, stack, stackMask);
+
+            // Update the hitMap
+            subMask8U.convertTo(subMask, CV_32F, 1.0 / 255.0);
+            cv::multiply(subMask, weights[sub], subMask);
+            cv::add(hitMap, subMask, hitMap);
+        }
+        return;
+    }
+    catch (const cv::Exception &ex)
+    {
+        qCDebug(KSTARS_FITS) << QString("openCV exception %1 called from %2").arg(ex.what()).arg(__FUNCTION__);
+    }
+}
+
+// Generate a binary mask, 1 where there's data and 0 otherwise
+cv::Mat FITSStack::getBinaryMask(const cv::Mat &img)
+{
+    try
+    {
+        cv::Mat mask;
+        if (img.channels() > 1)
+            cv::cvtColor(img, mask, cv::COLOR_BGR2GRAY);
+        else
+            mask = img.clone();
+
+        // 1. Threshold to find data area
+        cv::threshold(mask, mask, 0.00001, 1.0, cv::THRESH_BINARY);
+        return mask;
+    }
+    catch (const cv::Exception &ex)
+    {
+        qCDebug(KSTARS_FITS) << QString("openCV exception %1 called from %2").arg(ex.what()).arg(__FUNCTION__);
+        return cv::Mat();
+    }
+}
+
+// Normalize the brightness of the sub to the master
+void FITSStack::linearNormalization(cv::Mat &sub, const cv::Mat &subMask, const cv::Mat &ref, const cv::Mat &refMask)
+{
+    try
+    {
+        if (sub.empty() || ref.empty() || sub.size() != ref.size())
+            return;
+
+        cv::Mat overlapMask;
+
+        // Calculate mask overlap
+        cv::bitwise_and(subMask, refMask, overlapMask);
+
+        // Safety: If overlap is less than 5% of the sensor, normalization is unreliable.
+        if (cv::countNonZero(overlapMask) < (sub.total() * 0.05))
+            return;
+
+        // Process per channel
+        int channels = sub.channels();
+        std::vector<cv::Mat> subChannels, refChannels;
+        cv::split(sub, subChannels);
+        cv::split(ref, refChannels);
+
+        for (int i = 0; i < channels; i++)
+        {
+            cv::Scalar muSub, sigSub, muRef, sigRef;
+
+            // Calculate Mean/StdDev using the 1-channel 8U overlap mask
+            cv::meanStdDev(subChannels[i], muSub, sigSub, overlapMask);
+            cv::meanStdDev(refChannels[i], muRef, sigRef, overlapMask);
+
+            float scale = 1.0f;
+            if (sigSub[0] > 0.0001f)
+                scale = static_cast<float>(sigRef[0] / sigSub[0]);
+
+            scale = std::max(0.1f, std::min(scale, 10.0f));
+            float offset = static_cast<float>(muRef[0] - (scale * muSub[0]));
+
+            // Apply transformation (New = Old * scale + offset)
+            subChannels[i].convertTo(subChannels[i], -1, scale, offset);
+
+            // Clean the edges using the 1-channel 8U sub mask
+            // This prevents the offset from turning black edges gray.
+            subChannels[i].setTo(cv::Scalar(0), ~subMask);
+        }
+        cv::merge(subChannels, sub);
+    }
+    catch (const cv::Exception &ex)
+    {
+        qCDebug(KSTARS_FITS) << QString("openCV exception %1 called from %2").arg(ex.what()).arg(__FUNCTION__);
+    }
 }
 
 // Function to stack subs using standard or Windsorized Sigma Clipping
@@ -926,22 +1368,28 @@ cv::Mat FITSStack::stackSubsSigmaClipping(const QVector<float> &weights)
         int rows = m_StackImageData[0].image.rows;
         int cols = m_StackImageData[0].image.cols;
         int numImages = m_StackImageData.size();
-        cv::Mat finalImage = cv::Mat::zeros(rows, cols, m_CVType);
+        cv::Mat finalImage = cv::Mat::zeros(rows, cols, CV_32FC(m_Channels));
         float *finalImagePtr;
 
         // Setup structure for each channel for future sigma clipping
-        m_SigmaClip32FC4.clear();
-        m_SigmaClip32FC4.resize(m_Channels);
+        m_SigmaClip32FC3.clear();
+        m_SigmaClip32FC3.resize(m_Channels);
         for (int ch = 0; ch < m_Channels; ch++)
-            m_SigmaClip32FC4[ch] = cv::Mat::zeros(rows, cols, CV_32FC4);
-        QVector<cv::Vec4f *> sigmaClipPtr(m_Channels);
+            m_SigmaClip32FC3[ch] = cv::Mat::zeros(rows, cols, CV_32FC3);
+        QVector<cv::Vec3f *> sigmaClipPtr(m_Channels);
 
         // If all subs are continuous so we can treat as 1D arrays to speed things up
         bool continuous = finalImage.isContinuous() &&
-                          std::all_of(m_SigmaClip32FC4.begin(), m_SigmaClip32FC4.end(),
-                                      [](const cv::Mat &mat) { return mat.isContinuous(); }) &&
-                          std::all_of(m_StackImageData.begin(), m_StackImageData.end(),
-                                      [](const StackImageData &data) {return data.image.isContinuous(); });
+                          std::all_of(m_SigmaClip32FC3.begin(), m_SigmaClip32FC3.end(),
+                                      [](const cv::Mat & mat)
+        {
+            return mat.isContinuous();
+        }) &&
+        std::all_of(m_StackImageData.begin(), m_StackImageData.end(),
+                    [](const StackImageData & data)
+        {
+            return data.image.isContinuous();
+        });
         if (continuous)
         {
             // We can flatten the 2D image to 1D for efficiency and also use parallel processing
@@ -959,20 +1407,20 @@ cv::Mat FITSStack::stackSubsSigmaClipping(const QVector<float> &weights)
             }
 
             qCDebug(KSTARS_FITS) << QString("Starting sigma clipping: %1 chunks on %2 threads")
-                                                .arg(pixelChunks.size()).arg(QThread::idealThreadCount());
+                                 .arg(pixelChunks.size()).arg(QThread::idealThreadCount());
 
             // Get pointers once (since rows=1)
             std::vector<const float *> imagesPtrs(numImages);
             for (int i = 0; i < numImages; i++)
                 imagesPtrs[i] = m_StackImageData[i].image.ptr<float>(0);
 
-            float* finalImagePtr = finalImage.ptr<float>(0);
-            QVector<cv::Vec4f *> sigmaClipPtr(m_Channels);
+            float * finalImagePtr = finalImage.ptr<float>(0);
+            QVector<cv::Vec3f *> sigmaClipPtr(m_Channels);
             for (int ch = 0; ch < m_Channels; ch++)
-                sigmaClipPtr[ch] = m_SigmaClip32FC4[ch].ptr<cv::Vec4f>(0);
+                sigmaClipPtr[ch] = m_SigmaClip32FC3[ch].ptr<cv::Vec3f>(0);
 
             // Setup the function for parallel processing to handle a chunk of pixels
-            auto processPixelChunk = [&](const QPair<int, int>& chunk)
+            auto processPixelChunk = [&](const QPair<int, int> &chunk)
             {
                 for (int x = chunk.first; x < chunk.second; x++)
                 {
@@ -1003,7 +1451,7 @@ cv::Mat FITSStack::stackSubsSigmaClipping(const QVector<float> &weights)
 
                 finalImagePtr = finalImage.ptr<float>(y);
                 for (int ch = 0; ch < m_Channels; ch++)
-                    sigmaClipPtr[ch] = m_SigmaClip32FC4[ch].ptr<cv::Vec4f>(y);
+                    sigmaClipPtr[ch] = m_SigmaClip32FC3[ch].ptr<cv::Vec3f>(y);
 
                 for (int x = 0; x < cols; x++)
                 {
@@ -1018,13 +1466,13 @@ cv::Mat FITSStack::stackSubsSigmaClipping(const QVector<float> &weights)
 
                         float pixelValue = 0.0;
 
-                        if (m_StackData.stackingMethod == LiveStackStackingMethod::WINDSOR)
+                        if (m_StackData.stackingMethod == StackingMethod::WINDSOR)
                         {
                             // Winsorize the data
                             float median = Mathematics::RobustStatistics::ComputeLocation(
-                                                    Mathematics::RobustStatistics::LOCATION_MEDIAN, values);
+                                               Mathematics::RobustStatistics::LOCATION_MEDIAN, values);
                             auto const stddev = std::sqrt(Mathematics::RobustStatistics::ComputeScale(
-                                                    Mathematics::RobustStatistics::SCALE_VARIANCE, values));
+                                                              Mathematics::RobustStatistics::SCALE_VARIANCE, values));
 
                             float lower = std::max(0.0, median - (stddev * m_StackData.windsorCutoff));
                             float upper = median + (stddev * m_StackData.windsorCutoff);
@@ -1040,17 +1488,23 @@ cv::Mat FITSStack::stackSubsSigmaClipping(const QVector<float> &weights)
 
                         // Now process the data
                         float median = Mathematics::RobustStatistics::ComputeLocation(
-                                                    Mathematics::RobustStatistics::LOCATION_MEDIAN, values);
+                                           Mathematics::RobustStatistics::LOCATION_MEDIAN, values);
 
                         float sum = 0.0, weightSum = 0.0, lower = -1.0, upper = -1.0;
                         if (values.size() <= 3)
-                            // For small samples just use median
+                        {
+                            // For small samples just use median, seeding the running
+                            // weight so a later incremental batch doesn't drop this one
                             pixelValue = median;
+                            for (unsigned int i = 0; i < values.size(); i++)
+                                weightSum += weights[i];
+                            sum = pixelValue * weightSum;
+                        }
                         else
                         {
                             // Sigma clipping
                             auto const stddev = std::sqrt(Mathematics::RobustStatistics::ComputeScale(
-                                                    Mathematics::RobustStatistics::SCALE_VARIANCE, values));
+                                                              Mathematics::RobustStatistics::SCALE_VARIANCE, values));
 
                             // Get the lower and upper bounds
                             lower = std::max(0.0, median - (stddev * m_StackData.lowSigma));
@@ -1071,11 +1525,10 @@ cv::Mat FITSStack::stackSubsSigmaClipping(const QVector<float> &weights)
                                 pixelValue = median;
                         }
                         // Store intermediate calcs from this process, necessary for processing new subs
-                        cv::Vec4f sigmaClip;
+                        cv::Vec3f sigmaClip;
                         sigmaClip[0] = lower;
                         sigmaClip[1] = upper;
-                        sigmaClip[2] = sum;
-                        sigmaClip[3] = weightSum;
+                        sigmaClip[2] = weightSum;
                         sigmaClipPtr[ch][x] = sigmaClip;
 
                         // Update the pixel/channel with the calculated value
@@ -1097,62 +1550,86 @@ cv::Mat FITSStack::stackSubsSigmaClipping(const QVector<float> &weights)
 
 // This function does the pixel level sigma clipping and Winsorization
 void FITSStack::stackSigmaClipPixel(int x, const std::vector<const float *> &imagesPtrs, float* finalImagePtr,
-                                    const QVector<cv::Vec4f *> &sigmaClipPtr, const QVector<float> &weights)
+                                    const QVector<cv::Vec3f *> &sigmaClipPtr, const QVector<float> &weights)
 {
     int numImages = imagesPtrs.size();
-    std::vector<float> values(numImages);
+
     for (int ch = 0; ch < m_Channels; ch++)
     {
+        std::vector<float> validValues;
+        std::vector<float> validWeights;
+        validValues.reserve(numImages);
+        validWeights.reserve(numImages);
+
         for (int image = 0; image < numImages; image++)
-            values[image] = imagesPtrs[image][x * m_Channels + ch];
-
-        float pixelValue = 0.0;
-
-        if (m_StackData.stackingMethod == LiveStackStackingMethod::WINDSOR)
         {
-            // Winsorize the data
-            float median = Mathematics::RobustStatistics::ComputeLocation(
-                Mathematics::RobustStatistics::LOCATION_MEDIAN, values);
-            auto const stddev = std::sqrt(Mathematics::RobustStatistics::ComputeScale(
-                Mathematics::RobustStatistics::SCALE_VARIANCE, values));
-
-            float lower = std::max(0.0, median - (stddev * m_StackData.windsorCutoff));
-            float upper = median + (stddev * m_StackData.windsorCutoff);
-
-            for (unsigned int i = 0; i < values.size(); i++)
+            float val = imagesPtrs[image][x * m_Channels + ch];
+            if (val > 0.0001f) // Only collect real data
             {
-                if (values[i] < lower)
-                    values[i] = lower;
-                else if (values[i] > upper)
-                    values[i] = upper;
+                validValues.push_back(val);
+                validWeights.push_back(weights[image]);
             }
         }
 
-        // Now process the data
+        // Handle cases with no data (or only 1-2 frames of data)
+        if (validValues.empty())
+        {
+            finalImagePtr[x * m_Channels + ch] = 0.0f;
+            sigmaClipPtr[ch][x] = cv::Vec3f(0, 0, 0);
+            continue;
+        }
+
+        float pixelValue = 0.0;
+
+        // Use our filtered 'validValues' for all statistical math
+        if (m_StackData.stackingMethod == StackingMethod::WINDSOR)
+        {
+            float median = Mathematics::RobustStatistics::ComputeLocation(
+                               Mathematics::RobustStatistics::LOCATION_MEDIAN, validValues);
+            auto const stddev = std::sqrt(Mathematics::RobustStatistics::ComputeScale(
+                                              Mathematics::RobustStatistics::SCALE_VARIANCE, validValues));
+
+            float lower = std::max(0.0f, static_cast<float>(median - (stddev * m_StackData.windsorCutoff)));
+            float upper = median + (stddev * m_StackData.windsorCutoff);
+
+            for (size_t i = 0; i < validValues.size(); i++)
+            {
+                if (validValues[i] < lower) validValues[i] = lower;
+                else if (validValues[i] > upper) validValues[i] = upper;
+            }
+        }
+
         float median = Mathematics::RobustStatistics::ComputeLocation(
-            Mathematics::RobustStatistics::LOCATION_MEDIAN, values);
+                           Mathematics::RobustStatistics::LOCATION_MEDIAN, validValues);
 
         float sum = 0.0, weightSum = 0.0, lower = -1.0, upper = -1.0;
-        if (values.size() <= 3)
-            // For small samples just use median
+
+        if (validValues.size() <= 3)
+        {
+            // Too few samples for clip bounds, so use the median. Still record the
+            // weight it represents: stacknSubsSigmaClipping() resumes from it, and a
+            // zero weight would drop this whole batch once the next one arrives.
             pixelValue = median;
+            for (size_t i = 0; i < validWeights.size(); i++)
+                weightSum += validWeights[i];
+            sum = pixelValue * weightSum;
+        }
         else
         {
-            // Sigma clipping
             auto const stddev = std::sqrt(Mathematics::RobustStatistics::ComputeScale(
-                Mathematics::RobustStatistics::SCALE_VARIANCE, values));
+                                              Mathematics::RobustStatistics::SCALE_VARIANCE, validValues));
 
-            // Get the lower and upper bounds
-            lower = std::max(0.0, median - (stddev * m_StackData.lowSigma));
+            lower = std::max(0.0f, static_cast<float>(median - (stddev * m_StackData.lowSigma)));
             upper = median + (stddev * m_StackData.highSigma);
 
-            for (unsigned int i = 0; i < values.size(); i++)
+            for (size_t i = 0; i < validValues.size(); i++)
             {
-                if (values[i] < lower || values[i] > upper)
+                // Reject outliers (planes, satellites, hot pixels)
+                if (validValues[i] < lower || validValues[i] > upper)
                     continue;
 
-                sum += values[i] * weights[i];
-                weightSum += weights[i];
+                sum += validValues[i] * validWeights[i];
+                weightSum += validWeights[i];
             }
 
             if (weightSum > 0.0)
@@ -1161,15 +1638,15 @@ void FITSStack::stackSigmaClipPixel(int x, const std::vector<const float *> &ima
                 pixelValue = median;
         }
 
-        // Store intermediate calcs from this process
-        cv::Vec4f sigmaClip;
+        // Store intermediate results for incremental stacking (stacknSubs). The weighted
+        // sum isn't stored: it equals the stacked value times weightSum.
+        cv::Vec3f sigmaClip;
         sigmaClip[0] = lower;
         sigmaClip[1] = upper;
-        sigmaClip[2] = sum;
-        sigmaClip[3] = weightSum;
+        sigmaClip[2] = weightSum;
         sigmaClipPtr[ch][x] = sigmaClip;
 
-        // Update the pixel/channel with the calculated value
+        // Store the result in our 32-bit float buffer
         finalImagePtr[x * m_Channels + ch] = pixelValue;
     }
 }
@@ -1184,7 +1661,7 @@ cv::Mat FITSStack::stacknSubsSigmaClipping(const QVector<float> &weights)
         int numImages = m_StackImageData.size();
         cv::Mat finalImage = m_StackedImage32F;
         float *finalImagePtr;
-        QVector<cv::Vec4f *> sigmaClipPtr(m_Channels);
+        QVector<cv::Vec3f *> sigmaClipPtr(m_Channels);
 
         if (m_StackImageData.size() != weights.size())
         {
@@ -1192,12 +1669,28 @@ cv::Mat FITSStack::stacknSubsSigmaClipping(const QVector<float> &weights)
             return finalImage;
         }
 
+        // No per-pixel state from the initial stack (e.g. already released) - keep the
+        // stack as it is rather than index out of bounds.
+        if (m_SigmaClip32FC3.size() != m_Channels)
+        {
+            qCWarning(KSTARS_FITS) << QString("%1: sigma-clip state is %2 channel(s), expected %3 - skipping this "
+                                              "batch instead of aborting").arg(__FUNCTION__)
+                                   .arg(m_SigmaClip32FC3.size()).arg(m_Channels);
+            return finalImage;
+        }
+
         // If all images are continuous so we can treat as 1D arrays to speed things up
         bool continuous = finalImage.isContinuous() &&
-                          std::all_of(m_SigmaClip32FC4.begin(), m_SigmaClip32FC4.end(),
-                                      [](const cv::Mat& mat) { return mat.isContinuous(); }) &&
-                          std::all_of(m_StackImageData.begin(), m_StackImageData.end(),
-                                      [](const StackImageData &data) {return data.image.isContinuous(); });
+                          std::all_of(m_SigmaClip32FC3.begin(), m_SigmaClip32FC3.end(),
+                                      [](const cv::Mat & mat)
+        {
+            return mat.isContinuous();
+        }) &&
+        std::all_of(m_StackImageData.begin(), m_StackImageData.end(),
+                    [](const StackImageData & data)
+        {
+            return data.image.isContinuous();
+        });
         if (continuous)
         {
             cols *= rows;
@@ -1214,37 +1707,46 @@ cv::Mat FITSStack::stacknSubsSigmaClipping(const QVector<float> &weights)
 
             finalImagePtr = finalImage.ptr<float>(y);
             for (int ch = 0; ch < m_Channels; ch++)
-                sigmaClipPtr[ch] = m_SigmaClip32FC4[ch].ptr<cv::Vec4f>(y);
+                sigmaClipPtr[ch] = m_SigmaClip32FC3[ch].ptr<cv::Vec3f>(y);
 
             for (int x = 0; x < cols; x++)
             {
                 for (int ch = 0; ch < m_Channels; ch++)
                 {
                     // Get the sigma clip data from the current pixel/channel
-                    cv::Vec4f sigmaClip = sigmaClipPtr[ch][x];
+                    cv::Vec3f sigmaClip = sigmaClipPtr[ch][x];
                     float lower = sigmaClip[0];
                     float upper = sigmaClip[1];
-                    float sum = sigmaClip[2];
-                    float weightSum = sigmaClip[3];
+                    float weightSum = sigmaClip[2];
+                    // finalImage holds sum / weightSum from the previous pass
+                    float sum = finalImagePtr[x * m_Channels + ch] * weightSum;
 
                     // Process each image
                     for (int image = 0; image < numImages; image++)
                     {
                         float pixel = imagesPtrs[image][x * m_Channels + ch];
-                        if (lower < 0.0 || (pixel >= lower && pixel <= upper))
+                        if (pixel > 0.0001f)
                         {
-                            sum += pixel * weights[image];
-                            weightSum += weights[image];
+                            if (lower < 0.0 || (pixel >= lower && pixel <= upper))
+                            {
+                                sum += pixel * weights[image];
+                                weightSum += weights[image];
+                            }
                         }
                     }
 
                     // Update image pixel with new value
-                    finalImagePtr[x * m_Channels + ch] = sum / weightSum;
+                    if (weightSum > 0.0f)
+                    {
+                        finalImagePtr[x * m_Channels + ch] = sum / weightSum;
 
-                    // Save the new intermediate results for next time
-                    sigmaClip[2] = sum;
-                    sigmaClip[3] = weightSum;
-                    sigmaClipPtr[ch][x] = sigmaClip;
+                        // Save the new intermediate results for next time
+                        sigmaClip[2] = weightSum;
+                        sigmaClipPtr[ch][x] = sigmaClip;
+                    }
+                    else
+                        // If no data exists for this pixel, keep it black
+                        finalImagePtr[x * m_Channels + ch] = 0.0f;
                 }
             }
         }
@@ -1269,7 +1771,7 @@ cv::Mat FITSStack::stacknSubsSigmaClipping(const QVector<float> &weights)
  * The function resets the latent state and sigma estimate before starting, so each call
  * performs a multi-frame refinement without reusing any previous iterative state.
  */
-cv::Mat FITSStack::stackSubsImageMM(const QVector<float> &weights, const LiveStackData &lsd)
+cv::Mat FITSStack::stackSubsImageMM(const QVector<float> &weights, const StackData &lsd)
 {
     try
     {
@@ -1302,7 +1804,7 @@ cv::Mat FITSStack::stackSubsImageMM(const QVector<float> &weights, const LiveSta
  * builds the combined data set and weight vector via `imageMMBuildAllSubs()`,
  * and then calls `imageMMCore()` in incremental mode.
  */
-cv::Mat FITSStack::stacknSubsImageMM(const QVector<float> &weights, const LiveStackData &lsd)
+cv::Mat FITSStack::stacknSubsImageMM(const QVector<float> &weights, const StackData &lsd)
 {
     try
     {
@@ -1432,7 +1934,7 @@ bool FITSStack::imageMMBuildAllSubs(const QVector<float> &newWeights, QVector<FI
  *  • Parallel over pixel processing of final image (tiles)
  */
 cv::Mat FITSStack::imageMMCore(QVector<StackImageData> &subs, cv::Mat &latent, double &sigma,
-                               const QVector<float> &weights, const LiveStackData &lsd, bool incremental)
+                               const QVector<float> &weights, const StackData &lsd, bool incremental)
 {
     try
     {
@@ -1443,8 +1945,8 @@ cv::Mat FITSStack::imageMMCore(QVector<StackImageData> &subs, cv::Mat &latent, d
         const double sigmaBlend = 0.25;      // 0 - 1. Higher = smoother updates
 
         qCDebug(KSTARS_FITS) << QString("Running %1ImageMM: iterations=%2 kappa=%3 alpha=%4 sigmaScale=%5 PSFUpdate=%6")
-                                    .arg(incremental ? "Incremental" : "Initial").arg(lsd.iterations).arg(lsd.kappa)
-                                    .arg(lsd.alpha).arg(lsd.sigma).arg(lsd.PSFUpdate);
+                             .arg(incremental ? "Incremental" : "Initial").arg(lsd.iterations).arg(lsd.kappa)
+                             .arg(lsd.alpha).arg(lsd.sigma).arg(lsd.PSFUpdate);
 
         const int n = subs.size();
         if (n == 0)
@@ -1482,7 +1984,7 @@ cv::Mat FITSStack::imageMMCore(QVector<StackImageData> &subs, cv::Mat &latent, d
             cv::Scalar mn, sd;
             cv::meanStdDev(latent, mn, sd);
             qCDebug(KSTARS_FITS) << QString("%1 iter %2 mean=%3 std=%4").arg(__FUNCTION__).arg(iter).arg(mn[0])
-                                        .arg(sd[0]);
+                                 .arg(sd[0]);
 
             // Get an estimate of sigma across all subs / channels
             sigma = imageMMEstimateSigma(subs, latent, pixelSample, frameSample, lsd.sigma, prevSigma, sigmaBlend);
@@ -1495,16 +1997,16 @@ cv::Mat FITSStack::imageMMCore(QVector<StackImageData> &subs, cv::Mat &latent, d
             for (uint c = 0; c < latentChannels.size(); c++)
             {
                 std::pair<cv::Mat, cv::Mat> acc = imageMMAccumulateChannel(subs, subsChannels, latentChannels[c],
-                                                                           weights, sigma, c);
+                                                  weights, sigma, c);
                 // Step 2e–2g: multiplicative update
-                imageMMPixelwiseUpdate(latentChannels[c], std::vector<cv::Mat>{acc.first},
-                                       std::vector<cv::Mat>{acc.second}, (float)lsd.kappa);
+                imageMMPixelwiseUpdate(latentChannels[c], std::vector<cv::Mat> {acc.first},
+                                       std::vector<cv::Mat> {acc.second}, (float)lsd.kappa);
 
                 // debug
                 cv::Scalar mc, sc;
                 cv::meanStdDev(latentChannels[c], mc, sc);
                 qCDebug(KSTARS_FITS) << QString("%1: channel %2 iter %3 mean=%4 std=%5").arg(__FUNCTION__).arg(c)
-                                            .arg(iter).arg(mc[0]).arg(sc[0]);
+                                     .arg(iter).arg(mc[0]).arg(sc[0]);
             } // end channel loop
 
             // Merge channels back into latent
@@ -1620,8 +2122,8 @@ double FITSStack::imageMMEstimateSigma(const QVector<StackImageData> &subs, cons
         double sigma = (prevSigma > 0.0) ? sigmaBlend * prevSigma + (1.0 - sigmaBlend) * sigmaNew : sigmaNew;
 
         qCDebug(KSTARS_FITS)
-            << QString("%1: medianResidual=%2 mad=%3 sigmaNew=%4 blended=%5").arg(__FUNCTION__)
-                   .arg(medianResidual, 0, 'f', 4).arg(mad, 0, 'f', 4).arg(sigmaNew, 0, 'f', 4).arg(sigma, 0, 'f', 4);
+                << QString("%1: medianResidual=%2 mad=%3 sigmaNew=%4 blended=%5").arg(__FUNCTION__)
+                .arg(medianResidual, 0, 'f', 4).arg(mad, 0, 'f', 4).arg(sigmaNew, 0, 'f', 4).arg(sigma, 0, 'f', 4);
         return sigma;
     }
     catch (const cv::Exception &ex)
@@ -1629,7 +2131,7 @@ double FITSStack::imageMMEstimateSigma(const QVector<StackImageData> &subs, cons
         qCDebug(KSTARS_FITS) << QString("OpenCV exception %1 in %2").arg(ex.what()).arg(__FUNCTION__);
         return prevSigma > 0 ? prevSigma : 1.0;
     }
-}        
+}
 
 /**
  * Accumulate per-subframe contributions for one color channel in the ImageMM iteration.
@@ -1656,8 +2158,8 @@ double FITSStack::imageMMEstimateSigma(const QVector<StackImageData> &subs, cons
  * Parallelized across subframes using with per-thread partial results accumulated using a mutex.
  */
 std::pair<cv::Mat, cv::Mat> FITSStack::imageMMAccumulateChannel(const QVector<StackImageData> &subs,
-                                const std::vector<std::vector<cv::Mat>> &subsChannels, const cv::Mat &latentChannel,
-                                const QVector<float> &normWeights, double sigma, int channelIndex)
+        const std::vector<std::vector<cv::Mat>> &subsChannels, const cv::Mat &latentChannel,
+        const QVector<float> &normWeights, double sigma, int channelIndex)
 {
     try
     {
@@ -1667,7 +2169,7 @@ std::pair<cv::Mat, cv::Mat> FITSStack::imageMMAccumulateChannel(const QVector<St
 
         int numThreads = std::min(n, QThreadPool::globalInstance()->maxThreadCount());
         qCDebug(KSTARS_FITS) << QString("%1 Channel %2: running per-frame parallel map on upto %3 threads")
-                                    .arg(__FUNCTION__).arg(channelIndex).arg(numThreads);
+                             .arg(__FUNCTION__).arg(channelIndex).arg(numThreads);
 
         // Since we're processing per channel the num and den need to be single channel
         const cv::Size imageSize = latentChannel.size();
@@ -1690,7 +2192,7 @@ std::pair<cv::Mat, cv::Mat> FITSStack::imageMMAccumulateChannel(const QVector<St
 
                 // Forward model Fi_x = Fi * x
                 cv::Mat Fi_x;
-                cv::filter2D(latentChannel, Fi_x, -1, psf, cv::Point(-1,-1), 0, cv::BORDER_REPLICATE);
+                cv::filter2D(latentChannel, Fi_x, -1, psf, cv::Point(-1, -1), 0, cv::BORDER_REPLICATE);
 
                 // Residual and robust weight
                 cv::Mat r, rsq, wi;
@@ -1707,8 +2209,8 @@ std::pair<cv::Mat, cv::Mat> FITSStack::imageMMAccumulateChannel(const QVector<St
                 cv::multiply(wi, subsChannels[t][channelIndex], wi_y);
                 cv::multiply(wi, Fi_x, wi_Fix);
 
-                cv::filter2D(wi_y, FiT_wi_y, -1, psf, cv::Point(-1,-1), 0, cv::BORDER_REPLICATE);
-                cv::filter2D(wi_Fix, FiT_wi_Fix, -1, psf, cv::Point(-1,-1), 0, cv::BORDER_REPLICATE);
+                cv::filter2D(wi_y, FiT_wi_y, -1, psf, cv::Point(-1, -1), 0, cv::BORDER_REPLICATE);
+                cv::filter2D(wi_Fix, FiT_wi_Fix, -1, psf, cv::Point(-1, -1), 0, cv::BORDER_REPLICATE);
 
                 // Thread-safe accumulation
                 QMutexLocker lock(&accumLock);
@@ -1763,7 +2265,7 @@ void FITSStack::imageMMPixelwiseUpdate(cv::Mat &channel, const std::vector<cv::M
     const int chunkRows = std::max(1, height / numChunks);
 
     qCDebug(KSTARS_FITS) << QString("Starting ImageMM update: %1 chunks on %2 threads")
-                                .arg(numChunks).arg(QThread::idealThreadCount());
+                         .arg(numChunks).arg(QThread::idealThreadCount());
 
     QVector<int> rowBlocks;
     for (int y = 0; y < height; y += chunkRows)
@@ -1821,7 +2323,7 @@ void FITSStack::imageMMRefinePSFs(QVector<StackImageData> &subs, const cv::Mat &
                 continue;
 
             cv::Mat Fi_x, grad;
-            cv::filter2D(latent, Fi_x, -1, psf, cv::Point(-1,-1), 0, cv::BORDER_REPLICATE);
+            cv::filter2D(latent, Fi_x, -1, psf, cv::Point(-1, -1), 0, cv::BORDER_REPLICATE);
             cv::subtract(Fi_x, subs[t].image, grad);
 
             imageMMUpdatePSF(psf, grad, learningRate);
@@ -1939,7 +2441,7 @@ cv::Mat FITSStack::buildPSFFromHFR(const double hfr)
         psf /= cv::sum(psf)[0];
 
         qCDebug(KSTARS_FITS) << QString("%1: HFR=%2 px -> σ=%3 (ksize=%4x%4)").arg(__FUNCTION__).arg(hfr, 0, 'f', 2)
-                                    .arg(sigma, 0, 'f', 2).arg(ksize);
+                             .arg(sigma, 0, 'f', 2).arg(ksize);
 
         return psf;
     }
@@ -1970,14 +2472,14 @@ void FITSStack::setWCSStackImage(const QSharedPointer<wcsprm> &wcs)
     if ((status = wcssub(1, wcs.get(), 0x0, 0x0, m_WCSStackImage)) != 0)
     {
         qCDebug(KSTARS_FITS) << QString("%1 wcssub error processing %2").arg(__FUNCTION__).arg(status)
-                                    .arg(wcs_errmsg[status]);
+                             .arg(wcs_errmsg[status]);
         delete m_WCSStackImage;
         m_WCSStackImage = nullptr;
         return;
     }
 
     // If the stacked image is downscaled, adjust CRPIX and CDELT
-    if (m_StackData.downscale != LiveStackDownscale::NONE)
+    if (m_StackData.downscale != StackDownscale::NONE)
     {
         double downscale = getDownscaleFactor();
 
@@ -1991,23 +2493,39 @@ void FITSStack::setWCSStackImage(const QSharedPointer<wcsprm> &wcs)
     if ((status = wcsset(m_WCSStackImage)) != 0)
     {
         qCDebug(KSTARS_FITS) << QString("%1 wcsset error processing %2").arg(__FUNCTION__).arg(status)
-                                            .arg(wcs_errmsg[status]);
+                             .arg(wcs_errmsg[status]);
         delete m_WCSStackImage;
         m_WCSStackImage = nullptr;
         return;
     }
 }
 
-cv::Mat FITSStack::postProcessImage(const cv::Mat &image32F)
+cv::Mat FITSStack::postProcessImage(const cv::Mat &image32F, const PostProcessProgressCallback &onProgress,
+                                    const PostProcessCancelCallback &isCancelled)
 {
     try
     {
         if (!m_StackData.postProcessing.postProcess)
             return image32F;
 
-        cv::Mat finalImage;
-        // Firstly perform deconvolution (if requested). Calculate psf then use this for deconvolution
-        cv::Mat deconvolvedImage = image32F;
+        if (isCancelled && isCancelled())
+            return cv::Mat();
+
+        cv::Mat finalImage, gradCorrect;
+
+        // Firstly perform gradient correction (if requested)
+        if (m_StackData.postProcessing.gradientAmt <= 0.0)
+            gradCorrect = image32F;
+        else
+            gradCorrect = gradientCorrection(image32F, m_StackData.postProcessing.gradientAmt);
+        if (onProgress)
+            onProgress(m_Channel, QStringLiteral("Gradient correction"));
+
+        if (isCancelled && isCancelled())
+            return cv::Mat();
+
+        // Next perform deconvolution (if requested). Calculate psf then use this for deconvolution
+        cv::Mat deconvolvedImage = gradCorrect;
         if (m_StackData.postProcessing.deconvAmt > 0.0)
         {
             cv::Mat greyImage32F, deconvolved;
@@ -2025,6 +2543,11 @@ cv::Mat FITSStack::postProcessImage(const cv::Mat &image32F)
                     deconvolvedImage = deconvolved;
             }
         }
+        if (onProgress)
+            onProgress(m_Channel, QStringLiteral("Deconvolution"));
+
+        if (isCancelled && isCancelled())
+            return cv::Mat();
 
         cv::Mat sharpenedImage;
 
@@ -2047,48 +2570,25 @@ cv::Mat FITSStack::postProcessImage(const cv::Mat &image32F)
             cv::GaussianBlur(deconvolvedImage, blurredImage, cv::Size(sharpenKernal, sharpenKernal), sharpenSigma);
             cv::addWeighted(deconvolvedImage, 1.0 + sharpenAmount, blurredImage, -sharpenAmount, 0, sharpenedImage);
         }
+        if (onProgress)
+            onProgress(m_Channel, QStringLiteral("Sharpening"));
 
-        // Denoise
-        float denoiseAmount = m_StackData.postProcessing.denoiseAmt;
-        if (denoiseAmount <= 0.0)
-            finalImage = sharpenedImage;
-        else
-        {
-            std::vector<cv::Mat> channels;
-            cv::split(sharpenedImage, channels);
+        if (isCancelled && isCancelled())
+            return cv::Mat();
 
-            for (auto &ch : channels)
-            {
-                CV_Assert(ch.type() == CV_32F);
+        // Denoise (luminance + chroma) — DenoiseOperation is the single source of
+        // truth for this now; it's also exposed independently as its own post-combine
+        // postprocess_apply_denoise command, so a caller isn't forced to re-run
+        // gradient/deconv/sharpen just to retune denoise strength.
+        finalImage = sharpenedImage;
+        QString denoiseError;
+        if (!DenoiseOperation::apply(finalImage, m_StackData.postProcessing.denoiseAmt,
+                                     m_StackData.postProcessing.denoiseMethod,
+                                     m_StackData.postProcessing.chromaDenoiseAmt, denoiseError))
+            qCDebug(KSTARS_FITS) << QString("DenoiseOperation::apply failed in %1: %2").arg(__FUNCTION__).arg(denoiseError);
+        if (onProgress)
+            onProgress(m_Channel, QStringLiteral("Denoising"));
 
-                cv::Mat low1, low2, low3;
-                cv::GaussianBlur(ch, low1, cv::Size(3,3), 0.8);
-                cv::GaussianBlur(low1, low2, cv::Size(5,5), 1.6);
-                cv::GaussianBlur(low2, low3, cv::Size(9,9), 3.2);
-
-                cv::Mat d1 = ch - low1;
-                cv::Mat d2 = low1 - low2;
-                cv::Mat d3 = low2 - low3;
-
-                // Scale the amount of noise reductiom (UI in the range 0 - 1)
-                float t1 = denoiseAmount * 30.0f;
-                float t2 = denoiseAmount * 15.0f;
-
-                cv::Mat s1 = cv::abs(d1);
-                cv::Mat s2 = cv::abs(d2);
-
-                cv::Mat mask1, mask2;
-                cv::compare(s1, t1, mask1, cv::CmpTypes::CMP_GT);
-                cv::compare(s2, t2, mask2, cv::CmpTypes::CMP_GT);
-
-                cv::Mat d1_shrink, d2_shrink;
-                d1.copyTo(d1_shrink, mask1);
-                d2.copyTo(d2_shrink, mask2);
-
-                ch = low3 + d3 + d2_shrink + d1_shrink;
-            }
-            cv::merge(channels, finalImage);
-        }
         // Convert the image back to float before returning
         cv::Mat returnImage;
         finalImage.convertTo(returnImage, CV_32F);
@@ -2099,6 +2599,175 @@ cv::Mat FITSStack::postProcessImage(const cv::Mat &image32F)
         QString s1 = ex.what();
         qCDebug(KSTARS_FITS) << QString("openCV exception %1 called from %2").arg(s1).arg(__FUNCTION__);
         return cv::Mat();
+    }
+}
+
+// Performs Automatic Gradient Removal using a dual-pass
+// Pass1: Division for vignetting
+// Pass2: Subtraction for sky glow
+cv::Mat FITSStack::gradientCorrection(const cv::Mat& image, const double strength)
+{
+    QElapsedTimer timer;
+    timer.start();
+
+    try
+    {
+        if (image.empty())
+            return image;
+
+        const int targetWidth = 200;
+        cv::Size smallSize(targetWidth, std::max(1, (int)(image.rows * ((double)targetWidth / image.cols))));
+
+        std::vector<cv::Mat> channels;
+        cv::split(image, channels);
+
+        // Multi-thread per channel
+        QtConcurrent::blockingMap(channels, [&](cv::Mat & channel)
+        {
+            cv::Scalar initial_mu, initial_sigma;
+            cv::meanStdDev(channel, initial_mu, initial_sigma);
+            float originalBackgroundLevel = (float)initial_mu[0];
+
+            for (int pass = 1; pass <= 2; pass++)
+            {
+                cv::Mat smallChan;
+                cv::resize(channel, smallChan, smallSize, 0, 0, cv::INTER_AREA);
+
+                cv::Scalar g_mu, g_sigma;
+                cv::meanStdDev(smallChan, g_mu, g_sigma);
+
+                // Masking
+                cv::Mat starMask, blurred;
+                cv::GaussianBlur(smallChan, blurred, cv::Size(5, 5), 0);
+                float threshMult = (pass == 1) ? 0.6f : 0.2f;
+                cv::threshold(smallChan - blurred, starMask, g_sigma[0] * threshMult, 255, cv::THRESH_BINARY);
+                starMask.convertTo(starMask, CV_8U);
+
+                int dilateSize = (pass == 1) ? 7 : 13;
+                cv::dilate(starMask, starMask, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(dilateSize, dilateSize)));
+
+                // Protected Sampling
+                int marginX = (int)(smallSize.width * 0.05);
+                int marginY = (int)(smallSize.height * 0.05);
+                int step = (pass == 1) ? 18 : 12;
+
+                int cx1 = smallSize.width * 0.35, cx2 = smallSize.width * 0.65;
+                int cy1 = smallSize.height * 0.35, cy2 = smallSize.height * 0.65;
+
+                std::vector<cv::Point3f> points;
+                for (int y = marginY; y < smallSize.height - marginY; y += step)
+                {
+                    const uchar* maskRow = starMask.ptr<uchar>(y);
+                    for (int x = marginX; x < smallSize.width - marginX; x += step)
+                    {
+                        if (maskRow[x] > 0 || (x > cx1 && x < cx2 && y > cy1 && y < cy2))
+                            continue;
+
+                        cv::Rect roi = cv::Rect(x - 2, y - 2, 5, 5) & cv::Rect(0, 0, smallSize.width, smallSize.height);
+                        double t_mu = cv::mean(smallChan(roi))[0];
+
+                        if (t_mu < g_mu[0] + g_sigma[0] * 0.15)
+                            points.push_back(cv::Point3f((float)x, (float)y, (float)t_mu));
+                    }
+                }
+
+                if (points.size() < 10)
+                    break;
+
+                // TPS SOLVER
+                int N = (int)points.size();
+                int M = N + 3;
+                cv::Mat A = cv::Mat::zeros(M, M, CV_64F);
+                cv::Mat B_vec = cv::Mat::zeros(M, 1, CV_64F);
+                double lambda = (pass == 1) ? 0.1 : 0.05;
+
+                for (int i = 0; i < N; i++)
+                {
+                    for (int j = 0; j < N; j++)
+                    {
+                        double dx = points[i].x - points[j].x;
+                        double dy = points[i].y - points[j].y;
+                        double r2 = dx * dx + dy * dy;
+                        if (r2 > 1e-6)
+                            // Optimized TPS: 0.5 * r2 * log(r2) avoids sqrt()
+                            A.at<double>(i, j) = 0.5 * r2 * std::log(r2);
+                        if (i == j)
+                            A.at<double>(i, j) += lambda;
+                    }
+                    A.at<double>(i, N) = points[i].x;
+                    A.at<double>(i, N + 1) = points[i].y;
+                    A.at<double>(i, N + 2) = 1.0;
+                    A.at<double>(N, i) = points[i].x;
+                    A.at<double>(N + 1, i) = points[i].y;
+                    A.at<double>(N + 2, i) = 1.0;
+                    B_vec.at<double>(i, 0) = points[i].z;
+                }
+
+                cv::Mat weights;
+                if (!cv::solve(A, B_vec, weights, cv::DECOMP_LU))
+                    break;
+
+                // Reconstruct Model (Optimized loop)
+                cv::Mat modelSmall = cv::Mat::zeros(smallSize, CV_32F);
+                const double wN = weights.at<double>(N, 0);
+                const double wN1 = weights.at<double>(N + 1, 0);
+                const double wN2 = weights.at<double>(N + 2, 0);
+
+                for (int y = 0; y < modelSmall.rows; y++)
+                {
+                    float* row = modelSmall.ptr<float>(y);
+                    for (int x = 0; x < modelSmall.cols; x++)
+                    {
+                        double val = 0;
+                        for (int i = 0; i < N; i++)
+                        {
+                            double dx = x - points[i].x;
+                            double dy = y - points[i].y;
+                            double r2 = dx * dx + dy * dy;
+                            if (r2 > 1e-6)
+                                val += weights.at<double>(i, 0) * (0.5 * r2 * std::log(r2));
+                        }
+                        val += wN * x + wN1 * y + wN2;
+                        row[x] = (float)val;
+                    }
+                }
+
+                cv::GaussianBlur(modelSmall, modelSmall, cv::Size(11, 11), 0);
+                cv::Mat modelFull;
+                cv::resize(modelSmall, modelFull, channel.size(), 0, 0, cv::INTER_CUBIC);
+
+                // Apply the correction
+                if (pass == 1)
+                {
+                    cv::Scalar model_mu = cv::mean(modelFull);
+                    cv::Mat divCorrection = (1.0f - (float)strength) + (modelFull / (float)model_mu[0] * (float)strength);
+                    cv::max(divCorrection, 0.1f, divCorrection);
+                    channel /= divCorrection;
+                }
+                else
+                {
+                    channel -= (modelFull * (float)strength);
+                    cv::Scalar mid_mu = cv::mean(channel);
+                    channel += (float)mid_mu[0] * (float)strength;
+                }
+            }
+
+            // Anchor to original baseline
+            cv::Scalar f_mu;
+            cv::meanStdDev(channel, f_mu, cv::noArray());
+            channel += (originalBackgroundLevel - (float)f_mu[0]);
+            cv::max(channel, 0.0f, channel);
+        });
+
+        cv::Mat result;
+        cv::merge(channels, result);
+        qCDebug(KSTARS_FITS) << QString("Gradient removal in %1 ms").arg(timer.elapsed());
+        return result;
+    }
+    catch (const cv::Exception &ex)
+    {
+        qCDebug(KSTARS_FITS) << QString("openCV exception %1 called from %2").arg(ex.what()).arg(__FUNCTION__);
+        return image;
     }
 }
 
@@ -2146,7 +2815,7 @@ cv::Mat FITSStack::calculatePSF(const cv::Mat &image, int patchSize)
                 if (i == j)
                     continue;
                 if (starCenters[j]->x >= minx && starCenters[j]->x <= maxx &&
-                    starCenters[j]->y >= miny && starCenters[j]->y <= maxy)
+                        starCenters[j]->y >= miny && starCenters[j]->y <= maxy)
                 {
                     // Star j lies in star i's patch so ignore star i
                     keepStar = false;
@@ -2206,7 +2875,7 @@ cv::Mat FITSStack::wienerDeconvolution(const cv::Mat &image, const cv::Mat &psf)
         int m = cv::getOptimalDFTSize(image.rows);
         int n = cv::getOptimalDFTSize(image.cols);
         cv::copyMakeBorder(image, imagePadded, 0, m - image.rows, 0, n - image.cols,
-                                                                cv::BORDER_CONSTANT, cv::Scalar::all(0));
+                           cv::BORDER_CONSTANT, cv::Scalar::all(0));
 
         // At the end, scale back to original range if needed
         // Centre the PSF in an image of the same size as imagePadded
@@ -2226,8 +2895,12 @@ cv::Mat FITSStack::wienerDeconvolution(const cv::Mat &image, const cv::Mat &psf)
 
         // Swap diagonally opposite quadrants (0<->3, 1<->2)
         cv::Mat tmp;
-        q0.copyTo(tmp); q3.copyTo(q0); tmp.copyTo(q3);
-        q1.copyTo(tmp); q2.copyTo(q1); tmp.copyTo(q2);
+        q0.copyTo(tmp);
+        q3.copyTo(q0);
+        tmp.copyTo(q3);
+        q1.copyTo(tmp);
+        q2.copyTo(q1);
+        tmp.copyTo(q2);
 
         // Split into channels: 1 for mono, 3 for colour
         std::vector<cv::Mat> channels;
@@ -2333,8 +3006,15 @@ cv::Mat FITSStack::wienerDeconvolution(const cv::Mat &image, const cv::Mat &psf)
     }
 }
 
-void FITSStack::redoPostProcessStack(const LiveStackPPData &ppParams)
+void FITSStack::redoPostProcessStack(const StackPPData &ppParams, const PostProcessProgressCallback &onProgress,
+                                     const PostProcessCancelCallback &isCancelled)
 {
+    // Dispatched via QtConcurrent::run(), one call per channel, potentially several at
+    // once (see FITSData::redoPostProcessStack()) — same nested-blockingMap deadlock risk
+    // postProcessImage() carries in stack()/stackn() above, so the same "give up the pool
+    // slot while blocked" guard applies here.
+    ThreadPoolSlotRelinquisher threadPoolSlot;
+
     // Get the current user options for post processing
     m_StackData.postProcessing = ppParams;
 
@@ -2346,30 +3026,36 @@ void FITSStack::redoPostProcessStack(const LiveStackPPData &ppParams)
 
     if (!m_StackedImage32F.empty())
     {
-        cv::Mat finalImage = postProcessImage(m_StackedImage32F);
-        finalImage.copyTo(m_StackedImageFinal);
+        cv::Mat finalImage = postProcessImage(m_StackedImage32F, onProgress, isCancelled);
+        // Empty means either cancelled or failed (see postProcessImage()) — leave
+        // m_StackedImageFinal as whatever it was before this call rather than
+        // overwrite it with nothing.
+        if (!finalImage.empty())
+            finalImage.copyTo(m_StackedImageFinal);
     }
 }
 
 // We're done with the original stack so tidy up and keep data necessary to add individual
 // subs to the interim stack as they arrive
-void FITSStack::setupRunningStack(const int numSubs, const float totalWeight)
+void FITSStack::setupRunningStack(const int numSubs, const float totalWeight, const cv::Mat &hitMap)
 {
     setInitalStackDone(true);
     m_RunningStackImageData.numSubs = numSubs;
     m_RunningStackImageData.ref_hfr = 0;
     m_RunningStackImageData.ref_numStars = 0;
     m_RunningStackImageData.totalWeight = totalWeight;
+    if (m_StackData.normalization == StackNormalization::LINEAR && !hitMap.empty())
+        m_RunningStackImageData.hitMap = hitMap.clone();
 
-    // Initialize latent for incremental ImageMM
-    if (!m_StackedImage32F.empty())
-        m_RunningStackImageData.imageMMState.latent = m_StackedImage32F.clone();
-    else
-        m_RunningStackImageData.imageMMState.latent = cv::Mat::zeros(
-            m_StackImageData[0].image.size(), m_StackImageData[0].image.type());
-
-    if (m_StackData.stackingMethod == LiveStackStackingMethod::IMAGEMM)
+    if (m_StackData.stackingMethod == StackingMethod::IMAGEMM)
     {
+        // Initialize latent for incremental ImageMM (only ImageMM reads it)
+        if (!m_StackedImage32F.empty())
+            m_RunningStackImageData.imageMMState.latent = m_StackedImage32F.clone();
+        else
+            m_RunningStackImageData.imageMMState.latent = cv::Mat::zeros(
+                    m_StackImageData[0].image.size(), m_StackImageData[0].image.type());
+
         // Copy subs to running buffer for ImageMM
         m_RunningStackImageData.runningSubs.clear();
         for (int i = 0; i < numSubs; ++i)
@@ -2377,8 +3063,8 @@ void FITSStack::setupRunningStack(const int numSubs, const float totalWeight)
             StackImageData sub;
             sub.image = m_StackImageData[i].image;
             sub.psfKernel = m_StackImageData[i].psfKernel.empty()
-                                   ? buildPSFFromHFR(m_StackImageData[i].hfr)
-                                   : m_StackImageData[i].psfKernel;
+                            ? buildPSFFromHFR(m_StackImageData[i].hfr)
+                            : m_StackImageData[i].psfKernel;
             sub.weight = m_StackImageData[i].weight;
             m_RunningStackImageData.runningSubs.append(sub);
         }
@@ -2388,15 +3074,17 @@ void FITSStack::setupRunningStack(const int numSubs, const float totalWeight)
     tidyUpInitalStack();
 }
 
-void FITSStack::updateRunningStack(const int numSubs, const float totalWeight)
+void FITSStack::updateRunningStack(const int numSubs, const float totalWeight, const cv::Mat &hitMap)
 {
     try
     {
         // Update running stack metadata
         m_RunningStackImageData.numSubs += numSubs;
         m_RunningStackImageData.totalWeight = totalWeight;
+        if (m_StackData.normalization == StackNormalization::LINEAR && !hitMap.empty())
+            m_RunningStackImageData.hitMap = hitMap.clone();
 
-        if (m_StackData.stackingMethod == LiveStackStackingMethod::IMAGEMM)
+        if (m_StackData.stackingMethod == StackingMethod::IMAGEMM)
         {
             // Merge new subs from m_StackImageData into runningSubs
             for (auto &newSub : m_StackImageData)
@@ -2429,7 +3117,7 @@ void FITSStack::updateRunningStack(const int numSubs, const float totalWeight)
     catch (const cv::Exception &ex)
     {
         qCDebug(KSTARS_FITS)
-            << QString("OpenCV exception %1 in %2").arg(ex.what()).arg(__FUNCTION__);
+                << QString("OpenCV exception %1 in %2").arg(ex.what()).arg(__FUNCTION__);
     }
 }
 
@@ -2451,8 +3139,30 @@ void FITSStack::tidyUpInitalStack()
     m_StackImageData.clear();
 }
 
+// Free everything only needed to fold further subs in — see the header for when that
+// is safe. m_StackedImage32F stays so redoPostProcessStack() keeps working.
+void FITSStack::releaseBatchState()
+{
+    tidyUpInitalStack();
+    tidyUpRunningStack();
+    m_RunningStackImageData.runningSubs.clear();
+    m_SigmaClip32FC3.clear();
+    m_StackedImageFinal.release();
+    m_ImageMMMean32F.release();
+    m_ImageMMVar32F.release();
+    m_MasterDark.release();
+    m_MasterFlatInv.release();
+}
+
+void FITSStack::releaseLinearStack()
+{
+    releaseBatchState();
+    m_StackedImage32F.release();
+}
+
 // Release FITS and openCV memory used in the running stack
 void FITSStack::tidyUpRunningStack()
 {
     m_RunningStackImageData.imageMMState = {};
+    m_RunningStackImageData.hitMap.release();
 }

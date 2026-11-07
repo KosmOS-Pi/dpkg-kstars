@@ -32,6 +32,9 @@
 #include <KActionMenu>
 #include <KToggleAction>
 #include <KToolBar>
+#include <KRecentFilesAction>
+#include <KSharedConfig>
+#include <KConfigGroup>
 #include <QActionGroup>
 
 #include <QMenu>
@@ -155,16 +158,28 @@ void KStars::initActions()
             << i18n("Open Image(s)...") << QIcon::fromTheme("document-open")
             << QKeySequence(Qt::CTRL | Qt::Key_O);
 
+    // Recently opened FITS files, with a built-in "Clear List" action.
+    m_RecentFilesAction = new KRecentFilesAction(QIcon::fromTheme("document-open-recent"), i18n("Open &Recent"), this);
+    m_RecentFilesAction->setMaxItems(10);
+    actionCollection()->addAction("open_recent", m_RecentFilesAction);
+    connect(m_RecentFilesAction, &KRecentFilesAction::urlSelected, this, &KStars::slotOpenRecent);
+    connect(m_RecentFilesAction, &KRecentFilesAction::recentListCleared, this, [this]()
+    {
+        m_RecentFilesAction->saveEntries(KSharedConfig::openConfig()->group(QStringLiteral("Recent Files")));
+    });
+    m_RecentFilesAction->loadEntries(KSharedConfig::openConfig()->group(QStringLiteral("Recent Files")));
+
     actionCollection()->addAction("blink_directory", this, SLOT(slotBlink()))
             << i18n("Open/Blink Directory") << QIcon::fromTheme("folder-open")
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+            << QKeySequence(QKeyCombination(Qt::CTRL | Qt::ALT, Qt::Key_O));
+#else
             << QKeySequence(Qt::CTRL | Qt::Key_O | Qt::AltModifier);
+#endif
 
-#if defined(HAVE_WCSLIB) && defined(HAVE_OPENCV)
     actionCollection()->addAction("live_stacker", this, SLOT(slotStack()))
             << i18n("Live Stacker...") << QIcon::fromTheme("folder-open")
             << QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_K);
-#endif
-
 #endif
     actionCollection()->addAction("export_image", this, SLOT(slotExportImage()))
             << i18n("&Save Sky Image...")
@@ -842,7 +857,7 @@ void KStars::repopulateFOV()
 
     // Iterate through FOVs
     fovActionMenu->menu()->clear();
-    foreach (FOV *fov, data()->availFOVs)
+    for (auto fov : data()->availFOVs)
     {
         KToggleAction *kta = actionCollection()->add<KToggleAction>("fov:" + fov->name());
         kta->setText(fov->name());

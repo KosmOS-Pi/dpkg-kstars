@@ -14,7 +14,7 @@
 #endif
 
 Supernova::Supernova(const QString &sName, dms ra, dms dec, const QString &type, const QString &hostGalaxy,
-                     const QString &date, float sRedShift, float sMag, const QDateTime& _discoveryDate)
+                     const QString &date, float sRedShift, float sMag, const QDateTime &_discoveryDate)
     : SkyObject(SkyObject::SUPERNOVA, ra, dec, sMag, sName), type(type), hostGalaxy(hostGalaxy), date(date),
       redShift(sRedShift)
 {
@@ -36,7 +36,8 @@ void Supernova::initPopupMenu(KSPopupMenu *pmenu)
 #endif
 }
 
-QString Supernova::url() {
+QString Supernova::url()
+{
     // usually names are like "SN 2023xyz" or "AT 2023xyz"
     QString basename;
     if (!(name().startsWith("19") || name().startsWith("20")))

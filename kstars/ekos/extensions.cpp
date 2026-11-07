@@ -1,5 +1,6 @@
 #include "extensions.h"
 #include "auxiliary/kspaths.h"
+#include "auxiliary/ksutils.h"
 #include "kstars_debug.h"
 #include "version.h"
 
@@ -15,15 +16,15 @@ extensions::extensions(QObject *parent) : QObject{ parent }
 
     connect(extensionProcess, &QProcess::started, this, [ = ]()
     {
-        emit extensionStateChanged(Ekos::EXTENSION_STARTED);
+        Q_EMIT extensionStateChanged(Ekos::EXTENSION_STARTED);
     });
     connect(extensionProcess, static_cast<void (QProcess::*)(int, QProcess::ExitStatus)>(&QProcess::finished), this, [ = ]()
     {
-        emit extensionStateChanged(Ekos::EXTENSION_STOPPED);
+        Q_EMIT extensionStateChanged(Ekos::EXTENSION_STOPPED);
     });
     connect(extensionProcess, &QProcess::readyRead, this, [this]
     {
-        emit extensionOutput(extensionProcess->readAll());
+        Q_EMIT extensionOutput(extensionProcess->readAll());
     });
 }
 
@@ -59,7 +60,7 @@ bool extensions::discover()
             qCDebug(KSTARS) << "Found extension(s): " << filesExe;
 
             // Remove any executable without a .conf fileROCm
-            foreach (QString exe, filesExe)
+            for (auto exe : filesExe)
             {
                 if (!filesConf.contains(QString(exe).append(".conf")))
                 {
@@ -72,7 +73,7 @@ bool extensions::discover()
             {
 
                 // Remove any .conf files that don't share filename with an executable
-                foreach (QString conf, filesConf)
+                for (auto conf : filesConf)
                 {
                     if (!filesExe.contains(QString(conf).remove(".conf")))
                     {
@@ -88,7 +89,7 @@ bool extensions::discover()
                 }
 
                 //Check if any executable doesn't have a valid .conf
-                foreach (QString exe, filesExe)
+                for (auto exe : filesExe)
                 {
                     if (!filesConf.contains(QString(exe).append(".conf")))
                     {
@@ -99,12 +100,12 @@ bool extensions::discover()
                 // Check if we have any executables with valid .conf files and build map
                 if (! filesExe.isEmpty() && (filesExe.count() == filesConf.count()))
                 {
-                    foreach (QString exe, filesExe)
+                    for (auto exe : filesExe)
                     {
                         extDetails m_ext;
 
                         QString iconName = "";
-                        foreach (QString name, filesIcons)
+                        for (auto name : filesIcons)
                         {
                             if (name.contains(exe))
                             {
@@ -196,7 +197,7 @@ bool extensions::confValid(const QString &filePath)
                     if (minVersionElements.count() == 3)
                     {
                         QList <int> minVersionElementInts;
-                        foreach (QString element, minVersionElements)
+                        for (auto element : minVersionElements)
                         {
                             if (element.toInt() || element == "0")
                             {
@@ -208,7 +209,7 @@ bool extensions::confValid(const QString &filePath)
                         {
                             QStringList KStarsVersionElements = QString(KSTARS_VERSION).split(".");
                             QList <int> KStarsVersionElementInts;
-                            foreach (QString element, KStarsVersionElements)
+                            for (auto element : KStarsVersionElements)
                             {
                                 if (element.toInt() || element == "0")
                                 {
@@ -224,12 +225,14 @@ bool extensions::confValid(const QString &filePath)
                             if (KStarsVerTot >= minVerTot)
                             {
                                 valid = true;
-                            } else qCDebug(KSTARS) << QString(".conf file %1 requires a minimum KStars version of %2").arg(filePath, minVersion);
+                            }
+                            else qCDebug(KSTARS) << QString(".conf file %1 requires a minimum KStars version of %2").arg(filePath, minVersion);
                         }
                     }
                 }
             }
-            if (!valid) qCDebug(KSTARS) << QString(".conf file %1 does not contain a valid minimum_kstars_version string").arg(filePath);
+            if (!valid) qCDebug(KSTARS) << QString(".conf file %1 does not contain a valid minimum_kstars_version string").arg(
+                                                filePath);
         }
         else qCDebug(KSTARS) << QString("Can't access .conf file %1").arg(filePath);
     }
@@ -272,14 +275,14 @@ void extensions::run(const QString &extension)
     else
     {
         extensionProcess->setProcessChannelMode(QProcess::MergedChannels);
-        extensionProcess->start(processPath, arguments);
+        KSUtils::startProcess(*extensionProcess, processPath);
     }
-    emit extensionStateChanged(Ekos::EXTENSION_START_REQUESTED);
+    Q_EMIT extensionStateChanged(Ekos::EXTENSION_START_REQUESTED);
 }
 
 void extensions::stop()
 {
-    emit extensionStateChanged(Ekos::EXTENSION_STOP_REQUESTED);
+    Q_EMIT extensionStateChanged(Ekos::EXTENSION_STOP_REQUESTED);
 }
 
 void extensions::kill()

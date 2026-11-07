@@ -142,7 +142,7 @@ void CameraState::initCapturePreparation()
     initPlaceholderPath();
 
     if (Options::enforceGuideDeviation() && isGuidingOn() == false)
-        emit newLog(i18n("Warning: Guide deviation is selected but autoguide process was not started."));
+        Q_EMIT newLog(i18n("Warning: Guide deviation is selected but autoguide process was not started."));
 }
 
 void CameraState::setCaptureState(CaptureState value)
@@ -153,7 +153,7 @@ void CameraState::setCaptureState(CaptureState value)
     {
         case CAPTURE_IDLE:
         case CAPTURE_ABORTED:
-            emit resetNonGuidedDither();
+            Q_EMIT resetNonGuidedDither();
         /* Fall through */
         case CAPTURE_SUSPENDED:
         case CAPTURE_PAUSED:
@@ -166,7 +166,7 @@ void CameraState::setCaptureState(CaptureState value)
             pause_planned = (m_CaptureState == CAPTURE_PAUSE_PLANNED);
             break;
         case CAPTURE_DITHERING:
-            emit requestAction(CAPTURE_ACTION_DITHER_REQUEST);
+            Q_EMIT requestAction(CAPTURE_ACTION_DITHER_REQUEST);
         default:
             // do nothing
             break;
@@ -179,12 +179,12 @@ void CameraState::setCaptureState(CaptureState value)
                                            m_CaptureState) << "to" << getCaptureStatusString(value);
         m_CaptureState = value;
         getMeridianFlipState()->setCaptureState(m_CaptureState);
-        emit newStatus(m_CaptureState);
+        Q_EMIT newStatus(m_CaptureState);
         // reset to planned state if necessary
         if (pause_planned)
         {
             m_CaptureState = CAPTURE_PAUSE_PLANNED;
-            emit newStatus(m_CaptureState);
+            Q_EMIT newStatus(m_CaptureState);
         }
     }
 }
@@ -285,25 +285,19 @@ void CameraState::setCurrentFilterPosition(int position, const QString &name, co
 
 void CameraState::dustCapStateChanged(ISD::DustCap::Status status)
 {
+    setDustCapState(status);
     switch (status)
     {
         case ISD::DustCap::CAP_ERROR:
-            setDustCapState(CAP_ERROR);
-            emit newLog(i18n("Dust cap error."));
+            Q_EMIT newLog(i18n("Dust cap error."));
             break;
         case ISD::DustCap::CAP_PARKED:
-            setDustCapState(CAP_PARKED);
-            emit newLog(i18n("Dust cap parked."));
+            Q_EMIT newLog(i18n("Dust cap parked."));
             break;
         case ISD::DustCap::CAP_IDLE:
-            setDustCapState(CAP_IDLE);
-            emit newLog(i18n("Dust cap unparked."));
+            Q_EMIT newLog(i18n("Dust cap unparked."));
             break;
-        case ISD::DustCap::CAP_UNPARKING:
-            setDustCapState(CAP_UNPARKING);
-            break;
-        case ISD::DustCap::CAP_PARKING:
-            setDustCapState(CAP_PARKING);
+        default:
             break;
     }
 }
@@ -339,7 +333,7 @@ void CameraState::setObserverName(const QString &value)
 void CameraState::setBusy(bool busy)
 {
     m_Busy = busy;
-    emit captureBusy(busy);
+    Q_EMIT captureBusy(busy);
 }
 
 
@@ -479,7 +473,7 @@ void CameraState::updateMeridianFlipStage(const MeridianFlipState::MFStage &stag
             break;
 
         case MeridianFlipState::MF_INITIATED:
-            emit meridianFlipStarted();
+            Q_EMIT meridianFlipStarted();
             break;
 
         case MeridianFlipState::MF_COMPLETED:
@@ -516,7 +510,7 @@ void CameraState::updateMeridianFlipStage(const MeridianFlipState::MFStage &stag
             break;
     }
     // forward the new stage
-    emit newMeridianFlipStage(stage);
+    Q_EMIT newMeridianFlipStage(stage);
 }
 
 bool CameraState::checkMeridianFlipActive()
@@ -546,7 +540,7 @@ bool CameraState::checkMeridianFlipReady()
     // Reset frame if we need to do focusing later on
     if (m_refocusState->isInSequenceFocus() ||
             (Options::enforceRefocusEveryN() && m_refocusState->getRefocusEveryNTimerElapsedSec() > 0))
-        emit resetFocusFrame();
+        Q_EMIT resetFocusFrame();
 
     // signal that meridian flip may take place
     if (getMeridianFlipState()->getMeridianFlipStage() == MeridianFlipState::MF_REQUESTED)
@@ -558,19 +552,37 @@ bool CameraState::checkMeridianFlipReady()
 
 bool CameraState::checkPostMeridianFlipActions()
 {
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Checking post-meridian flip actions, MF stage:"
+                                 << MeridianFlipState::MFStageString(getMeridianFlipState()->getMeridianFlipStage())
+                                 << "Capture state:" << getCaptureStatusString(m_CaptureState)
+                                 << "Guide state:" << Ekos::getGuideStatusString(m_GuideState);
+
     // step 1: If dome is syncing, wait until it stops
     if (hasDome && (m_domeState == ISD::Dome::DOME_MOVING_CW || m_domeState == ISD::Dome::DOME_MOVING_CCW))
+    {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF: Dome is moving, waiting for dome to stop...";
         return true;
+    }
+    else if (hasDome)
+    {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF: Dome sync completed or idle";
+    }
 
     // step 2: check if post flip alignment is running
     if (m_CaptureState == CAPTURE_ALIGNING || checkAlignmentAfterFlip())
+    {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF: Alignment is running or being started";
         return true;
+    }
 
-    // step 2: check if post flip guiding is running
+    // step 3: check if post flip guiding is running
     // MF_NONE is set as soon as guiding is running and the guide deviation is below the limit
     if (getMeridianFlipState()->getMeridianFlipStage() >= MeridianFlipState::MF_COMPLETED && m_GuideState != GUIDE_GUIDING
             && checkGuidingAfterFlip())
+    {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF: Guiding is being started or calibrating";
         return true;
+    }
 
     // step 4: in case that a meridian flip has been completed and a guide deviation limit is set, we wait
     //         until the guide deviation is reported to be below the limit (@see setGuideDeviation(double, double)).
@@ -579,23 +591,42 @@ bool CameraState::checkPostMeridianFlipActions()
             && getMeridianFlipState()->getMeridianFlipStage() == MeridianFlipState::MF_GUIDING)
     {
         if (Options::enforceGuideDeviation() || Options::enforceStartGuiderDrift())
+        {
+            qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF: Waiting for guide deviation to settle below limits"
+                                         << "(enforceGuideDeviation:" << Options::enforceGuideDeviation()
+                                         << "enforceStartGuiderDrift:" << Options::enforceStartGuiderDrift() << ")";
             return true;
+        }
         else
+        {
+            qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF: Guide deviation check not enforced, meridian flip complete";
             updateMeridianFlipStage(MeridianFlipState::MF_NONE);
+        }
     }
 
     // all actions completed or no flip running
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF: All actions completed or no flip running";
     return false;
 }
 
 bool CameraState::checkGuidingAfterFlip()
 {
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Checking guiding after flip, MF stage:"
+                                 << MeridianFlipState::MFStageString(getMeridianFlipState()->getMeridianFlipStage())
+                                 << "Guide state:" << Ekos::getGuideStatusString(m_GuideState)
+                                 << "resumeGuidingAfterFlip:" << getMeridianFlipState()->resumeGuidingAfterFlip();
+
     // if no meridian flip has completed, we do not touch guiding
     if (getMeridianFlipState()->getMeridianFlipStage() < MeridianFlipState::MF_COMPLETED)
+    {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF guiding: Meridian flip not yet completed, skipping guiding check";
         return false;
+    }
+
     // If we're not autoguiding then we're done
     if (getMeridianFlipState()->resumeGuidingAfterFlip() == false)
     {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF guiding: Guiding resume not required, skipping post-flip guiding";
         getMeridianFlipState()->updateMeridianFlipStage(MeridianFlipState::MF_NONE);
         return false;
     }
@@ -604,12 +635,13 @@ bool CameraState::checkGuidingAfterFlip()
     if (getMeridianFlipState()->getMeridianFlipStage() >= MeridianFlipState::MF_COMPLETED
             && getMeridianFlipState()->getMeridianFlipStage() < MeridianFlipState::MF_GUIDING)
     {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF guiding: Starting post-flip re-calibration and guiding...";
         appendLogText(i18n("Performing post flip re-calibration and guiding..."));
 
         setCaptureState(CAPTURE_CALIBRATING);
 
         getMeridianFlipState()->updateMeridianFlipStage(MeridianFlipState::MF_GUIDING);
-        emit guideAfterMeridianFlip();
+        Q_EMIT guideAfterMeridianFlip();
         return true;
     }
     else if (m_CaptureState == CAPTURE_CALIBRATING)
@@ -617,20 +649,32 @@ bool CameraState::checkGuidingAfterFlip()
         if (getGuideState() == GUIDE_CALIBRATION_ERROR || getGuideState() == GUIDE_ABORTED)
         {
             // restart guiding after failure
+            qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF guiding: Calibration error or aborted, restarting guiding...";
             appendLogText(i18n("Post meridian flip calibration error. Restarting..."));
-            emit guideAfterMeridianFlip();
+            Q_EMIT guideAfterMeridianFlip();
             return true;
         }
         else if (getGuideState() != GUIDE_GUIDING)
+        {
             // waiting for guiding to start
+            qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF guiding: Waiting for guiding to start (state:"
+                                         << Ekos::getGuideStatusString(m_GuideState) << ")";
             return true;
+        }
         else
+        {
             // guiding is running
+            qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF guiding: Guiding is now running successfully";
             return false;
+        }
     }
     else
+    {
         // in all other cases, do not touch
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF guiding: No action needed, capture state:" << getCaptureStatusString(
+                                         m_CaptureState);
         return false;
+    }
 }
 
 void CameraState::processGuidingFailed()
@@ -647,14 +691,14 @@ void CameraState::processGuidingFailed()
               m_CaptureState == CAPTURE_SUSPENDED || m_CaptureState == CAPTURE_PAUSED))
     {
         appendLogText(i18n("Autoguiding stopped. Aborting..."));
-        emit abortCapture();
+        Q_EMIT abortCapture();
     }
     else if (getMeridianFlipState()->getMeridianFlipStage() == MeridianFlipState::MF_GUIDING)
     {
         if (increaseAlignmentRetries() >= 3)
         {
             appendLogText(i18n("Post meridian flip calibration error. Aborting..."));
-            emit abortCapture();
+            Q_EMIT abortCapture();
         }
     }
 }
@@ -675,7 +719,7 @@ void CameraState::updateAdaptiveFocusState(bool success)
         m_activeJob->setAutoFocusReady(true);
 
     setFocusState(FOCUS_COMPLETE);
-    emit newLog(i18n(success ? "Adaptive focus complete." : "Adaptive focus failed. Continuing..."));
+    Q_EMIT newLog(i18n(success ? "Adaptive focus complete." : "Adaptive focus failed. Continuing..."));
 }
 
 void CameraState::updateFocusState(FocusState state)
@@ -698,9 +742,9 @@ void CameraState::updateFocusState(FocusState state)
             {
                 // Meridian flip will abort focusing. In this case, after the meridian flip has completed capture
                 // will restart the re-focus attempt. Therefore we only abort capture if meridian flip is not running.
-                emit newFocusStatus(state);
+                Q_EMIT newFocusStatus(state);
                 appendLogText(i18n("Autofocus failed. Aborting exposure..."));
-                emit abortCapture();
+                Q_EMIT abortCapture();
             }
             break;
         case FOCUS_COMPLETE:
@@ -720,7 +764,7 @@ void CameraState::updateFocusState(FocusState state)
                 m_refocusState->addHFRValue(getFocusFilterName());
                 updateHFRThreshold();
             }
-            emit newFocusStatus(state);
+            Q_EMIT newFocusStatus(state);
             break;
         default:
             break;
@@ -781,29 +825,47 @@ bool CameraState::startFocusIfRequired()
     // 3. Capture is preview only
     if (m_activeJob == nullptr || m_activeJob->getFrameType() != FRAME_LIGHT
             || m_activeJob->jobType() == SequenceJob::JOBTYPE_PREVIEW)
+    {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Focus check: Skipping focus (no active job, non-LIGHT frame, or preview mode)";
         return false;
+    }
 
     RefocusState::RefocusReason reason = m_refocusState->checkFocusRequired();
-
-    // no focusing necessary
-    if (reason == RefocusState::REFOCUS_NONE)
-        return false;
-
-    // clear the flag for refocusing after the meridian flip
-    m_refocusState->setRefocusAfterMeridianFlip(false);
 
     // Post meridian flip we need to reset filter _before_ running in-sequence focusing
     // as it could have changed for whatever reason (e.g. alignment used a different filter).
     // Then when focus process begins with the _target_ filter in place, it should take all the necessary actions to make it
     // work for the next set of captures. This is direct reset to the filter device, not via Filter Manager.
-    if (getMeridianFlipState()->getMeridianFlipStage() != MeridianFlipState::MF_NONE)
+    // Note: By the time this code runs, MF stage has already transitioned to MF_NONE.
+    // We detect a post-MF refocus via the refocus reason instead.
+    if (reason == RefocusState::REFOCUS_POST_MF)
     {
         int targetFilterPosition = m_activeJob->getTargetFilter();
         if (targetFilterPosition > 0 && targetFilterPosition != getCurrentFilterPosition())
-            emit newFilterPosition(targetFilterPosition);
+        {
+            qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF focus: Resetting filter from position" << getCurrentFilterPosition()
+                                         << "to target position" << targetFilterPosition;
+            Q_EMIT newFilterPosition(targetFilterPosition);
+        }
     }
 
-    emit abortFastExposure();
+    // no focusing necessary
+    if (reason == RefocusState::REFOCUS_NONE)
+    {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Focus check: No focus required at this time";
+        return false;
+    }
+
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Focus check: Focus required, reason:" << reason
+                                 << "refocusAfterMeridianFlip flag:" << m_refocusState->isRefocusAfterMeridianFlip();
+
+    // clear the flag for refocusing after the meridian flip
+    if (reason == RefocusState::REFOCUS_POST_MF)
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF focus: Starting post-meridian flip autofocus";
+
+    m_refocusState->setRefocusAfterMeridianFlip(false);
+
+    Q_EMIT abortFastExposure();
     updateFocusState(FOCUS_PROGRESS);
     QString reasonInfo;
     AutofocusReason afReason;
@@ -812,12 +874,12 @@ bool CameraState::startFocusIfRequired()
     {
         case RefocusState::REFOCUS_HFR:
             m_refocusState->resetInSequenceFocusCounter();
-            emit checkFocus(Options::hFRDeviation());
-            qCDebug(KSTARS_EKOS_CAPTURE) << "In-sequence focusing started...";
+            Q_EMIT checkFocus(Options::hFRDeviation());
+            qCDebug(KSTARS_EKOS_CAPTURE) << "In-sequence focusing started (HFR check)...";
             break;
         case RefocusState::REFOCUS_ADAPTIVE:
             m_refocusState->setAdaptiveFocusDone(true);
-            emit adaptiveFocus();
+            Q_EMIT adaptiveFocus();
             qCDebug(KSTARS_EKOS_CAPTURE) << "Adaptive focus started...";
             break;
         case RefocusState::REFOCUS_USER_REQUEST:
@@ -826,17 +888,24 @@ bool CameraState::startFocusIfRequired()
         case RefocusState::REFOCUS_POST_MF:
             // If we are over 30 mins since last autofocus, we'll reset frame.
             if (m_refocusState->getRefocusEveryNTimerElapsedSec() >= 1800)
-                emit resetFocusFrame();
+            {
+                qCDebug(KSTARS_EKOS_CAPTURE) << "Refocus: Resetting focus frame (last focus > 30 mins ago)";
+                Q_EMIT resetFocusFrame();
+            }
 
             // force refocus
             afReason = getAFReason(reason, reasonInfo);
-            emit runAutoFocus(afReason, reasonInfo);
+            Q_EMIT runAutoFocus(afReason, reasonInfo);
             // restart in sequence counting
             m_refocusState->resetInSequenceFocusCounter();
-            qCDebug(KSTARS_EKOS_CAPTURE) << "Refocusing started...";
+            if (reason == RefocusState::REFOCUS_POST_MF)
+                qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF autofocus started (reason: post-meridian flip)";
+            else
+                qCDebug(KSTARS_EKOS_CAPTURE) << "Autofocus started (reason:" << reason << reasonInfo << ")";
             break;
         default:
             // this should not happen, since this case is handled above
+            qCWarning(KSTARS_EKOS_CAPTURE) << "Unexpected focus reason, skipping focus";
             return false;
     }
 
@@ -870,7 +939,7 @@ void CameraState::updateHFRThreshold()
     }
     value += value * (Options::hFRThresholdPercentage() / 100.0);
     Options::setHFRDeviation(value);
-    emit newLimitFocusHFR(value); // Updates the limits UI with the new HFR threshold
+    Q_EMIT newLimitFocusHFR(value); // Updates the limits UI with the new HFR threshold
 }
 
 QString CameraState::getFocusFilterName()
@@ -890,21 +959,29 @@ QString CameraState::getFocusFilterName()
 
 bool CameraState::checkAlignmentAfterFlip()
 {
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Checking alignment after flip, MF stage:"
+                                 << MeridianFlipState::MFStageString(getMeridianFlipState()->getMeridianFlipStage())
+                                 << "Capture state:" << getCaptureStatusString(m_CaptureState)
+                                 << "resumeAlignmentAfterFlip:" << getMeridianFlipState()->resumeAlignmentAfterFlip();
+
     // if no meridian flip has completed, we do not touch guiding
     if (getMeridianFlipState()->getMeridianFlipStage() < MeridianFlipState::MF_COMPLETED)
     {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF alignment: Meridian flip not yet completed, skipping alignment check";
         return false;
     }
+
     // If we do not need to align then we're done
     if (getMeridianFlipState()->resumeAlignmentAfterFlip() == false)
     {
-        qCDebug(KSTARS_EKOS_CAPTURE) << "No alignment after flip required.";
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF alignment: Alignment resume not required, skipping post-flip alignment";
         return false;
     }
 
     // if we are waiting for a calibration, start it
     if (m_CaptureState < CAPTURE_ALIGNING)
     {
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF alignment: Starting post-flip re-alignment...";
         appendLogText(i18n("Performing post flip re-alignment..."));
 
         setCaptureState(CAPTURE_ALIGNING);
@@ -913,8 +990,11 @@ bool CameraState::checkAlignmentAfterFlip()
         return true;
     }
     else
+    {
         // in all other cases, do not touch
+        qCDebug(KSTARS_EKOS_CAPTURE) << "Post-MF alignment: Already aligning or past that stage, no action needed";
         return false;
+    }
 }
 
 void CameraState::checkGuideDeviationTimeout()
@@ -936,7 +1016,7 @@ void CameraState::checkGuideDeviationTimeout()
 void CameraState::setGuideDeviation(double deviation_rms)
 {
     // communicate the new guiding deviation
-    emit newGuiderDrift(deviation_rms);
+    Q_EMIT newGuiderDrift(deviation_rms);
 
     const QString deviationText = QString("%1").arg(deviation_rms, 0, 'f', 3);
 
@@ -971,7 +1051,7 @@ void CameraState::setGuideDeviation(double deviation_rms)
             // Check if we need to start meridian flip. If yes, we need to start capturing
             // to ensure that capturing is recovered after the flip
             if (checkMeridianFlipReady())
-                emit startCapture();
+                Q_EMIT startCapture();
         }
 
         // in any case, do not proceed
@@ -1001,13 +1081,13 @@ void CameraState::setGuideDeviation(double deviation_rms)
         {
             appendLogText(i18n("Guiding deviation at capture startup %1 exceeded limit %2 arcsecs.",
                                deviationText, Options::startGuideDeviation()));
-            emit suspendCapture();
+            Q_EMIT suspendCapture();
             setGuidingDeviationDetected(true);
 
             // Check if we need to start meridian flip. If yes, we need to start capturing
             // to ensure that capturing is recovered after the flip
             if (checkMeridianFlipReady())
-                emit startCapture();
+                Q_EMIT startCapture();
             else
                 getGuideDeviationTimer().start();
             return;
@@ -1046,7 +1126,7 @@ void CameraState::setGuideDeviation(double deviation_rms)
                                    QString("%L1").arg(getGuideDeviationTimer().interval() / 1000.0, 0, 'f', 3),
                                    Options::guideDeviationReps()));
 
-                emit suspendCapture();
+                Q_EMIT suspendCapture();
 
                 resetSpikesDetected();
                 setGuidingDeviationDetected(true);
@@ -1054,7 +1134,7 @@ void CameraState::setGuideDeviation(double deviation_rms)
                 // Check if we need to start meridian flip. If yes, we need to start capturing
                 // to ensure that capturing is recovered after the flip
                 if (checkMeridianFlipReady())
-                    emit startCapture();
+                    Q_EMIT startCapture();
                 else
                     getGuideDeviationTimer().start();
             }
@@ -1095,7 +1175,7 @@ void CameraState::setGuideDeviation(double deviation_rms)
                                            "resuming exposure in %3 seconds.",
                                            deviationText, Options::startGuideDeviation(), seqDelay / 1000.0));
 
-                    emit startCapture();
+                    Q_EMIT startCapture();
                 }
             }
             return;
@@ -1122,7 +1202,7 @@ int CameraState::pendingJobCount()
 {
     int completedJobs = 0;
 
-    foreach (auto job, allJobs())
+    for (auto job : allJobs())
     {
         if (job->getStatus() == JOB_DONE)
             completedJobs++;
@@ -1216,7 +1296,7 @@ double CameraState::progressPercentage()
     int totalImageCount     = 0;
     int totalImageCompleted = 0;
 
-    foreach (auto job, allJobs())
+    for (auto job : allJobs())
     {
         totalImageCount += job->getCoreProperty(SequenceJob::SJ_Count).toInt();
         totalImageCompleted += job->getCompleted();
@@ -1246,7 +1326,7 @@ int CameraState::overallRemainingTime()
     int remaining = 0;
     double estimatedDownloadTime = averageDownloadTime();
 
-    foreach (auto job, allJobs())
+    for (auto job : allJobs())
         remaining += job->getJobRemainingTime(estimatedDownloadTime);
 
     return remaining;
@@ -1262,7 +1342,7 @@ QString CameraState::sequenceQueueStatus()
 
     int idle = 0, error = 0, complete = 0, aborted = 0, running = 0;
 
-    foreach (auto job, allJobs())
+    for (auto job : allJobs())
     {
         switch (job->getStatus())
         {
@@ -1415,7 +1495,7 @@ void CameraState::changeSequenceValue(int index, QString key, QString value)
     oneSequence[key] = value;
     seqArray.replace(index, oneSequence);
     setSequence(seqArray);
-    emit sequenceChanged(seqArray);
+    Q_EMIT sequenceChanged(seqArray);
 }
 
 void CameraState::addCapturedFrame(const QString &signature)
@@ -1443,7 +1523,7 @@ void CameraState::removeCapturedFrameCount(const QString &signature, uint16_t co
 void CameraState::appendLogText(const QString &message)
 {
     qCInfo(KSTARS_EKOS_CAPTURE()) << message;
-    emit newLog(message);
+    Q_EMIT newLog(message);
 }
 
 bool CameraState::isGuidingOn()
@@ -1506,7 +1586,7 @@ void CameraState::setAlignState(AlignState value)
                 if (increaseAlignmentRetries() >= 3)
                 {
                     appendLogText(i18n("Post-flip alignment failed."));
-                    emit abortCapture();
+                    Q_EMIT abortCapture();
                 }
                 else
                 {
@@ -1533,13 +1613,13 @@ void CameraState::setPrepareComplete(bool success)
     {
         qDebug(KSTARS_EKOS_CAPTURE) << "Capture preparation succeeded, start capturing.";
         setCaptureState(CAPTURE_PROGRESS);
-        emit executeActiveJob();
+        Q_EMIT executeActiveJob();
     }
     else
     {
         qWarning(KSTARS_EKOS_CAPTURE) << "Capture preparation failed, aborting.";
         setCaptureState(CAPTURE_ABORTED);
-        emit abortCapture();
+        Q_EMIT abortCapture();
     }
 
 }

@@ -61,9 +61,12 @@ class DarkLibrary : public QDialog, public Ui::DarkLibrary
          * @param targetChip Camera chip pointer to lookup for relevant information (binning, ROI..etc).
          * @param duration Duration is second to match it against the database.
          * @param darkData If a frame is found, load it from disk and store it in a shared FITSData pointer.
+         * @param failureReason If not nullptr and no frame is found, receives a short user-facing
+         * explanation why no frame matched (e.g. the gain the available frames were recorded at).
          * @return True if a suitable frame was found the loaded successfully, false otherwise.
          */
-        bool findDarkFrame(ISD::CameraChip *targetChip, double duration, QSharedPointer<FITSData> &darkData);
+        bool findDarkFrame(ISD::CameraChip *targetChip, double duration, QSharedPointer<FITSData> &darkData,
+                           QString *failureReason = nullptr);
 
         /**
          * @brief findDefectMap Search for a defect map that matches the passed parameters.
@@ -72,7 +75,7 @@ class DarkLibrary : public QDialog, public Ui::DarkLibrary
          * @param defectMap If a frame is found, load it from disk and store it in a shared DefectMap pointer.
          * @return True if a suitable frame was found the loaded successfully, false otherwise.
          */
-        bool findDefectMap(ISD::CameraChip *targetChip, double duration, QSharedPointer<DefectMap> &defectMap);        
+        bool findDefectMap(ISD::CameraChip *targetChip, double duration, QSharedPointer<DefectMap> &defectMap);
 
         void refreshFromDB();
         bool setCamera(ISD::Camera *device);
@@ -83,7 +86,7 @@ class DarkLibrary : public QDialog, public Ui::DarkLibrary
 
         void start();
         void setCameraPresets(const QJsonObject &settings);
-        QJsonObject getCameraPresets();        
+        QJsonObject getCameraPresets();
         void setDefectPixels(const QJsonObject &payload);
         QJsonArray getViewMasters();
         void getloadDarkViewMasterFITS(int index);
@@ -111,10 +114,10 @@ class DarkLibrary : public QDialog, public Ui::DarkLibrary
          */
         void stop();
 
-protected:
+    protected:
         virtual void closeEvent(QCloseEvent *ev) override;
 
-    signals:
+    Q_SIGNALS:
         void newLog(const QString &message);
         void newImage(const QSharedPointer<FITSData> &data);
         void newFrame(const QSharedPointer<FITSView> &view);
@@ -122,14 +125,14 @@ protected:
         void settingsUpdated(const QVariantMap &settings);
         void trainChanged();
 
-    public slots:
+    public Q_SLOTS:
         void processNewImage(const QSharedPointer<SequenceJob> &job, const QSharedPointer<FITSData> &data);
         void updateProperty(INDI::Property prop);
         void loadIndexInView(int row);
         void clearRow(int row = -1);
 
 
-    private slots:
+    private Q_SLOTS:
         void clearAll();
         void clearExpired();
         void openDarksFolder();
@@ -284,6 +287,9 @@ protected:
         ISD::CameraChip *m_TargetChip {nullptr};
         bool m_UseGuideHead {false};
         double GainSpinSpecialValue { INVALID_VALUE };
+        // A temperature spin box showing "--" (value at this sentinel) means "no target temperature",
+        // the same convention Capture uses for CCD_TEMPERATURE.
+        double TemperatureSpinSpecialValue { INVALID_VALUE };
 
         Capture *m_CaptureModule {nullptr};
         QSqlTableModel *darkFramesModel = nullptr;
@@ -293,8 +299,8 @@ protected:
         uint32_t m_DarkImagesCounter {0};
         bool m_RememberFITSViewer {true};
         bool m_RememberSummaryView {true};
-        bool m_JobsGenerated {false};        
-        QString m_DefectMapFilename, m_MasterDarkFrameFilename;        
+        bool m_JobsGenerated {false};
+        QString m_DefectMapFilename, m_MasterDarkFrameFilename;
         QSharedPointer<DarkView> m_DarkView;
         QPointer<QStatusBar> m_StatusBar;
         QPointer<QLabel> m_StatusLabel, m_FileLabel;
@@ -311,5 +317,15 @@ protected:
 
         // Do not add to cache if system memory falls below 250MB.
         static constexpr uint16_t CACHE_MEMORY_LIMIT {250};
+
+        /**
+         * @brief Sentinels stored in the darkframe table when a property was not available at capture
+         * time, and read back as "unknown" when matching frames. They MUST be kept in sync with the
+         * KSUserDB darkframe schema and its migrations (see KSUserDB::createUserDBTables() and the
+         * v309 migration in ksuserdb.cpp: gain INTEGER DEFAULT -1). Unknown temperature uses
+         * Ekos::INVALID_VALUE, unknown ISO is an empty string.
+         */
+        static constexpr int INVALID_GAIN {-1};
+        static constexpr int INVALID_BINNING {0};
 };
 }

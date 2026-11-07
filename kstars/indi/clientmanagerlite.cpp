@@ -43,7 +43,7 @@ DeviceInfoLite::~DeviceInfoLite()
 {
 }
 
-ClientManagerLite::ClientManagerLite(QQmlContext& main_context) : context(main_context)
+ClientManagerLite::ClientManagerLite(QQmlContext &main_context) : context(main_context)
 {
 #ifdef ANDROID
     defaultImageType      = ".jpeg";
@@ -232,7 +232,9 @@ void ClientManagerLite::webManagerReplyFinished()
                                          i18n("Active Profile: %1", activeProfileStr));
             indiControlPage->setProperty("webMActiveProfileLayoutVisible", true);
             indiControlPage->setProperty("webMProfileListVisible", false);
-        } else {
+        }
+        else
+        {
             // INDI Server is not running (offline)
             indiControlPage->setProperty("webMStatusText", i18n("Web Manager Status: Offline"));
             indiControlPage->setProperty("webMActiveProfileLayoutVisible", false);
@@ -245,7 +247,7 @@ void ClientManagerLite::webManagerReplyFinished()
     if (webMStopProfileReply.get() != nullptr)
     {
         webMStopProfileReply.release()->deleteLater();
-        indiControlPage->setProperty("webMStatusText", QString(i18n("Web Manager Status:")+' '+i18n("Offline")));
+        indiControlPage->setProperty("webMStatusText", QString(i18n("Web Manager Status:") + ' ' + i18n("Offline")));
         indiControlPage->setProperty("webMStatusTextVisible", true);
         indiControlPage->setProperty("webMActiveProfileLayoutVisible", false);
         context.setContextProperty("webMProfileModel", QVariant::fromValue(webMProfiles));
@@ -275,7 +277,7 @@ void ClientManagerLite::webManagerReplyFinished()
 
 TelescopeLite *ClientManagerLite::getTelescope()
 {
-    for (auto& devInfo : m_devices)
+    for (auto &devInfo : m_devices)
     {
         if (devInfo->telescope.get())
         {
@@ -290,18 +292,18 @@ void ClientManagerLite::setConnectedHost(const QString &connectedHost)
     m_connectedHost = connectedHost;
     setConnected(m_connectedHost.size() > 0);
 
-    emit connectedHostChanged(connectedHost);
+    Q_EMIT connectedHostChanged(connectedHost);
 }
 
 void ClientManagerLite::setConnected(bool connected)
 {
     m_connected = connected;
-    emit connectedChanged(connected);
+    Q_EMIT connectedChanged(connected);
 }
 
 QString ClientManagerLite::syncLED(const QString &device, const QString &property, const QString &name)
 {
-    foreach (DeviceInfoLite *devInfo, m_devices)
+    for (auto devInfo : m_devices)
     {
         if (devInfo->device->getDeviceName() == device)
         {
@@ -357,7 +359,7 @@ void ClientManagerLite::buildTextGUI(Property *property)
     if (!tvp)
         return;
 
-    for (const auto &it: *tvp)
+    for (const auto &it : *tvp)
     {
         QString name  = it.getName();
         QString label = it.getLabel();
@@ -398,7 +400,7 @@ void ClientManagerLite::buildTextGUI(Property *property)
                 write = true;
                 break;
         }
-        emit createINDIText(property->getDeviceName(), property->getName(), label, name, text, read, write);
+        Q_EMIT createINDIText(property->getDeviceName(), property->getName(), label, name, text, read, write);
     }
 }
 
@@ -409,7 +411,7 @@ void ClientManagerLite::buildNumberGUI(Property *property)
         return;
 
     //for (int i = 0; i < nvp->nnp; i++)
-    for (const auto &it: nvp)
+    for (const auto &it : nvp)
     {
         bool scale = false;
         char iNumber[MAXINDIFORMAT];
@@ -460,7 +462,7 @@ void ClientManagerLite::buildNumberGUI(Property *property)
                 write = true;
                 break;
         }
-        emit createINDINumber(property->getDeviceName(), property->getName(), label, name, text, read, write,
+        Q_EMIT createINDINumber(property->getDeviceName(), property->getName(), label, name, text, read, write,
                                 scale);
     }
 }
@@ -475,7 +477,7 @@ void ClientManagerLite::buildMenuGUI(INDI::Property property)
     if (!svp)
         return;
 
-    for (auto &it: *svp)
+    for (auto &it : *svp)
     {
         buildSwitch(false, &it, property);
 
@@ -518,7 +520,7 @@ void ClientManagerLite::buildSwitchGUI(INDI::Property property, PGui guiType)
     /*if (svp->p != IP_RO)
         QObject::connect(groupB, SIGNAL(buttonClicked(QAbstractButton*)), this, SLOT(newSwitch(QAbstractButton*)));*/
 
-    for (auto &it: *svp)
+    for (auto &it : *svp)
     {
         buildSwitch(true, &it, property, exclusive, guiType);
     }
@@ -545,7 +547,7 @@ void ClientManagerLite::buildSwitch(bool buttonGroup, ISwitch *sw, INDI::Propert
         bool isSelected = false;
         if (sw->s == ISS_ON)
             isSelected = true;
-        emit createINDIMenu(property->getDeviceName(), property->getName(), label, sw->name, isSelected);
+        Q_EMIT createINDIMenu(property->getDeviceName(), property->getName(), label, sw->name, isSelected);
         return;
     }
 
@@ -557,13 +559,13 @@ void ClientManagerLite::buildSwitch(bool buttonGroup, ISwitch *sw, INDI::Propert
     switch (guiType)
     {
         case PG_BUTTONS:
-            emit createINDIButton(property->getDeviceName(), property->getName(), label, name, true, true, exclusive,
-                                  sw->s == ISS_ON, enabled);
+            Q_EMIT createINDIButton(property->getDeviceName(), property->getName(), label, name, true, true, exclusive,
+                                    sw->s == ISS_ON, enabled);
             break;
 
         case PG_RADIO:
-            emit createINDIRadio(property->getDeviceName(), property->getName(), label, name, true, true, exclusive,
-                                 sw->s == ISS_ON, enabled);
+            Q_EMIT createINDIRadio(property->getDeviceName(), property->getName(), label, name, true, true, exclusive,
+                                   sw->s == ISS_ON, enabled);
         /*check_w = new QCheckBox(label, guiProp->getGroup()->getContainer());
         groupB->addButton(check_w);
 
@@ -590,7 +592,7 @@ void ClientManagerLite::buildLightGUI(INDI::Property property)
     if (!lvp)
         return;
 
-    for (auto &it: *lvp)
+    for (auto &it : *lvp)
     {
         QString name  = it.getName();
         QString label = i18nc(libindi_strings_context, it.getLabel());
@@ -604,7 +606,7 @@ void ClientManagerLite::buildLightGUI(INDI::Property property)
         if (label == "(I18N_EMPTY_MESSAGE)")
             label = it.getName();;
 
-        emit createINDILight(property->getDeviceName(), property->getName(), label, name);
+        Q_EMIT createINDILight(property->getDeviceName(), property->getName(), label, name);
     }
 }
 
@@ -648,7 +650,7 @@ void ClientManagerLite::buildLightGUI(INDI::Property property)
 
 void ClientManagerLite::sendNewINDISwitch(const QString &deviceName, const QString &propName, const QString &name)
 {
-    foreach (DeviceInfoLite *devInfo, m_devices)
+    for (auto devInfo : m_devices)
     {
         INDI::BaseDevice *device = devInfo->device;
         if (device->getDeviceName() == deviceName)
@@ -695,9 +697,9 @@ void ClientManagerLite::sendNewINDISwitch(const QString &deviceName, const QStri
 }
 
 void ClientManagerLite::sendNewINDINumber(const QString &deviceName, const QString &propName, const QString &numberName,
-                                          double value)
+        double value)
 {
-    foreach (DeviceInfoLite *devInfo, m_devices)
+    for (auto devInfo : m_devices)
     {
         INDI::BaseDevice *device = devInfo->device;
         if (device->getDeviceName() == deviceName)
@@ -726,7 +728,7 @@ void ClientManagerLite::sendNewINDINumber(const QString &deviceName, const QStri
 void ClientManagerLite::sendNewINDIText(const QString &deviceName, const QString &propName, const QString &fieldName,
                                         const QString &text)
 {
-    foreach (DeviceInfoLite *devInfo, m_devices)
+    for (auto devInfo : m_devices)
     {
         INDI::BaseDevice *device = devInfo->device;
         if (device->getDeviceName() == deviceName)
@@ -756,7 +758,7 @@ void ClientManagerLite::sendNewINDISwitch(const QString &deviceName, const QStri
 {
     if (index >= 0)
     {
-        foreach (DeviceInfoLite *devInfo, m_devices)
+        for (auto devInfo : m_devices)
         {
             INDI::BaseDevice *device = devInfo->device;
             if (device->getDeviceName() == deviceName)
@@ -792,18 +794,18 @@ bool ClientManagerLite::saveDisplayImage()
     QFileInfo const file(QString("%1/%2.jpeg").arg(dir.path()).arg(fileEnding));
 
     QString const filename = QFileDialog::getSaveFileName(
-                QApplication::activeWindow(), i18nc("@title:window", "Save Image"), file.filePath(),
-                i18n("JPEG (*.jpeg);;JPG (*.jpg);;PNG (*.png);;BMP (*.bmp)"));
+                                 QApplication::activeWindow(), i18nc("@title:window", "Save Image"), file.filePath(),
+                                 i18n("JPEG (*.jpeg);;JPG (*.jpg);;PNG (*.png);;BMP (*.bmp)"));
 
     if (!filename.isEmpty())
     {
         if (displayImage.save(filename))
         {
-            emit newINDIMessage("File " + filename + " was successfully saved");
+            Q_EMIT newINDIMessage("File " + filename + " was successfully saved");
             return true;
         }
     }
-    emit newINDIMessage("Couldn't save file " + filename);
+    Q_EMIT newINDIMessage("Couldn't save file " + filename);
     return false;
 }
 
@@ -818,7 +820,7 @@ bool ClientManagerLite::isDeviceConnected(const QString &deviceName)
     return false;
 }
 
-void ClientManagerLite::connectNewDevice(const QString& device_name)
+void ClientManagerLite::connectNewDevice(const QString &device_name)
 {
     connectDevice(qPrintable(device_name));
 }
@@ -837,19 +839,22 @@ void ClientManagerLite::newDevice(INDI::BaseDevice *dp)
 
     if (Options::verboseLogging())
         qDebug() << "Received new device " << deviceName;
-    emit newINDIDevice(deviceName);
+    Q_EMIT newINDIDevice(deviceName);
 
     DeviceInfoLite *devInfo = new DeviceInfoLite(dp);
     //Think about it!
     //devInfo->telescope.reset(new TelescopeLite(dp));
     m_devices.append(devInfo);
     // Connect the device automatically
-    QTimer::singleShot(2000, [=]() { connectNewDevice(deviceName); });
+    QTimer::singleShot(2000, [ = ]()
+    {
+        connectNewDevice(deviceName);
+    });
 }
 
 void ClientManagerLite::removeDevice(BaseDevice *dp)
 {
-    emit removeINDIDevice(QString(dp->getDeviceName()));
+    Q_EMIT removeINDIDevice(QString(dp->getDeviceName()));
 }
 
 void ClientManagerLite::newProperty(INDI::Property property)
@@ -861,7 +866,7 @@ void ClientManagerLite::newProperty(INDI::Property property)
     QString label           = property->getLabel();
     DeviceInfoLite *devInfo = nullptr;
 
-    foreach (DeviceInfoLite *di, m_devices)
+    for (auto di : m_devices)
     {
         if (di->device->getDeviceName() == deviceName)
         {
@@ -872,23 +877,23 @@ void ClientManagerLite::newProperty(INDI::Property property)
     if (devInfo)
     {
         if ((!strcmp(property->getName(), "EQUATORIAL_EOD_COORD") ||
-             !strcmp(property->getName(), "EQUATORIAL_COORD") ||
-             !strcmp(property->getName(), "HORIZONTAL_COORD")))
+                !strcmp(property->getName(), "EQUATORIAL_COORD") ||
+                !strcmp(property->getName(), "HORIZONTAL_COORD")))
         {
             devInfo->telescope.reset(new TelescopeLite(devInfo->device));
             m_telescope = devInfo->telescope.get();
-            emit telescopeAdded(m_telescope);
+            Q_EMIT telescopeAdded(m_telescope);
             // The connected signal must be emitted for already connected scopes otherwise
             // the motion control page remains disabled.
             if (devInfo->telescope->isConnected())
             {
-                emit deviceConnected(devInfo->telescope->getDeviceName(), true);
-                emit telescopeConnected(devInfo->telescope.get());
+                Q_EMIT deviceConnected(devInfo->telescope->getDeviceName(), true);
+                Q_EMIT telescopeConnected(devInfo->telescope.get());
             }
         }
     }
 
-    emit newINDIProperty(deviceName, name, groupName, type, label);
+    Q_EMIT newINDIProperty(deviceName, name, groupName, type, label);
     PGui guiType;
     switch (property->getType())
     {
@@ -931,10 +936,10 @@ void ClientManagerLite::removeProperty(INDI::Property property)
     if (property == nullptr)
         return;
 
-    emit removeINDIProperty(property->getDeviceName(), property->getGroupName(), property->getName());
+    Q_EMIT removeINDIProperty(property->getDeviceName(), property->getGroupName(), property->getName());
 
     DeviceInfoLite *devInfo = nullptr;
-    foreach (DeviceInfoLite *di, m_devices)
+    for (auto di : m_devices)
     {
         if (di->device == property->getBaseDevice())
         {
@@ -948,7 +953,7 @@ void ClientManagerLite::removeProperty(INDI::Property property)
         {
             if (devInfo->telescope.get() != nullptr)
             {
-                emit telescopeRemoved(devInfo->telescope.get());
+                Q_EMIT telescopeRemoved(devInfo->telescope.get());
             }
             KStarsLite::Instance()->map()->update(); // Update SkyMap if position of telescope is changed
         }
@@ -958,7 +963,7 @@ void ClientManagerLite::removeProperty(INDI::Property property)
 void ClientManagerLite::newBLOB(IBLOB *bp)
 {
     processBLOBasCCD(bp);
-    emit newLEDState(bp->bvp->device, bp->name);
+    Q_EMIT newLEDState(bp->bvp->device, bp->name);
 }
 
 bool ClientManagerLite::processBLOBasCCD(IBLOB *bp)
@@ -1072,7 +1077,7 @@ bool ClientManagerLite::processBLOBasCCD(IBLOB *bp)
             filename = jpeg_filename;
 #else
             if (QStandardPaths::findExecutable("dcraw").isEmpty() == false &&
-                QStandardPaths::findExecutable("cjpeg").isEmpty() == false)
+                    QStandardPaths::findExecutable("cjpeg").isEmpty() == false)
             {
                 QProcess dcraw;
                 QString rawFileName  = filename;
@@ -1085,8 +1090,8 @@ bool ClientManagerLite::processBLOBasCCD(IBLOB *bp)
                 QString jpeg_filename = jpgPreview.fileName();
 
                 QString cmd = QString("/bin/sh -c \"dcraw -c -q 0 -w -H 5 -b 8 %1 | cjpeg -quality 80 > %2\"")
-                                  .arg(filename)
-                                  .arg(jpeg_filename);
+                              .arg(filename)
+                              .arg(jpeg_filename);
                 dcraw.start(cmd);
                 dcraw.waitForFinished();
                 QFile::remove(filename); //Delete raw
@@ -1094,9 +1099,9 @@ bool ClientManagerLite::processBLOBasCCD(IBLOB *bp)
             }
             else
             {
-                emit newINDIMessage(
+                Q_EMIT newINDIMessage(
                     i18n("Unable to find dcraw and cjpeg. Please install the required tools to convert CR2 to JPEG."));
-                emit newINDIBLOBImage(deviceName, false);
+                Q_EMIT newINDIBLOBImage(deviceName, false);
                 return false;
             }
 #endif
@@ -1105,7 +1110,7 @@ bool ClientManagerLite::processBLOBasCCD(IBLOB *bp)
         displayImage.load(filename);
         QFile::remove(filename);
         KStarsLite::Instance()->imageProvider()->addImage("ccdPreview", displayImage);
-        emit newINDIBLOBImage(deviceName, true);
+        Q_EMIT newINDIBLOBImage(deviceName, true);
         return true;
     }
     else if (BType == BLOB_FITS)
@@ -1113,10 +1118,10 @@ bool ClientManagerLite::processBLOBasCCD(IBLOB *bp)
         displayImage = FITSData::FITSToImage(filename);
         QFile::remove(filename);
         KStarsLite::Instance()->imageProvider()->addImage("ccdPreview", displayImage);
-        emit newINDIBLOBImage(deviceName, true);
+        Q_EMIT newINDIBLOBImage(deviceName, true);
         return true;
     }
-    emit newINDIBLOBImage(deviceName, false);
+    Q_EMIT newINDIBLOBImage(deviceName, false);
     return false;
 }
 
@@ -1127,21 +1132,23 @@ void ClientManagerLite::newSwitch(ISwitchVectorProperty *svp)
         ISwitch *sw = &(svp->sp[i]);
         if (QString(sw->name) == QString("CONNECT"))
         {
-            emit deviceConnected(svp->device, sw->s == ISS_ON);
+            Q_EMIT deviceConnected(svp->device, sw->s == ISS_ON);
             if (m_telescope && m_telescope->getDeviceName() == svp->device)
             {
                 if (sw->s == ISS_ON)
                 {
-                    emit telescopeConnected(m_telescope);
-                } else {
-                    emit telescopeDisconnected();
+                    Q_EMIT telescopeConnected(m_telescope);
+                }
+                else
+                {
+                    Q_EMIT telescopeDisconnected();
                 }
             }
         }
         if (sw != nullptr)
         {
-            emit newINDISwitch(svp->device, svp->name, sw->name, sw->s == ISS_ON);
-            emit newLEDState(svp->device, svp->name);
+            Q_EMIT newINDISwitch(svp->device, svp->name, sw->name, sw->s == ISS_ON);
+            Q_EMIT newLEDState(svp->device, svp->name);
         }
     }
 }
@@ -1162,8 +1169,8 @@ void ClientManagerLite::newNumber(INumberVectorProperty *nvp)
         numberFormat(buf, num.format, num.value);
         QString numberName = num.name;
 
-        emit newINDINumber(deviceName, propName, numberName, QString(buf).trimmed());
-        emit newLEDState(deviceName, propName);
+        Q_EMIT newINDINumber(deviceName, propName, numberName, QString(buf).trimmed());
+        Q_EMIT newLEDState(deviceName, propName);
     }
 }
 
@@ -1176,20 +1183,20 @@ void ClientManagerLite::newText(ITextVectorProperty *tvp)
         IText text        = tvp->tp[i];
         QString fieldName = text.name;
 
-        emit newINDIText(deviceName, propName, fieldName, text.text);
-        emit newLEDState(deviceName, propName);
+        Q_EMIT newINDIText(deviceName, propName, fieldName, text.text);
+        Q_EMIT newLEDState(deviceName, propName);
     }
 }
 
 void ClientManagerLite::newLight(ILightVectorProperty *lvp)
 {
-    emit newINDILight(lvp->device, lvp->name);
-    emit newLEDState(lvp->device, lvp->name);
+    Q_EMIT newINDILight(lvp->device, lvp->name);
+    Q_EMIT newLEDState(lvp->device, lvp->name);
 }
 
 void ClientManagerLite::newMessage(INDI::BaseDevice *dp, int messageID)
 {
-    emit newINDIMessage(QString::fromStdString(dp->messageQueue(messageID)));
+    Q_EMIT newINDIMessage(QString::fromStdString(dp->messageQueue(messageID)));
 }
 
 void ClientManagerLite::serverDisconnected(int exit_code)
@@ -1202,11 +1209,11 @@ void ClientManagerLite::serverDisconnected(int exit_code)
 void ClientManagerLite::clearDevices()
 {
     //Delete all created devices
-    foreach (DeviceInfoLite *devInfo, m_devices)
+    for (auto devInfo : m_devices)
     {
         if (devInfo->telescope.get() != nullptr)
         {
-            emit telescopeRemoved(devInfo->telescope.get());
+            Q_EMIT telescopeRemoved(devInfo->telescope.get());
         }
         delete devInfo;
     }

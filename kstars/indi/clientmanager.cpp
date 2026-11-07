@@ -23,6 +23,11 @@ ClientManager::ClientManager()
     connect(this, &ClientManager::removeBLOBManager, this, &ClientManager::processRemoveBLOBManager, Qt::UniqueConnection);
 }
 
+ServerManager *ClientManager::getServerManager()
+{
+    return sManager;
+}
+
 bool ClientManager::isDriverManaged(const QSharedPointer<DriverInfo> &driver)
 {
     return std::any_of(m_ManagedDrivers.begin(), m_ManagedDrivers.end(), [driver](const auto & oneDriver)
@@ -52,11 +57,11 @@ void ClientManager::newDevice(INDI::BaseDevice dp)
         if (oneDriverInfo->getUniqueLabel() == QString(dp.getDeviceName()))
         {
             oneDriverInfo->setUniqueLabel(dp.getDeviceName());
-            DeviceInfo *devInfo = new DeviceInfo(oneDriverInfo, dp);
+            QSharedPointer<DeviceInfo> devInfo = QSharedPointer<DeviceInfo>::create(oneDriverInfo, dp);
             oneDriverInfo->addDevice(devInfo);
             qCDebug(KSTARS_INDI) << "Driver" << oneDriverInfo->getName() << "is adding device" << dp.getDeviceName() <<
                                     "(exact match by label)";
-            emit newINDIDevice(devInfo);
+            Q_EMIT newINDIDevice(devInfo);
             return;
         }
     }
@@ -67,11 +72,11 @@ void ClientManager::newDevice(INDI::BaseDevice dp)
         if (oneDriverInfo->getName() == QString(dp.getDeviceName()))
         {
             oneDriverInfo->setUniqueLabel(dp.getDeviceName());
-            DeviceInfo *devInfo = new DeviceInfo(oneDriverInfo, dp);
+            QSharedPointer<DeviceInfo> devInfo = QSharedPointer<DeviceInfo>::create(oneDriverInfo, dp);
             oneDriverInfo->addDevice(devInfo);
             qCDebug(KSTARS_INDI) << "Driver" << oneDriverInfo->getName() << "is adding device" << dp.getDeviceName() <<
                                     "(exact match by name)";
-            emit newINDIDevice(devInfo);
+            Q_EMIT newINDIDevice(devInfo);
             return;
         }
     }
@@ -82,11 +87,11 @@ void ClientManager::newDevice(INDI::BaseDevice dp)
         if (QString(dp.getDeviceName()).startsWith(oneDriverInfo->getName()))
         {
             oneDriverInfo->setUniqueLabel(dp.getDeviceName());
-            DeviceInfo *devInfo = new DeviceInfo(oneDriverInfo, dp);
+            QSharedPointer<DeviceInfo> devInfo = QSharedPointer<DeviceInfo>::create(oneDriverInfo, dp);
             oneDriverInfo->addDevice(devInfo);
             qCDebug(KSTARS_INDI) << "Driver" << oneDriverInfo->getName() << "is adding device" << dp.getDeviceName() <<
                                     "(startsWith match)";
-            emit newINDIDevice(devInfo);
+            Q_EMIT newINDIDevice(devInfo);
             return;
         }
     }
@@ -102,11 +107,11 @@ void ClientManager::newDevice(INDI::BaseDevice dp)
             ((oneDriverInfo->getDriverSource() == HOST_SOURCE || oneDriverInfo->getDriverSource() == GENERATED_SOURCE)))
         {
             oneDriverInfo->setUniqueLabel(dp.getDeviceName());
-            DeviceInfo *devInfo = new DeviceInfo(oneDriverInfo, dp);
+            QSharedPointer<DeviceInfo> devInfo = QSharedPointer<DeviceInfo>::create(oneDriverInfo, dp);
             qCDebug(KSTARS_INDI) << "Driver" << oneDriverInfo->getName() << "is adding device" << dp.getDeviceName() <<
                                     "(heuristic match)";
             oneDriverInfo->addDevice(devInfo);
-            emit newINDIDevice(devInfo);
+            Q_EMIT newINDIDevice(devInfo);
             return;
         }
     }
@@ -122,23 +127,23 @@ void ClientManager::newProperty(INDI::Property property)
     }
 
     //IDLog("Received new property %s for device %s\n", prop->getName(), prop->getgetDeviceName());
-    emit newINDIProperty(property);
+    Q_EMIT newINDIProperty(property);
 }
 
 void ClientManager::updateProperty(INDI::Property property)
 {
-    emit updateINDIProperty(property);
+    Q_EMIT updateINDIProperty(property);
 }
 
 void ClientManager::removeProperty(INDI::Property prop)
 {
     const QString name = prop.getName();
     const QString device = prop.getDeviceName();
-    emit removeINDIProperty(prop);
+    Q_EMIT removeINDIProperty(prop);
 
     // If BLOB property is removed, remove its corresponding property if one exists.
     if (blobManagers.empty() == false && prop.getType() == INDI_BLOB && prop.getPermission() != IP_WO)
-        emit removeBLOBManager(device, name);
+        Q_EMIT removeBLOBManager(device, name);
 }
 
 void ClientManager::processRemoveBLOBManager(const QString &device, const QString &property)
@@ -168,7 +173,7 @@ void ClientManager::processNewProperty(INDI::Property prop)
         connect(bm, &BlobManager::connected, this, [prop, this]()
         {
             if (prop && prop.getRegistered())
-                emit newBLOBManager(prop.getDeviceName(), prop);
+                Q_EMIT newBLOBManager(prop.getDeviceName(), prop);
         });
         blobManagers.append(bm);
     }
@@ -206,7 +211,7 @@ void ClientManager::removeDevice(INDI::BaseDevice dp)
             {
                 qCDebug(KSTARS_INDI) << "Removing device" << deviceName;
 
-                emit removeINDIDevice(deviceName);
+                Q_EMIT removeINDIDevice(deviceName);
 
                 driverInfo->removeDevice(deviceInfo);
 
@@ -224,12 +229,12 @@ void ClientManager::removeDevice(INDI::BaseDevice dp)
 
 void ClientManager::newMessage(INDI::BaseDevice dp, int messageID)
 {
-    emit newINDIMessage(dp, messageID);
+    Q_EMIT newINDIMessage(dp, messageID);
 }
 
 void ClientManager::newUniversalMessage(std::string message)
 {
-    emit newINDIUniversalMessage(QString::fromStdString(message));
+    Q_EMIT newINDIUniversalMessage(QString::fromStdString(message));
 }
 
 
@@ -255,6 +260,12 @@ void ClientManager::removeManagedDriver(const QSharedPointer<DriverInfo> &driver
     qCDebug(KSTARS_INDI) << "Removing managed driver" << driver->getName();
 
     driver->setClientState(false);
+    // Always explicitly clear the clientManager pointer, regardless of whether setClientState
+    // performed an early return (which happens when clientState was already false, e.g. when
+    // the connection was never successfully established and serverConnected was never called).
+    // Without this, the DriverInfo would hold a dangling pointer to a deleted ClientManager
+    // after cleanup, causing a crash if stopDevices is called afterwards.
+    driver->setClientManager(nullptr);
 
     for (auto &di : driver->getDevices())
     {
@@ -288,7 +299,7 @@ void ClientManager::serverConnected()
     m_PendingDisconnection = false;
     m_ConnectionRetries = MAX_RETRIES;
 
-    emit started();
+    Q_EMIT started();
 }
 
 void ClientManager::serverDisconnected(int exitCode)
@@ -361,13 +372,13 @@ void ClientManager::serverDisconnected(int exitCode)
         {
             m_PendingConnection = false;
             m_ConnectionRetries = MAX_RETRIES;
-            emit failed(i18n("Failed to connect to INDI server %1:%2", getHost(), getPort()));
+            Q_EMIT failed(i18n("Failed to connect to INDI server %1:%2", getHost(), getPort()));
         }
     }
     // Did server disconnect abnormally?
     else if (exitCode < 0)
-        emit terminated(i18n("Connection to INDI host at %1 on port %2 lost. Server disconnected: %3", getHost(), getPort(),
-                             exitCode));
+        Q_EMIT terminated(i18n("Connection to INDI host at %1 on port %2 lost. Server disconnected: %3", getHost(), getPort(),
+                               exitCode));
 }
 
 const QList<QSharedPointer<DriverInfo>> &ClientManager::getManagedDrivers() const

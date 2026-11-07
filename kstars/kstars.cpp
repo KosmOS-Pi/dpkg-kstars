@@ -39,6 +39,7 @@
 #include <kspaths.h>
 #include "auxiliary/thememanager.h"
 
+#include <QActionGroup>
 #ifdef Q_OS_WIN
 #include <QProcess>
 #endif
@@ -104,84 +105,15 @@ KStars::KStars(bool doSplash, bool clockrun, const QString &startdate, const boo
                                            "/../PlugIns/phonon4qt5_backend/phonon_vlc.so").absolutePath();
         qputenv("PHONON_BACKEND", phonon_backend_path.toLatin1());
 #endif
-
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        QString path            = env.value("PATH", "");
-        env.insert("PATH", "/usr/bin:/usr/local/bin:\"" + QCoreApplication::applicationDirPath() + "\":" + path);
-
-        qDebug("Trying to Setup DBus");
-
-        QProcess dbusCheck;
-        dbusCheck.setProcessEnvironment(env);
-
-        QString pluginsDir = QDir(QCoreApplication::applicationDirPath() + "/../PlugIns").absolutePath();
-        QString loadDBusPlist  = pluginsDir + "/dbus/org.freedesktop.dbus-kstars.plist";
-        QString saveDBusPlist = QDir::homePath() + "/Library/LaunchAgents/org.freedesktop.dbus-kstars.plist";
-        QFile file(loadDBusPlist);
-        if (file.open(QIODevice::ReadOnly))
-        {
-            QTextStream in(&file);
-            QString pListText = in.readAll();
-            file.close();
-            int programArgsLeft         = pListText.indexOf("<key>ProgramArguments</key>");
-            int programArgsRight        = pListText.indexOf("</array>", programArgsLeft) + 8 - programArgsLeft;
-            QString currentProgramArgs  = pListText.mid(programArgsLeft, programArgsRight);
-            QString newProgramArguments = ""
-                                          "<key>ProgramArguments</key>\n"
-                                          "    <array>\n"
-                                          "        <string>" +
-                                          QCoreApplication::applicationDirPath() +
-                                          "/dbus-daemon</string>\n"
-                                          "        <string>--nofork</string>\n"
-                                          "        <string>--config-file=" +
-                                          pluginsDir +
-                                          "/dbus/kstars.conf</string>\n"
-                                          "    </array>";
-            pListText.replace(currentProgramArgs, newProgramArguments);
-            QFile file2(saveDBusPlist);
-            if (file2.open(QIODevice::WriteOnly))
-            {
-                QTextStream stream(&file2);
-                stream << pListText;
-                file2.close();
-
-                if(dbusCheck.execute("chmod", QStringList() << "775" << saveDBusPlist ) != 0)
-                {
-                    qDebug() << "Attempted Command: chmod " << QStringList() << "775" << saveDBusPlist;
-                    qDebug("Error Code: %d", dbusCheck.exitCode());
-                    qDebug() << "Output: \n" << dbusCheck.readAllStandardOutput();
-                    exit(1);
-                }
-
-                qDebug("DBus Setup Succeeded.  Trying to Start DBus");
-
-                if(dbusCheck.execute("launchctl", QStringList() << "load" << "-w" << saveDBusPlist) != 0)
-                {
-                    qDebug() << "Attempted Command: launchctl " << QStringList() << "load" << "-w" << saveDBusPlist;
-                    qDebug("Error Code: %d", dbusCheck.exitCode());
-                    qDebug() << "Output: \n" << dbusCheck.readAllStandardOutput();
-                    exit(1);
-                }
-
-                qDebug("DBus Started");
-
-            }
-            else
-            {
-                qDebug("DBus File Write Error");
-            }
-        }
-        else
-        {
-            qDebug("DBus File Read Error");
-        }
     }
 #endif
 
     if (!liveStacker)
     {
+        // The "org.kde.kstars" service name is registered by KDBusService in main.cpp,
+        // which also provides single-instance behavior. Only the /KStars object is
+        // registered here so the D-Bus API remains reachable under that name.
         QDBusConnection::sessionBus().registerObject("/KStars", this);
-        QDBusConnection::sessionBus().registerService("org.kde.kstars");
     }
 
 #ifdef HAVE_CFITSIO
@@ -363,8 +295,9 @@ void KStars::releaseResources()
 {
     bool ekosWasActive = false;
 #ifdef HAVE_INDI
-    // Check if Ekos was active before releasing its resources
-    if (Ekos::Manager::Instance())
+    // Check if Ekos was active before releasing its resources. Do not create the Ekos Manager
+    // here: KStars can be destroyed while its data is still loading, and the Manager needs it.
+    if (Ekos::Manager::hasInstance())
     {
         // Check if Ekos was successfully started
         if (Ekos::Manager::Instance()->ekosStatus() == Ekos::CommunicationStatus::Success)
@@ -544,7 +477,7 @@ void KStars::showImgExportDialog()
 
 void KStars::syncFOVActions()
 {
-    foreach (QAction *action, fovActionMenu->menu()->actions())
+    for (auto action : fovActionMenu->menu()->actions())
     {
         if (action->text().isEmpty())
         {
@@ -750,6 +683,7 @@ const QSharedPointer<FITSViewer> &KStars::createFITSViewer(const bool forceCreat
                 return viewer.get() == rawPointer;
             }));
         });
+        connect(newFITSViewer.get(), &FITSViewer::fileLoaded, this, &KStars::addToRecentFiles);
         return m_FITSViewers.constLast();
     }
 }
@@ -765,6 +699,7 @@ const QSharedPointer<FITSViewer> &KStars::genericFITSViewer()
             m_FITSViewers.removeOne(m_GenericFITSViewer);
             m_GenericFITSViewer.clear();
         });
+        connect(m_GenericFITSViewer.get(), &FITSViewer::fileLoaded, this, &KStars::addToRecentFiles);
         m_FITSViewers.append(m_GenericFITSViewer);
     }
 

@@ -287,7 +287,7 @@ bool Mount::setMount(ISD::Mount *device)
     connect(m_Mount, &ISD::Mount::newParkStatus, this, [&](ISD::ParkStatus status)
     {
         m_ParkStatus = status;
-        emit newParkStatus(status);
+        Q_EMIT newParkStatus(status);
 
         setupParkUI();
 
@@ -309,11 +309,11 @@ bool Mount::setMount(ISD::Mount *device)
 
         // Send initial status
         m_Status = m_Mount->status();
-        emit newStatus(m_Status);
+        Q_EMIT newStatus(m_Status);
 
         m_ParkStatus = m_Mount->parkStatus();
-        emit newParkStatus(m_ParkStatus);
-        emit ready();
+        Q_EMIT newParkStatus(m_ParkStatus);
+        Q_EMIT ready();
     }
     // Otherwise, let's wait for mount to be ready
     else
@@ -329,11 +329,11 @@ bool Mount::setMount(ISD::Mount *device)
 
             // Send initial status
             m_Status = m_Mount->status();
-            emit newStatus(m_Status);
+            Q_EMIT newStatus(m_Status);
 
             m_ParkStatus = m_Mount->parkStatus();
-            emit newParkStatus(m_ParkStatus);
-            emit ready();
+            Q_EMIT newParkStatus(m_ParkStatus);
+            Q_EMIT ready();
         });
     }
 
@@ -648,7 +648,7 @@ void Mount::updateTelescopeCoords(const SkyPoint &position, ISD::Mount::PierSide
         m_ControlPanel->statusTextObject->setProperty("text", m_Mount->statusString(currentStatus));
         m_Status = currentStatus;
         // forward
-        emit newStatus(m_Status);
+        Q_EMIT newStatus(m_Status);
 
         setupParkUI();
         m_ControlPanel->parkButtonObject->setEnabled(!m_Mount->isParked());
@@ -675,7 +675,7 @@ void Mount::updateTelescopeCoords(const SkyPoint &position, ISD::Mount::PierSide
         QTime remainingTime(0, 0, 0);
         remainingTime = remainingTime.addMSecs(autoParkTimer.remainingTime());
         countdownLabel->setText(remainingTime.toString("hh:mm:ss"));
-        emit autoParkCountdownUpdated(countdownLabel->text());
+        Q_EMIT autoParkCountdownUpdated(countdownLabel->text());
     }
 }
 
@@ -782,7 +782,7 @@ void Mount::appendLogText(const QString &text)
 
     qCInfo(KSTARS_EKOS_MOUNT) << text;
 
-    emit newLog(text);
+    Q_EMIT newLog(text);
 }
 
 void Mount::updateLog(int messageID)
@@ -793,13 +793,13 @@ void Mount::updateLog(int messageID)
     auto message = m_Mount->getMessage(messageID);
     m_LogText.insert(0, i18nc("Message shown in Ekos Mount module", "%1", message));
 
-    emit newLog(message);
+    Q_EMIT newLog(message);
 }
 
 void Mount::clearLog()
 {
     m_LogText.clear();
-    emit newLog(QString());
+    Q_EMIT newLog(QString());
 }
 
 void Mount::motionCommand(int command, int NS, int WE)
@@ -1181,6 +1181,14 @@ bool Mount::resetModel()
     return false;
 }
 
+QVariantMap Mount::alignmentModel()
+{
+    if (m_Mount == nullptr || !m_Mount->hasAlignmentModelDocument())
+        return {};
+
+    return m_Mount->alignmentModelDocument().toVariant().toMap();
+}
+
 
 void Mount::setScopeStatus(ISD::Mount::Status status)
 {
@@ -1189,7 +1197,7 @@ void Mount::setScopeStatus(ISD::Mount::Status status)
         m_ControlPanel->statusTextObject->setProperty("text", m_Mount->statusString(status));
         m_Status = status;
         // forward
-        emit newStatus(status);
+        Q_EMIT newStatus(status);
     }
 }
 
@@ -1285,7 +1293,7 @@ void Mount::startParkTimer()
     if (m_Mount == nullptr || m_ParkStatus == ISD::PARK_UNKNOWN)
         return;
 
-    if (m_Mount->isParked())
+    if (m_Mount->isParked() && parkEveryDay->isChecked() == false)
     {
         appendLogText(i18n("Mount already parked."));
         return;
@@ -1325,10 +1333,11 @@ void Mount::startParkTimer()
         return;
     }
 
-    if (parkMilliSeconds > 12 * 60 * 60 * 1000)
+    if (parkMilliSeconds > 12 * 60 * 60 * 1000 && parkEveryDay->isChecked() == false)
         appendLogText(i18n("Warning! Parking time is more than 12 hours away."));
 
-    appendLogText(i18n("Caution: do not use Auto Park while scheduler is active."));
+    if (parkEveryDay->isChecked() == false)
+        appendLogText(i18n("Caution: do not use Auto Park while scheduler is active."));
 
     autoParkTimer.setInterval(static_cast<int>(parkMilliSeconds));
     autoParkTimer.start();
@@ -1341,7 +1350,7 @@ void Mount::stopParkTimer()
 {
     autoParkTimer.stop();
     countdownLabel->setText("00:00:00");
-    emit autoParkCountdownUpdated("00:00:00");
+    Q_EMIT autoParkCountdownUpdated("00:00:00");
     stopTimerB->setEnabled(false);
     startTimerB->setEnabled(true);
 }
@@ -1353,7 +1362,7 @@ void Mount::startAutoPark()
     startTimerB->setEnabled(true);
     stopTimerB->setEnabled(false);
     countdownLabel->setText("00:00:00");
-    emit autoParkCountdownUpdated("00:00:00");
+    Q_EMIT autoParkCountdownUpdated("00:00:00");
     if (m_Mount)
     {
         if (m_Mount->isParked() == false)
@@ -1362,6 +1371,9 @@ void Mount::startAutoPark()
             park();
         }
     }
+    // If "Park Every Day" is enabled, re-schedule the timer for the next day
+    if (parkEveryDay->isChecked())
+        startParkTimer();
 }
 
 void Mount::syncAxisReversed(INDI_EQ_AXIS axis, bool reversed)
@@ -1384,7 +1396,7 @@ void Mount::setupOpticalTrainManager()
         ProfileSettings::Instance()->setOneSetting(ProfileSettings::MountOpticalTrain,
                 OpticalTrainManager::Instance()->id(opticalTrainCombo->itemText(index)));
         refreshOpticalTrain();
-        emit trainChanged();
+        Q_EMIT trainChanged();
     });
 }
 
@@ -1476,12 +1488,15 @@ void Mount::setAllSettings(const QVariantMap &settings)
     // performing the changes.
     disconnectSyncSettings();
 
+    QSet<QString> comboKeys;
+
     for (auto &name : settings.keys())
     {
         // Combo
         auto comboBox = findChild<QComboBox*>(name);
         if (comboBox)
         {
+            comboKeys.insert(name);
             syncControl(settings, name, comboBox);
             continue;
         }
@@ -1519,19 +1534,34 @@ void Mount::setAllSettings(const QVariantMap &settings)
         }
     }
 
-    // Sync to options
+    // Sync to options. KSUtils::comboValueForGlobalSettings() stores the combo index
+    // for integer-backed kcfg entries and the displayed text for String/Double entries
+    // (e.g. timeSource/locationSource/focusBinning/guideBinning/alignISO), so a
+    // text-valued option is never overwritten with a bare index.
+    QVariantMap optionValues = settings;
+    for (auto &key : comboKeys)
+    {
+        auto cb = findChild<QComboBox*>(key);
+        // Skip combos that aren't populated yet (e.g. device-dependent combos
+        // before the device connects). currentIndex() would be -1 in that
+        // case, which must not overwrite the persisted option.
+        if (!cb || cb->count() == 0 || cb->currentIndex() < 0)
+        {
+            optionValues.remove(key);
+            continue;
+        }
+        optionValues[key] = KSUtils::comboValueForGlobalSettings(cb);
+    }
+    KSUtils::setGlobalSettings(optionValues);
+
+    // m_Settings and m_GlobalSettings keep the original string values
     for (auto &key : settings.keys())
     {
-        auto value = settings[key];
-        // Save immediately
-        Options::self()->setProperty(key.toLatin1(), value);
-        Options::self()->save();
-
-        m_Settings[key] = value;
-        m_GlobalSettings[key] = value;
+        m_Settings[key] = settings[key];
+        m_GlobalSettings[key] = settings[key];
     }
 
-    emit settingsUpdated(getAllSettings());
+    Q_EMIT settingsUpdated(getAllSettings());
 
     // Save to optical train specific settings as well
     OpticalTrainSettings::Instance()->setOpticalTrainID(OpticalTrainManager::Instance()->id(opticalTrainCombo->currentText()));
@@ -1669,7 +1699,7 @@ void Mount::syncSettings()
 void Mount::settleSettings()
 {
     Options::self()->save();
-    emit settingsUpdated(getAllSettings());
+    Q_EMIT settingsUpdated(getAllSettings());
     // Save to optical train specific settings as well
     OpticalTrainSettings::Instance()->setOpticalTrainID(OpticalTrainManager::Instance()->id(opticalTrainCombo->currentText()));
     OpticalTrainSettings::Instance()->setOneSetting(OpticalTrainSettings::Mount, m_Settings);

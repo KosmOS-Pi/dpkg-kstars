@@ -74,6 +74,12 @@ class InternalGuider : public GuideInterface
         // Set Star Position
         void setStarPosition(QVector3D &starCenter) override;
 
+        /**
+         * @brief Caches the mount pointing state (base class) and forwards it to the guide math,
+         *        where the AI feed-forward model uses it in preference to FITS header keywords.
+         */
+        void setMountCoords(const SkyPoint &position, ISD::Mount::PierSide side) override;
+
         // Select algorithm
         void setStarDetectionAlgorithm(int index);
 
@@ -91,9 +97,30 @@ class InternalGuider : public GuideInterface
         // Image Data
         void setImageData(const QSharedPointer<FITSData> &data);
 
+        /**
+         * @brief setStreamingMode Enable or disable streaming guide mode.
+         *        When enabled, the guider does NOT emit frameCaptureRequested after sending pulses,
+         *        because new frames arrive automatically from the camera's continuous stream.
+         * @param enabled True for streaming mode, false for single-capture mode.
+         */
+        void setStreamingMode(bool enabled)
+        {
+            m_StreamingMode = enabled;
+        }
+
+        bool isStreamingMode() const
+        {
+            return m_StreamingMode;
+        }
+
         bool start();
 
         bool isGuiding(void) const;
+        /** @return true if guide frames are currently being skipped because guiding is suspended. */
+        bool isProcessingSuspended() const
+        {
+            return pmath && pmath->isSuspended();
+        }
         void setInterface(void);
 
         void setSubFramed(bool enable)
@@ -120,21 +147,38 @@ class InternalGuider : public GuideInterface
         void setDarkGuideTimerInterval();
         void setTimer(std::unique_ptr<QTimer> &timer, Seconds seconds);
 
-    public slots:
+    public Q_SLOTS:
         void setDECSwap(bool enable);
 
+        // AI Guider accessor for EkosLive
+        MountSpecificGuider *getAIGuider()
+        {
+            return pmath ? pmath->getAIGuider() : nullptr;
+        }
+        const MountSpecificGuider *getAIGuider() const
+        {
+            return pmath ? pmath->getAIGuider() : nullptr;
+        }
 
-    protected slots:
+        // Live weight hot-reload, forwarded from Guide::reloadAIWeights() (DBus).
+        bool reloadAIWeights()
+        {
+            return pmath ? pmath->reloadAIWeights() : false;
+        }
+
+    protected Q_SLOTS:
         void trackingStarSelected(int x, int y);
-      void setDitherSettled();
+        void setDitherSettled();
         void darkGuide();
 
-    signals:
+    Q_SIGNALS:
         void newMultiPulse(GuideDirection ra_dir, int ra_msecs, GuideDirection dec_dir, int dec_msecs,
                            CaptureAfterPulses followWithCapture);
         void newSinglePulse(GuideDirection dir, int msecs, CaptureAfterPulses followWithCapture);
         //void newStarPosition(QVector3D, bool);
         void DESwapChanged(bool enable);
+        // Forwarded from cgmath: AI feed-forward lifecycle (state is AIGuideState cast to int).
+        void newAIState(int state, double confidence);
     private:
         // Guiding
         bool processGuiding();
@@ -157,6 +201,17 @@ class InternalGuider : public GuideInterface
         bool m_isSubFramed { false };
         bool m_isFirstFrame { false };
         int m_starLostCounter { 0 };
+        // Separate from m_starLostCounter (guiding/dithering's own counter, with its own
+        // reset points): calibration previously aborted unconditionally on the very first
+        // lost-star frame, discarding all progress (West/East/North/South steps already
+        // completed) even for a single transient blip. Reset at the start of each fresh
+        // calibration attempt; see iterateCalibration().
+        int m_calibrationStarLostCounter { 0 };
+
+        // When true, the guide camera is streaming continuously.
+        // In this mode processGuiding() must NOT emit frameCaptureRequested after sending pulses,
+        // because the next frame will arrive on its own from the stream pipeline.
+        bool m_StreamingMode { false };
 
         QFile logFile;
         uint32_t guideBoxSize { 32 };

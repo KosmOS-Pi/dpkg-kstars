@@ -98,6 +98,7 @@ if (INDI_FOUND)
         indi/indiweather.cpp
         indi/indidustcap.cpp
         indi/indilightbox.cpp
+        indi/indipac.cpp
         indi/indiauxiliary.cpp
         indi/indidetector.cpp
         indi/indirotator.cpp
@@ -189,6 +190,8 @@ if (INDI_FOUND)
             ekos/guide/guidestatewidget.ui
             ekos/guide/opscalibration.ui
             ekos/guide/opsguide.ui
+            ekos/guide/aiguidewizard.ui
+            ekos/guide/opsaiconfig.ui
             ekos/guide/opsdither.ui
             ekos/guide/opsgpg.ui
             ekos/guide/manualdither.ui
@@ -206,7 +209,7 @@ if (INDI_FOUND)
             ekos/ekoslive/ekoslivedialog.ui
         )
         # Aberration Inspector
-        if (Qt5DataVisualization_FOUND OR Qt6DataVisualization_FOUND)
+        if (Qt6Graphs_FOUND AND Qt6GraphsWidgets_FOUND)
             set(ekosui_SRCS ${ekosui_SRCS} ekos/focus/aberrationinspector.ui)
         endif()
 
@@ -232,6 +235,8 @@ if (INDI_FOUND)
             ekos/auxiliary/darkview.cpp
             ekos/auxiliary/defectmap.cpp
             ekos/auxiliary/opticaltrainmanager.cpp
+            ekos/auxiliary/opticaltraindbusinterface.cpp
+            ekos/auxiliary/devicecleanupdialog.cpp
             ekos/auxiliary/profilesettings.cpp
             ekos/auxiliary/opticaltrainsettings.cpp
             ekos/auxiliary/filtermanager.cpp
@@ -339,6 +344,7 @@ if (INDI_FOUND)
             ekos/focus/curvefit.cpp
             ekos/focus/focusfwhm.cpp
             ekos/focus/focusfourierpower.cpp
+            ekos/focus/focusblurriness.cpp
             ekos/focus/adaptivefocus.cpp
             ekos/focus/focusadvisor.cpp
             ekos/focus/opsfocusbase.cpp
@@ -357,6 +363,13 @@ if (INDI_FOUND)
 
             # Align
             ekos/align/align.cpp
+            ekos/align/align_components.cpp
+            ekos/align/align_devices.cpp
+            ekos/align/align_fov.cpp
+            ekos/align/align_goto.cpp
+            ekos/align/align_settings.cpp
+            ekos/align/align_solution.cpp
+            ekos/align/align_solver.cpp
             ekos/align/alignmentplot.cpp
             ekos/align/alignview.cpp
             ekos/align/astrometryparser.cpp
@@ -382,14 +395,23 @@ if (INDI_FOUND)
             ekos/guide/opsguide.cpp
             ekos/guide/opsdither.cpp
             ekos/guide/opsgpg.cpp
+            ekos/guide/opsaiconfig.cpp
+            ekos/guide/aiguidewizard.cpp
+            ekos/guide/aiguideprotocol.cpp
             ekos/guide/guidedriftgraph.cpp
             ekos/guide/guidetargetplot.cpp
             ekos/guide/manualpulse.cpp
             # Internal Guide
+            ekos/guide/internalguide/assistant_stats.cpp
             ekos/guide/internalguide/gmath.cpp
+           ekos/guide/internalguide/mount_guider.cpp
+           ekos/guide/internalguide/worm_gear_guider.cpp
+           ekos/guide/internalguide/direct_drive_guider.cpp
+           ekos/guide/internalguide/harmonic_guider.cpp
             ekos/guide/internalguide/guidealgorithms.cpp
             ekos/guide/internalguide/calibrationprocess.cpp
             ekos/guide/internalguide/internalguider.cpp
+            ekos/guide/internalguide/mount_guider_factory.cpp
             ekos/guide/internalguide/matr.cpp
             ekos/guide/internalguide/vect.cpp
             ekos/guide/internalguide/imageautoguiding.cpp
@@ -426,16 +448,12 @@ if (INDI_FOUND)
             
         )
         # Aberration Inspector
-        if (Qt5DataVisualization_FOUND OR Qt6DataVisualization_FOUND)
+        if (Qt6Graphs_FOUND AND Qt6GraphsWidgets_FOUND)
             set(ekos_SRCS ${ekos_SRCS} ekos/focus/aberrationinspector.cpp)
             set(ekos_SRCS ${ekos_SRCS} ekos/focus/aberrationinspectorplot.cpp)
             set(ekos_SRCS ${ekos_SRCS} ekos/focus/sensorgraphic.cpp)
             set(ekos_SRCS ${ekos_SRCS} ekos/focus/abinstablewidget.cpp)
-        endif()
-
-        # Focus Blurriness
-        if (OpenCV_FOUND)
-            set(ekos_SRCS ${ekos_SRCS} ekos/focus/focusblurriness.cpp)
+            set(ekos_SRCS ${ekos_SRCS} ekos/focus/tiltcorrectionwidget.cpp)
         endif()
 
     endif(CFITSIO_FOUND)
@@ -462,18 +480,34 @@ if (CFITSIO_FOUND)
         fitsviewer/fitstab.cpp
         fitsviewer/platesolve.cpp
         fitsviewer/fitsdebayer.cpp
+        fitsviewer/bayerparameters.cpp
         fitsviewer/opsfits.cpp
         fitsviewer/fitsdirwatcher.cpp
         fitsviewer/fitsmemmonitor.cpp
         fitsviewer/fitsstackmonitor.cpp
+        fitsviewer/qrcodegen.cpp
+        fitsviewer/fitsstack.cpp
+        fitsviewer/fitsstackwebcast.cpp
+        fitsviewer/pipeline/stackcontroller.cpp
+        fitsviewer/pipeline/masterbuilder.cpp
+        fitsviewer/pipeline/directoryinspector.cpp
+        fitsviewer/pipeline/denoiseoperation.cpp
+        fitsviewer/pipeline/previewrenderer.cpp
+        fitsviewer/pipeline/bgeoperation.cpp
+        fitsviewer/pipeline/cropoperation.cpp
+        fitsviewer/pipeline/autostretch.cpp
+        fitsviewer/pipeline/curveoperation.cpp
+        fitsviewer/pipeline/histogrambuilder.cpp
+        fitsviewer/pipeline/saturationoperation.cpp
+        fitsviewer/pipeline/contrastoperation.cpp
+        fitsviewer/pipeline/channelblendoperation.cpp
+        fitsviewer/pipeline/photometriccalibration.cpp
+        fitsviewer/pipeline/photometriccatalog.cpp
+        fitsviewer/pipeline/stackmemoryestimator.cpp
         )
 
-    if (Qt5DataVisualization_FOUND OR Qt6DataVisualization_FOUND)
+    if (Qt6Graphs_FOUND AND Qt6GraphsWidgets_FOUND)
         set(fits_SRCS ${fits_SRCS} fitsviewer/starprofileviewer.cpp)
-    endif()
-
-    if (OpenCV_FOUND AND WCSLIB_FOUND)
-        set(fits_SRCS ${fits_SRCS} fitsviewer/fitsstack.cpp)
     endif()
 
     set (fits2_SRCS
@@ -501,6 +535,7 @@ if (CFITSIO_FOUND)
         fitsviewer/platesolve.ui
         fitsviewer/livestacking.ui
         fitsviewer/livestackmonitor.ui
+        fitsviewer/livestackwebcast.ui
         fitsviewer/catalogobject.ui
         fitsviewer/catalogobjecttypefilter.ui
         fitsviewer/fitsdebayer.ui
@@ -746,6 +781,7 @@ set(kstars_dialogs_SRCS
     dialogs/addlinkdialog.cpp
     dialogs/detaildialog.cpp
     dialogs/finddialog.cpp
+    dialogs/skyobjectsearchadapter.cpp
     dialogs/focusdialog.cpp
     dialogs/fovdialog.cpp
     dialogs/viewsdialog.cpp
@@ -1255,6 +1291,7 @@ ecm_qt_declare_logging_category(kstars_SRCS HEADER ekos_mount_debug.h IDENTIFIER
 ecm_qt_declare_logging_category(kstars_SRCS HEADER ekos_scheduler_debug.h IDENTIFIER KSTARS_EKOS_SCHEDULER CATEGORY_NAME org.kde.kstars.ekos.scheduler)
 ecm_qt_declare_logging_category(kstars_SRCS HEADER ekos_analyze_debug.h IDENTIFIER KSTARS_EKOS_ANALYZE CATEGORY_NAME org.kde.kstars.ekos.analyze)
 ecm_qt_declare_logging_category(kstars_SRCS HEADER ekos_observatory_debug.h IDENTIFIER KSTARS_EKOS_OBSERVATORY CATEGORY_NAME org.kde.kstars.ekos.observatory)
+ecm_qt_declare_logging_category(kstars_SRCS HEADER ekos_mcp_debug.h IDENTIFIER KSTARS_EKOS_MCP CATEGORY_NAME org.kde.kstars.ekos.mcp)
 
 ecm_qt_declare_logging_category(kstars_SRCS HEADER catalogsdb_debug.h IDENTIFIER KSTARS_CATALOGS CATEGORY_NAME org.kde.kstars.catalogdb)
 
@@ -1311,6 +1348,8 @@ IF (NOT ANDROID)
             qt5_add_dbus_adaptor(kstars_SRCS org.kde.kstars.INDI.Dome.xml indi/indidome.h ISD::Dome)
             qt5_add_dbus_adaptor(kstars_SRCS org.kde.kstars.INDI.Weather.xml indi/indiweather.h ISD::Weather)
             qt5_add_dbus_adaptor(kstars_SRCS org.kde.kstars.INDI.DustCap.xml indi/indidustcap.h ISD::DustCap)
+            qt5_add_dbus_adaptor(kstars_SRCS org.kde.kstars.INDI.LightBox.xml indi/indilightbox.h ISD::LightBox)
+            qt5_add_dbus_adaptor(kstars_SRCS org.kde.kstars.INDI.PAC.xml indi/indipac.h ISD::PAC)
             # Ekos
             qt5_add_dbus_adaptor(kstars_SRCS org.kde.kstars.Ekos.xml ekos/manager.h Ekos::Manager)
             qt5_add_dbus_adaptor(kstars_SRCS org.kde.kstars.Ekos.Capture.xml ekos/capture/capture.h Ekos::Capture)
@@ -1320,6 +1359,7 @@ IF (NOT ANDROID)
             qt5_add_dbus_adaptor(kstars_SRCS org.kde.kstars.Ekos.Mount.xml ekos/mount/mount.h Ekos::Mount)
             qt5_add_dbus_adaptor(kstars_SRCS org.kde.kstars.Ekos.Scheduler.xml ekos/scheduler/schedulerprocess.h Ekos::SchedulerProcess)
             qt5_add_dbus_adaptor(kstars_SRCS org.kde.kstars.Ekos.Observatory.xml ekos/observatory/observatory.h Ekos::Observatory)
+            qt5_add_dbus_adaptor(kstars_SRCS org.kde.kstars.Ekos.OpticalTrain.xml ekos/auxiliary/opticaltraindbusinterface.h Ekos::OpticalTrainDBusInterface)
         ELSE()
             # INDI
             qt6_add_dbus_adaptor(kstars_SRCS org.kde.kstars.INDI.xml indi/indidbus.h INDIDBus)
@@ -1327,6 +1367,8 @@ IF (NOT ANDROID)
             qt6_add_dbus_adaptor(kstars_SRCS org.kde.kstars.INDI.Dome.xml indi/indidome.h ISD::Dome)
             qt6_add_dbus_adaptor(kstars_SRCS org.kde.kstars.INDI.Weather.xml indi/indiweather.h ISD::Weather)
             qt6_add_dbus_adaptor(kstars_SRCS org.kde.kstars.INDI.DustCap.xml indi/indidustcap.h ISD::DustCap)
+            qt6_add_dbus_adaptor(kstars_SRCS org.kde.kstars.INDI.LightBox.xml indi/indilightbox.h ISD::LightBox)
+            qt6_add_dbus_adaptor(kstars_SRCS org.kde.kstars.INDI.PAC.xml indi/indipac.h ISD::PAC)
             # Ekos
             qt6_add_dbus_adaptor(kstars_SRCS org.kde.kstars.Ekos.xml ekos/manager.h Ekos::Manager)
             qt6_add_dbus_adaptor(kstars_SRCS org.kde.kstars.Ekos.Capture.xml ekos/capture/capture.h Ekos::Capture)
@@ -1336,6 +1378,7 @@ IF (NOT ANDROID)
             qt6_add_dbus_adaptor(kstars_SRCS org.kde.kstars.Ekos.Mount.xml ekos/mount/mount.h Ekos::Mount)
             qt6_add_dbus_adaptor(kstars_SRCS org.kde.kstars.Ekos.Scheduler.xml ekos/scheduler/schedulerprocess.h Ekos::SchedulerProcess)
             qt6_add_dbus_adaptor(kstars_SRCS org.kde.kstars.Ekos.Observatory.xml ekos/observatory/observatory.h Ekos::Observatory)
+            qt6_add_dbus_adaptor(kstars_SRCS org.kde.kstars.Ekos.OpticalTrain.xml ekos/auxiliary/opticaltraindbusinterface.h Ekos::OpticalTrainDBusInterface)
 	    ENDIF()
     ENDIF ()
 
@@ -1361,6 +1404,7 @@ IF (NOT ANDROID)
 
     add_library(KStarsLib STATIC ${kstars_SRCS}
         indi/collimationOptions.ui
+        fitsviewer/fitsstackwebcast.h
     )
 
     if (BUILD_PYKSTARS)
@@ -1389,7 +1433,9 @@ IF (NOT ANDROID)
     )
     if (NOT BUILD_WITH_QT6)
         target_link_libraries(KStarsLib
+            KF5::ConfigWidgets
             KF5::Crash
+            KF5::DBusAddons
             KF5::I18n
             KF5::NewStuff
             KF5::KIOFileWidgets
@@ -1400,6 +1446,8 @@ IF (NOT ANDROID)
     else()
         target_link_libraries(KStarsLib
             # KF6::Crash
+            KF6::ConfigWidgets
+            KF6::DBusAddons
             KF6::I18n
             KF6::XmlGui
             KF6::NewStuffWidgets
@@ -1417,8 +1465,8 @@ IF (NOT ANDROID)
         target_link_libraries(KStarsLib ${QTKEYCHAIN_LIBRARIES})
     endif()
 
-    if (Qt5DataVisualization_FOUND OR Qt6DataVisualization_FOUND)
-        target_link_libraries(KStarsLib Qt::DataVisualization)
+    if (Qt6Graphs_FOUND AND Qt6GraphsWidgets_FOUND)
+        target_link_libraries(KStarsLib Qt::GraphsWidgets)
     endif()
 
     if (KF5NotifyConfig_FOUND)
@@ -1504,6 +1552,8 @@ if(INDI_FOUND)
         target_link_libraries(KStarsLib ${INDI_CLIENT_LIBRARIES} ${NOVA_LIBRARIES} z)
     endif(WIN32 OR ANDROID)
 
+    add_subdirectory(ekos/mcp)
+
 endif(INDI_FOUND)
 
 if(WCSLIB_FOUND)
@@ -1550,6 +1600,8 @@ ecm_add_app_icon(KSTARS_APP_SRCS ICONS
     ${CMAKE_CURRENT_SOURCE_DIR}/icons/48-apps-kstars.png
     ${CMAKE_CURRENT_SOURCE_DIR}/icons/64-apps-kstars.png
     ${CMAKE_CURRENT_SOURCE_DIR}/icons/128-apps-kstars.png
+    ${CMAKE_CURRENT_SOURCE_DIR}/icons/256-apps-kstars.png
+    ${CMAKE_CURRENT_SOURCE_DIR}/icons/512-apps-kstars.png
 )
 
 if (NOT BUILD_WITH_QT6)
@@ -1574,15 +1626,17 @@ else ()
 endif ()
 
 if(APPLE)
-    if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files)
+    if(EXISTS "${CMAKE_BINARY_DIR}/kstars-mac-files/.git")
         message(STATUS "Updating KStars Mac Files")
         execute_process(COMMAND "git" "pull"
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files")
-    else(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files)
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}/kstars-mac-files")
+    elseif(EXISTS "${CMAKE_BINARY_DIR}/kstars-mac-files")
+        message(STATUS "Using existing KStars Mac Files")
+    else()
         message(STATUS "Downloading KStars Mac Files")
         execute_process(COMMAND "git" "clone" "https://github.com/rlancaste/kstars-mac-files.git"
-            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
-    endif(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files)
+            WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+    endif()
 
     set(KSTARS_APP "${CMAKE_BINARY_DIR}/bin/KStars.app")
     message(STATUS "Copying needed files into KStars App Directory: ${KSTARS_APP}")
@@ -1601,13 +1655,13 @@ if(APPLE)
         "${CMAKE_CURRENT_SOURCE_DIR}/data/qml"
         DESTINATION "${KSTARS_APP}/Contents/Resources/kstars/")
     file(COPY
-        "${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files/icons"
+        "${CMAKE_BINARY_DIR}/kstars-mac-files/icons"
         DESTINATION "${KSTARS_APP}/Contents/Resources/")
     file(COPY
-        "${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files/dbus"
+        "${CMAKE_BINARY_DIR}/kstars-mac-files/dbus"
         DESTINATION "${KSTARS_APP}/Contents/Plugins/")
     file(COPY
-        "${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files/gsc"
+        "${CMAKE_BINARY_DIR}/kstars-mac-files/gsc"
         DESTINATION "${KSTARS_APP}/Contents/MacOS/")
     if(NOT BUILD_WITH_QT6)
       file(COPY
@@ -1691,24 +1745,24 @@ if(APPLE)
         file(COPY ${CAMLIBS} DESTINATION "${KSTARS_APP}/Contents/Resources/DriverSupport/gphoto/CAMLIBS/")
     endif(NOT INDI_SERVER)
     if(NOT BUILD_WITH_QT6)
-      execute_process(COMMAND "${CMAKE_COMMAND}" "-E" "tar" "xvz" "${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files/phonon/FrameworksForVLC.zip"
+      execute_process(COMMAND "${CMAKE_COMMAND}" "-E" "tar" "xvz" "${CMAKE_BINARY_DIR}/kstars-mac-files/phonon/FrameworksForVLC.zip"
           WORKING_DIRECTORY "${KSTARS_APP}/Contents/")
-      execute_process(COMMAND "${CMAKE_COMMAND}" "-E" "tar" "xvz" "${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files/phonon/backend.zip"
+      execute_process(COMMAND "${CMAKE_COMMAND}" "-E" "tar" "xvz" "${CMAKE_BINARY_DIR}/kstars-mac-files/phonon/backend.zip"
           WORKING_DIRECTORY "${KSTARS_APP}/Contents/Plugins/")
-      execute_process(COMMAND "${CMAKE_COMMAND}" "-E" "tar" "xvz" "${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files/phonon/vlc.zip"
+      execute_process(COMMAND "${CMAKE_COMMAND}" "-E" "tar" "xvz" "${CMAKE_BINARY_DIR}/kstars-mac-files/phonon/vlc.zip"
           WORKING_DIRECTORY "${KSTARS_APP}/Contents/Plugins/")
     endif(NOT BUILD_WITH_QT6)
-    execute_process(COMMAND "${CMAKE_COMMAND}" "-E" "tar" "xvz" "${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files/xplanet-data.zip"
+    execute_process(COMMAND "${CMAKE_COMMAND}" "-E" "tar" "xvz" "${CMAKE_BINARY_DIR}/kstars-mac-files/xplanet-data.zip"
         WORKING_DIRECTORY "${KSTARS_APP}/Contents/Resources/kstars/")
-    execute_process(COMMAND "${CMAKE_COMMAND}" "-E" "tar" "xvz" "${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files/sounds.zip"
+    execute_process(COMMAND "${CMAKE_COMMAND}" "-E" "tar" "xvz" "${CMAKE_BINARY_DIR}/kstars-mac-files/sounds.zip"
         WORKING_DIRECTORY "${KSTARS_APP}/Contents/Resources/")
-    execute_process(COMMAND "${CMAKE_COMMAND}" "-E" "tar" "xvz" "${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files/locale.zip"
+    execute_process(COMMAND "${CMAKE_COMMAND}" "-E" "tar" "xvz" "${CMAKE_BINARY_DIR}/kstars-mac-files/locale.zip"
         WORKING_DIRECTORY "${KSTARS_APP}/Contents/Resources/")
     set(KSTARS_VERSION "${KStars_VERSION_MAJOR}.${KStars_VERSION_MINOR}.${KStars_VERSION_REVISION}")
     execute_process(COMMAND date "+%Y" OUTPUT_STRIP_TRAILING_WHITESPACE OUTPUT_VARIABLE THIS-YEAR)
     set_target_properties(kstars PROPERTIES
         MACOSX_BUNDLE TRUE
-        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/kstars-mac-files/macosbundle.plist.in"
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_BINARY_DIR}/kstars-mac-files/macosbundle.plist.in"
     )
     # This last one is for editing purposes. Craft puts KStars.app in ${CMAKE_BINARY_DIR}/bin
     # and building without craft places it in ${CMAKE_BINARY_DIR}/kstars
@@ -1727,6 +1781,11 @@ install(TARGETS kstars ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
 ########### install files ###############
 if(NOT APPLE) # The desktop file is not needed on MacOS and the other two are bundled above
 install(PROGRAMS org.kde.kstars.desktop DESTINATION ${KDE_INSTALL_APPDIR})
+ecm_generate_dbus_service_file(
+    NAME org.kde.kstars
+    EXECUTABLE ${KDE_INSTALL_FULL_BINDIR}/kstars
+    DESTINATION ${KDE_INSTALL_DBUSSERVICEDIR}
+)
 install(FILES kstars.kcfg DESTINATION ${KDE_INSTALL_KCFGDIR})
 IF(NOT BUILD_WITH_QT6)
   install(FILES kstars.notifyrc DESTINATION ${KNOTIFYRC_INSTALL_DIR})

@@ -28,11 +28,11 @@ KSFileReader::KSFileReader(QFile &file, qint64 maxLen)
     QIODevice *device = (QIODevice *)&file;
     QTextStream::setDevice(device);
 
-    #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     QTextStream::setEncoding(QStringConverter::Utf8);
-    #else
+#else
     QTextStream::setCodec("UTF-8");
-    #endif
+#endif
 
 
 }
@@ -45,11 +45,11 @@ bool KSFileReader::open(const QString &fname)
         return false;
     }
     QTextStream::setDevice(&m_file);
-    #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     QTextStream::setEncoding(QStringConverter::Utf8);
-    #else
+#else
     QTextStream::setCodec("UTF-8");
-    #endif
+#endif
     return true;
 }
 
@@ -62,11 +62,11 @@ bool KSFileReader::openFullPath(const QString &fname)
             return false;
     }
     QTextStream::setDevice(&m_file);
-    #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
     QTextStream::setEncoding(QStringConverter::Utf8);
-    #else
+#else
     QTextStream::setCodec("UTF-8");
-    #endif
+#endif
     return true;
 }
 
@@ -95,7 +95,7 @@ void KSFileReader::showProgress()
     //printf("%8d %8d %3d\n", m_curLine, m_totalLines, percent );
     if (percent > 100)
         percent = 100;
-    emit progressText(i18nc("%2 is the value, % is the percent sign", "%1 (%2%)", m_label, percent));
+    Q_EMIT progressText(i18nc("%2 is the value, % is the percent sign", "%1 (%2%)", m_label, percent));
     //#ifdef ANDROID
     // Can cause crashes on Android
     qApp->processEvents();

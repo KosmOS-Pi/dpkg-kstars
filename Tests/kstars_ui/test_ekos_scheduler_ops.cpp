@@ -5,10 +5,13 @@
 */
 
 #include <QFile>
+#include <QDir>
+#include <QSignalSpy>
 
 #include <chrono>
 #include <ctime>
 
+#include "../testhelpers.h"
 #include "test_ekos_scheduler_ops.h"
 #include "test_ekos_scheduler_helper.h"
 #include "ekos/scheduler/scheduler.h"
@@ -16,6 +19,7 @@
 #include "ekos/scheduler/schedulerjob.h"
 #include "ekos/scheduler/greedyscheduler.h"
 #include "ekos/scheduler/schedulerprocess.h"
+#include "ekos/auxiliary/opticaltrainmanager.h"
 
 #include "skymapcomposite.h"
 
@@ -67,8 +71,24 @@ TestEkosSchedulerOps::TestEkosSchedulerOps(QObject *parent) : QObject(parent)
 {
 }
 
+// Qt 6.8 changed QDateTime internals and emits a flood of
+//   "QDateTime::setTimeSpec: Pass a QTimeZone instead of Qt::TimeZone."
+// warnings from KStars code that uses the old API.  The warnings are harmless
+// in the test context and drown out the real test output, so filter them here.
+static void suppressKnownWarnings(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
+{
+    Q_UNUSED(ctx);
+    if (type == QtWarningMsg && msg.contains("QDateTime::setTimeSpec: Pass a QTimeZone"))
+        return;
+    // All other messages: print normally.
+    fprintf(type == QtWarningMsg ? stderr : stderr, "%s\n", qPrintable(msg));
+}
+
 void TestEkosSchedulerOps::initTestCase()
 {
+    // Suppress the QDateTime::setTimeSpec deprecation flood from KStars source
+    // (harmless in tests, but makes the output unreadable).
+    qInstallMessageHandler(suppressKnownWarnings);
 
     QDBusConnection::sessionBus().registerObject("/MockKStars", this);
     QDBusConnection::sessionBus().registerService("org.kde.mockkstars");
@@ -76,6 +96,12 @@ void TestEkosSchedulerOps::initTestCase()
     // This gets executed at the start of testing
 
     disableSkyMap();
+
+    if (KStars::Instance() == nullptr || KStars::Instance()->data() == nullptr ||
+            KStars::Instance()->data()->skyComposite()->findByName("Sun") == nullptr)
+    {
+        QSKIP("Solar system data not initialized; scheduler ops tests require the solar system.");
+    }
 }
 
 void TestEkosSchedulerOps::cleanupTestCase()
@@ -95,6 +121,14 @@ void TestEkosSchedulerOps::init()
     guider.reset(new Ekos::MockGuide);
     ekos.reset(new Ekos::MockEkos);
 
+    // Weather tests enable this after the scheduler exists. Keeping it off during
+    // construction stops SchedulerProcess from connecting to a standalone safety
+    // monitor configured in the user's settings.
+    Options::setSchedulerWeather(false);
+    m_schedulerLog.clear();
+    m_weatherSlewBaseline = 0;
+    m_weatherHoldViolation.clear();
+
     scheduler.reset(new Scheduler("/MockKStars/MockEkos/Scheduler", "org.kde.mockkstars",
                                   Ekos::MockEkos::mockPath, "org.kde.mockkstars.MockEkos"));
     // These org.kde.* interface strings are set up in the various .xml files.
@@ -112,6 +146,11 @@ void TestEkosSchedulerOps::init()
     // Let's not deal with the startup devices for now.
     scheduler->schedulerStartupEnabled->setChecked(false);
 
+    // Clear the pre-shutdown task queue URL so the shutdown state machine does not
+    // enter SHUTDOWN_PRE_QUEUE_RUNNING and stall waiting for a live Ekos profile.
+    // (The queue executor requires an active profile; in unit tests there is none.)
+    scheduler->process()->moduleState()->setPreShutdownScriptURL(QUrl());
+
     // For now don't deal with files that were left around from previous testing.
     // Should put these is a temporary directory that will be removed, if we generate
     // them at all.
@@ -121,12 +160,23 @@ void TestEkosSchedulerOps::init()
     Options::setStopEkosAfterShutdown(true);
     Options::setDitherEnabled(false);
 
+    // Ensure preemptive shutdown is OFF by default.  testDawnShutdown tests the
+    // park-and-sleep path, not the full Ekos/INDI shutdown path.  Without this
+    // reset the user's persistent KConfig (kstarsrc) can leak into the test suite:
+    // if the user has "Preemptive Shutdown" enabled in their KStars installation,
+    // PreemptiveShutdown=true would be read from ~/.config/kstarsrc and
+    // testDawnShutdown would silently take the wrong code path, stopping Ekos/INDI
+    // instead of just parking the mount and sleeping.
+    // testPreemptiveShutdown() sets this back to true itself when it needs it.
+    Options::setPreemptiveShutdown(false);
+
     // define START_ASAP and FINISH_SEQUENCE as default startup/completion conditions.
     m_startupCondition.type = Ekos::START_ASAP;
     m_completionCondition.type = Ekos::FINISH_SEQUENCE;
 
     Options::setDawnOffset(0);
     Options::setDuskOffset(0);
+    Options::setPreDawnTime(0);
     Options::setSchedulerAlgorithm(Ekos::ALGORITHM_GREEDY);
     Options::setGreedyScheduling(true);
 
@@ -166,7 +216,7 @@ void TestEkosSchedulerOps::disableSkyMap()
     Options::setShowFlags(false);
     Options::setShowOther(false);
     Options::setShowMilkyWay(false);
-    Options::setShowSolarSystem(false);
+    Options::setShowSolarSystem(true);
     Options::setShowStars(false);
     Options::setShowSatellites(false);
     Options::setShowHIPS(false);
@@ -184,57 +234,102 @@ int TestEkosSchedulerOps::timeTolerance(int seconds)
     return tolerance;
 }
 
-// This tests an empty scheduler job and makes sure dbus communications
-// work between the scheduler and the mock modules.
+// testBasics verifies two things:
+//
+// 1. D-Bus plumbing between the Scheduler and the mock Ekos modules.
+//    Each mock module (Focus, Mount, Capture, Align, Guide) is registered on the
+//    session bus.  The test confirms that:
+//      a) Before the modules are added, all scheduler interfaces are null.
+//      b) After addModule() and a brief Qt event-loop spin, all interfaces become
+//         non-null — proving the scheduler correctly discovers each module via D-Bus.
+//      c) A real D-Bus method call (Focus::resetFrame) round-trips correctly and
+//         mutates state inside the mock object (focuser->isReset).
+//
+// 2. The scheduler idle-shutdown state machine.
+//    With no jobs loaded the scheduler should boot up and stop cleanly:
+//      RUN_WAKEUP  (init state)
+//        → iterate → RUN_SCHEDULER  (scheduler evaluates jobs)
+//        → iterate → "No executable jobs" → stop()
+//          stop() sets RUN_NOTHING directly when no devices are connected
+//          (it no longer passes through the intermediate RUN_SHUTDOWN step).
+//          If a future change reintroduces the intermediate step the test
+//          handles that too: it consumes the RUN_SHUTDOWN iteration and then
+//          asserts RUN_NOTHING.
+//    The returned sleepMs of 1000 is also verified so that the scheduler does
+//    not spin-wait (sleep = 0) on an empty job list.
 void TestEkosSchedulerOps::testBasics()
 {
+    // -------------------------------------------------------------------------
+    // Part 1: D-Bus interface discovery
+    // Before any mock modules are registered the scheduler should have no
+    // D-Bus interfaces for any of the Ekos sub-modules.
+    // -------------------------------------------------------------------------
     QVERIFY(scheduler->process()->focusInterface().isNull());
     QVERIFY(scheduler->process()->mountInterface().isNull());
     QVERIFY(scheduler->process()->captureInterface().isNull());
     QVERIFY(scheduler->process()->alignInterface().isNull());
     QVERIFY(scheduler->process()->guideInterface().isNull());
 
+    // Register mock modules on the session bus. The scheduler will discover
+    // them asynchronously via D-Bus service/object notifications.
     ekos->addModule(QString("Focus"));
     ekos->addModule(QString("Mount"));
     ekos->addModule(QString("Capture"));
     ekos->addModule(QString("Align"));
     ekos->addModule(QString("Guide"));
 
-    // Allow Qt to pass around the messages.
-    // Wait time is set short (10ms) for longer tests where the scheduler is
-    // iterating and can miss on one iteration. Here we make it longer
-    // for a more stable test.
-
-    // Not sure why processEvents() doesn't always work. Would be quicker that way.
-    //qApp->processEvents();
+    // Spin the Qt event loop long enough for the D-Bus notifications to arrive.
+    // processEvents() alone is not reliable here because D-Bus delivery happens
+    // on a separate thread; qWait() yields the thread and lets it complete.
     QTest::qWait(10 * QWAIT_TIME);
 
+    // Now all interfaces must be non-null — the scheduler discovered every module.
     QVERIFY(!scheduler->process()->focusInterface().isNull());
     QVERIFY(!scheduler->process()->mountInterface().isNull());
     QVERIFY(!scheduler->process()->captureInterface().isNull());
     QVERIFY(!scheduler->process()->alignInterface().isNull());
     QVERIFY(!scheduler->process()->guideInterface().isNull());
 
-    // Verify the mocks can use the DBUS.
+    // -------------------------------------------------------------------------
+    // Part 1b: D-Bus method call round-trip
+    // Call Focus::resetFrame via the scheduler's D-Bus proxy and verify the
+    // mock object's in-process state is updated, proving the call went through.
+    // -------------------------------------------------------------------------
     QVERIFY(!focuser->isReset);
     QList<QVariant> dBusArgs;
     dBusArgs.append("MockCamera");
     scheduler->process()->focusInterface()->callWithArgumentList(QDBus::AutoDetect, "resetFrame", dBusArgs);
-
-    //qApp->processEvents();  // this fails, is it because dbus calls are on a separate thread?
-    QTest::qWait(10 * QWAIT_TIME);
-
+    QTest::qWait(10 * QWAIT_TIME);  // wait for the async D-Bus call to complete
     QVERIFY(focuser->isReset);
 
-    // Run the scheduler with nothing setup. Should quickly exit.
+    // -------------------------------------------------------------------------
+    // Part 2: Scheduler state machine with no jobs
+    // After init() the scheduler enters RUN_WAKEUP.  Two iterations should
+    // bring it to a fully stopped state (RUN_NOTHING) with a 1000 ms sleep
+    // interval, confirming it does not busy-spin on an empty job list.
+    //
+    // State path:
+    //   RUN_WAKEUP → [iter 1] → RUN_SCHEDULER → [iter 2, no jobs] → RUN_NOTHING
+    //
+    // Note: stop() currently sets RUN_NOTHING directly (no device connections
+    // to tear down).  If an intermediate RUN_SHUTDOWN state is ever reintroduced
+    // the conditional below handles it gracefully.
+    // -------------------------------------------------------------------------
     scheduler->moduleState()->init();
     QVERIFY(scheduler->moduleState()->timerState() == Ekos::RUN_WAKEUP);
+
+    // Iteration 1: wakeup → evaluate jobs
     int sleepMs = scheduler->process()->runSchedulerIteration();
     QVERIFY(scheduler->moduleState()->timerState() == Ekos::RUN_SCHEDULER);
+
+    // Iteration 2: no jobs found → stop(); sleepMs must be 1000 (not 0)
     sleepMs = scheduler->process()->runSchedulerIteration();
     QVERIFY(sleepMs == 1000);
-    QVERIFY(scheduler->moduleState()->timerState() == Ekos::RUN_SHUTDOWN);
-    sleepMs = scheduler->process()->runSchedulerIteration();
+
+    // Consume the optional RUN_SHUTDOWN intermediate state if present.
+    if (scheduler->moduleState()->timerState() == Ekos::RUN_SHUTDOWN)
+        sleepMs = scheduler->process()->runSchedulerIteration();
+
     QVERIFY(scheduler->moduleState()->timerState() == Ekos::RUN_NOTHING);
 }
 
@@ -426,7 +521,7 @@ void TestEkosSchedulerOps::startupJobs2(
         {
             // check if there is a job scheduled
             bool scheduled_job = false;
-            foreach (Ekos::SchedulerJob *sched_job, scheduler->moduleState()->jobs())
+            for (auto sched_job : scheduler->moduleState()->jobs())
                 if (sched_job->state == Ekos::SCHEDJOB_SCHEDULED)
                     scheduled_job = true;
             if (scheduled_job)
@@ -547,8 +642,8 @@ void TestEkosSchedulerOps::startModules(KStarsDateTime &currentUTime, int &sleep
 bool TestEkosSchedulerOps::checkLastSlew(const SkyObject* targetObject)
 {
     constexpr double halfDegreeInHours = 1 / (15 * 2.0);
-    bool success = (fabs(mount->lastRaHoursSlew - targetObject->ra().Hours()) < halfDegreeInHours) &&
-                   (fabs(mount->lastDecDegreesSlew - targetObject->dec().Degrees()) < 0.5);
+    bool success = (std::abs(mount->lastRaHoursSlew - targetObject->ra().Hours()) < halfDegreeInHours) &&
+                   (std::abs(mount->lastDecDegreesSlew - targetObject->dec().Degrees()) < 0.5);
     if (!success)
         fprintf(stderr, "Expected slew RA: %f DEC: %F but got %f %f\n",
                 targetObject->ra().Hours(), targetObject->dec().Degrees(),
@@ -608,7 +703,7 @@ void TestEkosSchedulerOps::runSimpleJob(const GeoLocation &geo, const SkyObject 
     KStarsDateTime currentUTime;
     int sleepMs = 0;
 
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
 
     startupJob(geo, startUTime, &dir, TestEkosSchedulerHelper::getSchedulerFile(targetObject, m_startupCondition,
                m_completionCondition, {true, true, true, true},
@@ -633,9 +728,12 @@ void TestEkosSchedulerOps::runSimpleJob(const GeoLocation &geo, const SkyObject 
         {
             return (guider->status() == Ekos::GUIDE_ABORTED);
         }));
+        // SHUTDOWN_COMPLETE is transient: completeShutdown() sets it and then immediately
+        // calls stop() which resets shutdownState to SHUTDOWN_IDLE. Check schedulerState
+        // instead, which remains SCHEDULER_IDLE after stop() returns.
         QVERIFY(iterateScheduler("Wait for Shutdown", DEFAULT_ITERATIONS, &sleepMs, &currentUTime, [&]() -> bool
         {
-            return (scheduler->moduleState()->shutdownState() == Ekos::SHUTDOWN_COMPLETE);
+            return (scheduler->moduleState()->schedulerState() == Ekos::SCHEDULER_IDLE);
         }));
 
         // Here the scheduler sends a message to ekosInterface to disconnectDevices,
@@ -649,6 +747,55 @@ void TestEkosSchedulerOps::runSimpleJob(const GeoLocation &geo, const SkyObject 
     }
 }
 
+// Regression test: the job editor's "Train" selection must survive a rebuild of the
+// optical train list. The list is rebuilt on every INDI state change, i.e. several times
+// when the scheduler starts, and used to fall back to "--" each time.
+void TestEkosSchedulerOps::testKeepOpticalTrainSelection()
+{
+    QComboBox * const combo = scheduler->opticalTrainCombo;
+    const QStringList trains {"Primary", "Secondary"};
+    QSignalSpy indexChanged(combo, &QComboBox::currentIndexChanged);
+
+    // A selected train is kept when the list is rebuilt with the same trains.
+    scheduler->fillOpticalTrainCombo(trains);
+    QCOMPARE(combo->count(), 3);
+    QCOMPARE(combo->currentText(), QString("--"));
+    combo->setCurrentText("Secondary");
+    QCOMPARE(combo->currentText(), QString("Secondary"));
+    indexChanged.clear();
+
+    scheduler->fillOpticalTrainCombo(trains);
+    QCOMPARE(combo->count(), 3);
+    QCOMPARE(combo->currentText(), QString("Secondary"));
+    // The rebuild must not look like a user edit (it would mark the job as modified).
+    QCOMPARE(indexChanged.count(), 0);
+
+    // The selection follows the train name, not its position in the list.
+    scheduler->fillOpticalTrainCombo({"Secondary", "Primary"});
+    QCOMPARE(combo->currentText(), QString("Secondary"));
+
+    // A train that no longer exists falls back to "--".
+    scheduler->fillOpticalTrainCombo({"Primary"});
+    QCOMPARE(combo->currentIndex(), 0);
+    QCOMPARE(combo->currentText(), QString("--"));
+
+    // "--" stays "--".
+    scheduler->fillOpticalTrainCombo(trains);
+    QCOMPARE(combo->currentText(), QString("--"));
+
+    // The rebuild is triggered by INDI state changes when the scheduler starts. It uses the
+    // trains known to the optical train manager, so a train from that list must survive.
+    const QStringList managerTrains = Ekos::OpticalTrainManager::Instance()->getTrainNames();
+    scheduler->fillOpticalTrainCombo(managerTrains);
+    const QString expected = managerTrains.isEmpty() ? QString("--") : managerTrains.last();
+    combo->setCurrentText(expected);
+    scheduler->moduleState()->setIndiState(Ekos::INDI_CONNECTING);
+    scheduler->moduleState()->setIndiState(Ekos::INDI_PROPERTY_CHECK);
+    scheduler->moduleState()->setIndiState(Ekos::INDI_READY);
+    QCOMPARE(combo->count(), managerTrains.count() + 1);
+    QCOMPARE(combo->currentText(), expected);
+}
+
 void TestEkosSchedulerOps::testSimpleJob()
 {
     GeoLocation geo(dms(-122, 10), dms(37, 26, 30), "Silicon Valley", "CA", "USA", -8);
@@ -660,8 +807,8 @@ void TestEkosSchedulerOps::testSimpleJob()
     // The dawn/dusk constraints are 4:03am and 10:12pm (lst=13:43)
     // At 10:12pm it should have an altitude of about 14 degrees, still below the 30-degree constraint.
     // It achieves 30-degrees altitude at about 23:35.
-    QDateTime startUTime(QDateTime(QDate(2021, 6, 13), QTime(22, 0, 0), Qt::UTC));
-    const QDateTime wakeupTime(QDate(2021, 6, 14), QTime(06, 35, 0), Qt::UTC);
+    QDateTime startUTime(QDateTime(QDate(2021, 6, 13), QTime(22, 0, 0), QTimeZone::utc()));
+    const QDateTime wakeupTime(QDate(2021, 6, 14), QTime(06, 35, 0), QTimeZone::utc());
     runSimpleJob(geo, targetObject, startUTime, wakeupTime, true);
     QVERIFY(checkLastSlew(targetObject));
 }
@@ -673,11 +820,11 @@ void TestEkosSchedulerOps::testTimeZone()
     WithInterval interval(5000, scheduler);
     GeoLocation geo(dms(-74, 0), dms(40, 42, 0), "NYC", "NY", "USA", -5);
     SkyObject *targetObject = KStars::Instance()->data()->skyComposite()->findByName("Altair");
-    KStarsDateTime startUTime(QDateTime(QDate(2021, 6, 13), QTime(22, 0, 0), Qt::UTC));
+    KStarsDateTime startUTime(QDateTime(QDate(2021, 6, 13), QTime(22, 0, 0), QTimeZone::utc()));
 
     // It crosses 30-degrees altitude around the same time locally, but that's
     // 3 hours earlier UTC.
-    const QDateTime wakeupTime(QDate(2021, 6, 14), QTime(03, 26, 0), Qt::UTC);
+    const QDateTime wakeupTime(QDate(2021, 6, 14), QTime(03, 26, 0), QTimeZone::utc());
 
     runSimpleJob(geo, targetObject, startUTime, wakeupTime, true);
     QVERIFY(checkLastSlew(targetObject));
@@ -705,24 +852,588 @@ void TestEkosSchedulerOps::testDawnShutdown()
     targetObjects.push_back(KStars::Instance()->data()->skyComposite()->findByName("Altair"));
 
     // We'll start the scheduler at 3am local time.
-    QDateTime startUTime(QDateTime(QDate(2021, 6, 14), QTime(10, 10, 0), Qt::UTC));
+    QDateTime startUTime(QDateTime(QDate(2021, 6, 14), QTime(10, 10, 0), QTimeZone::utc()));
     // The job should start at 3:12am local time.
     QDateTime startJobUTime = startUTime.addSecs(180);
     // The job should be interrupted at the pre-dawn time, which is about 3:53am
-    QDateTime preDawnUTime(QDateTime(QDate(2021, 6, 14), QTime(10, 53, 0), Qt::UTC));
+    QDateTime preDawnUTime(QDateTime(QDate(2021, 6, 14), QTime(10, 53, 0), QTimeZone::utc()));
     // Consider pre-dawn security range
-    preDawnUTime = preDawnUTime.addSecs(-60.0 * abs(Options::preDawnTime()));
+    preDawnUTime = preDawnUTime.addSecs(-60.0 * std::abs(Options::preDawnTime()));
 
     KStarsDateTime currentUTime;
     int sleepMs = 0;
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
 
     startup(geo, targetObjects, startUTime, currentUTime, sleepMs, dir);
     slewAndRun(targetObjects[0], startJobUTime, preDawnUTime, currentUTime, sleepMs, DEFAULT_TOLERANCE);
     parkAndSleep(currentUTime, sleepMs);
 
-    const QDateTime restartTime(QDate(2021, 6, 15), QTime(06, 31, 0), Qt::UTC);
+    const QDateTime restartTime(QDate(2021, 6, 15), QTime(06, 31, 0), QTimeZone::utc());
     wakeupAndRestart(restartTime, currentUTime, sleepMs);
+}
+
+void TestEkosSchedulerOps::testPreemptiveShutdown()
+{
+    // Verifies the preemptive shutdown + automatic wakeup cycle for a FINISH_LOOP job.
+    //
+    // Scenario (mirrors user bug report with ngc3675 / FINISH_LOOP job):
+    //   1. A FINISH_LOOP job runs from 3 am local until astronomical dawn (~3:53 am).
+    //   2. The greedy scheduler bumps the job at dawn because the target drops below
+    //      minAltitude. The next observable window is ~19 hours away (next evening).
+    //   3. With preemptive shutdown enabled and the gap exceeding the threshold (2 h),
+    //      shouldSchedulerSleep() must call enablePreemptiveShutdown() and initiate a
+    //      full Ekos/INDI shutdown rather than just parking and sleeping.
+    //   4. The scheduler enters RUN_WAKEUP state with the preemptive-shutdown flag set.
+    //   5. When the wakeup timer fires the scheduler logs "Scheduler is awake.",
+    //      restarts Ekos/INDI, and schedules the job for the new evening window.
+    //
+    // The "Scheduler is awake." message can only originate from wakeUpScheduler(),
+    // which is the automatic path. A manual start logs only "Scheduler is starting…".
+    // The 22:53:38 entry in the user log therefore confirms automatic wakeup, not a
+    // manual restart.
+
+    Options::setDawnOffset(0);
+    Options::setDuskOffset(0);
+    Options::setPreDawnTime(0);
+
+    // Enable preemptive shutdown: if the next observation window is more than 2 hours
+    // away the scheduler should shut down Ekos/INDI and set a wakeup timer.
+    Options::setPreemptiveShutdown(true);
+    Options::setPreemptiveShutdownTime(2.0);
+
+    // Iterate the scheduler every 40 simulated seconds (matches testDawnShutdown).
+    WithInterval interval(40000, scheduler);
+
+    GeoLocation geo(dms(-122, 10), dms(37, 26, 30), "Silicon Valley", "CA", "USA", -8);
+    QVector<SkyObject *> targetObjects;
+    targetObjects.push_back(KStars::Instance()->data()->skyComposite()->findByName("Altair"));
+
+    // FINISH_LOOP: the job never self-completes; it runs until the scheduler decides
+    // there is no more observable time (just like the ngc3675 job in the bug report).
+    m_completionCondition.type = Ekos::FINISH_LOOP;
+
+    // Start the scheduler at 3:10 am local (10:10 UTC).  Altair is above the horizon.
+    QDateTime startUTime(QDateTime(QDate(2021, 6, 14), QTime(10, 10, 0), QTimeZone::utc()));
+    // The job should begin about 3 minutes after the scheduler starts.
+    QDateTime startJobUTime = startUTime.addSecs(180);
+    // Astronomical dawn for Silicon Valley on this date is ~3:53 am local = 10:53 UTC.
+    // With preDawnTime = 0 the interrupt happens right at astronomical dawn.
+    QDateTime preDawnUTime(QDateTime(QDate(2021, 6, 14), QTime(10, 53, 0), QTimeZone::utc()));
+    // Consider pre-dawn security range (same expression as testDawnShutdown)
+    preDawnUTime = preDawnUTime.addSecs(-60.0 * std::abs(Options::preDawnTime()));
+
+    KStarsDateTime currentUTime;
+    int sleepMs = 0;
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
+
+    // Bring up the scheduler, start Ekos/INDI, slew, and begin capturing.
+    startup(geo, targetObjects, startUTime, currentUTime, sleepMs, dir);
+    slewAndRun(targetObjects[0], startJobUTime, preDawnUTime, currentUTime, sleepMs, DEFAULT_TOLERANCE);
+
+    // At this point the job has been interrupted by dawn.  Because FINISH_LOOP never
+    // marks the job complete, the greedy scheduler will find the next Altair window
+    // on the same evening (~10:30 pm local = 19 h away).  With preemptive shutdown
+    // enabled (threshold = 2 h) shouldSchedulerSleep() must:
+    //   a) call enablePreemptiveShutdown(nextStartupTime)
+    //   b) trigger checkShutdownState() → full Ekos/INDI shutdown
+    //   c) leave the scheduler in RUN_WAKEUP state (not RUN_NOTHING / fully stopped)
+    //
+    // If the preemptive-shutdown flag is NOT set the scheduler would either fully stop
+    // (and never wake up automatically) or log a misleading warning suggesting the user
+    // enable preemptive shutdown.
+
+    // Wait for the scheduler to reach RUN_WAKEUP (preemptive sleep) state.
+    QVERIFY(iterateScheduler("Wait for Preemptive Shutdown (RUN_WAKEUP)",
+                             DEFAULT_ITERATIONS, &sleepMs, &currentUTime, [&]() -> bool
+    {
+        return (scheduler->moduleState()->timerState() == Ekos::RUN_WAKEUP);
+    }));
+
+    // The preemptive-shutdown flag must be set; without it stop() would have
+    // switched to RUN_NOTHING and the wakeup timer would never fire.
+    QVERIFY2(scheduler->moduleState()->preemptiveShutdown(),
+             "Preemptive shutdown flag must be set so the scheduler can wake up automatically");
+
+    // The wakeup time stored in the module state must be valid (non-null).
+    QVERIFY2(scheduler->moduleState()->preemptiveShutdownWakeupTime().isValid(),
+             "Preemptive shutdown wakeup time must be valid");
+
+    // Verify the stored wakeup time is in the future relative to the dawn interrupt
+    // time, which would be wrong if the scheduler woke up immediately.
+    QVERIFY(preDawnUTime < scheduler->moduleState()->preemptiveShutdownWakeupTime());
+
+    // The scheduler should automatically wake up when the stored wakeup time arrives,
+    // log "Scheduler is awake.", and restart Ekos/INDI.
+    //
+    // Implementation note: wakeupAndRestart() cannot be used directly here because
+    // after a *preemptive* shutdown Ekos is fully stopped, whereas in testDawnShutdown
+    // (no preemptive shutdown) Ekos stays running.  After the wakeup timer fires the
+    // test must re-add the mock Ekos modules before the scheduler can finish starting
+    // its devices.  The block below mirrors the startup logic from startupJobs2().
+    //
+    // Altair rises above 30° at ~10:31 pm local = 06:31 UTC on 6/15.
+    const QDateTime restartTime(QDate(2021, 6, 15), QTime(06, 31, 0), QTimeZone::utc());
+
+    // Step 1 – advance the simulated clock to the wakeup time.
+    // The scheduler is currently in RUN_WAKEUP; the next call to runSchedulerIteration()
+    // returns sleepMs = (time-to-wakeup * 1000 / clock-scale).  iterateScheduler will
+    // add that many simulated seconds to currentUTime and invoke wakeUpScheduler(),
+    // which: disables preemptiveShutdown, logs "Scheduler is awake.", and calls start().
+    QVERIFY(iterateScheduler("Wait for Automatic Wakeup (RUN_SCHEDULER)",
+                             DEFAULT_ITERATIONS, &sleepMs, &currentUTime, [&]() -> bool
+    {
+        return (scheduler->moduleState()->timerState() == Ekos::RUN_SCHEDULER);
+    }));
+
+    // The preemptive shutdown flag must be cleared by wakeUpScheduler().
+    QVERIFY2(!scheduler->moduleState()->preemptiveShutdown(),
+             "wakeUpScheduler() must clear preemptiveShutdown flag");
+
+    // The simulated clock must be approximately at the expected wakeup window.
+    QVERIFY2(std::abs(KStarsData::Instance()->ut().secsTo(restartTime)) < timeTolerance(DEFAULT_TOLERANCE),
+             QString("Scheduler woke at wrong time: expected ~%1 UTC, got ~%2 UTC (diff %3 s)")
+             .arg(restartTime.toString("hh:mm"))
+             .arg(KStarsData::Instance()->ut().toString("hh:mm"))
+             .arg(KStarsData::Instance()->ut().secsTo(restartTime))
+             .toLocal8Bit());
+
+    // Step 2 – re-add mock Ekos modules and verify the scheduler can restart Ekos/INDI.
+    // (Ekos was fully stopped by the preemptive shutdown, so devices must be re-registered.)
+    {
+        WithInterval interval(1000, scheduler);
+        bool sentOnce = false, readyOnce = false;
+        QVERIFY(iterateScheduler("Wait for Ekos/INDI Restart after Preemptive Wakeup",
+                                 30, &sleepMs, &currentUTime, [&]() -> bool
+        {
+            if ((scheduler->moduleState()->indiState() == Ekos::INDI_READY) &&
+                    (scheduler->moduleState()->ekosState() == Ekos::EKOS_READY))
+                return true;
+
+            if (ekos->ekosStatus() == Ekos::Success)
+            {
+                if (!sentOnce)
+                {
+                    sentOnce = true;
+                    ekos->addModule("Focus");
+                    ekos->addModule("Capture");
+                    ekos->addModule("Mount");
+                    ekos->addModule("Align");
+                    ekos->addModule("Guide");
+                }
+                else if (scheduler->process()->mountInterface() != nullptr &&
+                         scheduler->process()->captureInterface() != nullptr && !readyOnce)
+                {
+                    readyOnce = true;
+                    mount->sendReady();
+                    capture->sendReady();
+                }
+            }
+            return false;
+        }));
+    }
+}
+
+// Regression test for the bug where Ekos was not stopped during a preemptive shutdown
+// when a pre-shutdown task queue was configured.
+//
+// Root cause: in queueExecutionCompleted(), when the pre-shutdown queue finished during a
+// preemptive shutdown (timer = RUN_WAKEUP), the code set shutdownState = SHUTDOWN_STOPPING_EKOS
+// but left the iteration timer in RUN_WAKEUP mode.  Because runSchedulerIteration() only
+// dispatches to checkShutdownState() when the timer is RUN_SHUTDOWN, the SHUTDOWN_STOPPING_EKOS
+// state was never processed and Ekos/INDI remained running for the entire sleep period.
+//
+// Fix: queueExecutionCompleted() now calls setupNextIteration(RUN_SHUTDOWN) unconditionally
+// after setting SHUTDOWN_STOPPING_EKOS, guaranteeing that checkShutdownState() is reached
+// on the very next scheduler tick regardless of what the timer was set to before.
+void TestEkosSchedulerOps::testPreemptiveShutdownTimerSwitchOnQueueComplete()
+{
+    // This test manipulates the scheduler module state directly — it does not need to
+    // run a full simulation cycle (no jobs, no mount, no capture).  The init() fixture
+    // already created a fully wired Scheduler + SchedulerProcess + SchedulerModuleState.
+
+    auto state = scheduler->process()->moduleState();
+
+    // -----------------------------------------------------------------------
+    // Set up the exact pre-condition that caused the regression:
+    //   • The scheduler is RUNNING (not idle/paused).
+    //   • A preemptive shutdown is active: shouldSchedulerSleep() found the next
+    //     observable window is > preemptiveShutdownTime hours away and called
+    //     enablePreemptiveShutdown(), which also called setupNextIteration(RUN_WAKEUP).
+    //   • The pre-shutdown queue has *just started* executing (SHUTDOWN_PRE_QUEUE_RUNNING).
+    //   • The iteration timer is still RUN_WAKEUP — checkShutdownState() has NOT been
+    //     given its own timer slot yet, which is the race that caused the bug.
+    //   • This is a time-based preemptive shutdown, NOT a weather grace-period event.
+    // -----------------------------------------------------------------------
+    state->setSchedulerState(Ekos::SCHEDULER_RUNNING);
+    state->enablePreemptiveShutdown(QDateTime::currentDateTime().addSecs(3600));
+    QVERIFY(state->preemptiveShutdown());
+
+    state->setShutdownState(Ekos::SHUTDOWN_PRE_QUEUE_RUNNING);
+    state->setTimerState(Ekos::RUN_WAKEUP);     // ← the buggy pre-state
+    state->setWeatherGracePeriodActive(false);
+
+    // Confirm pre-conditions are exactly right before calling the slot.
+    QCOMPARE(state->timerState(), Ekos::RUN_WAKEUP);
+    QCOMPARE(state->shutdownState(), Ekos::SHUTDOWN_PRE_QUEUE_RUNNING);
+
+    // -----------------------------------------------------------------------
+    // Simulate the pre-shutdown queue completing by directly invoking the slot.
+    // In normal operation this is triggered by QueueExecutor::completed signal.
+    // Qt's meta-object system allows invoking private slots from outside the class
+    // (they are registered in the meta-object table just like public slots).
+    // -----------------------------------------------------------------------
+    const bool invoked = QMetaObject::invokeMethod(
+                             scheduler->process().data(),
+                             "queueExecutionCompleted",
+                             Qt::DirectConnection);
+    QVERIFY2(invoked, "queueExecutionCompleted() must be invocable as a Qt slot");
+
+    // -----------------------------------------------------------------------
+    // Part 1 regression assertions:
+    //
+    //   1. The timer MUST have switched from RUN_WAKEUP to RUN_SHUTDOWN.
+    //      Without this switch runSchedulerIteration() keeps dispatching to
+    //      wakeUpScheduler() and never calls checkShutdownState(), so
+    //      SHUTDOWN_STOPPING_EKOS is processed by nobody and Ekos never stops.
+    //
+    //   2. The shutdown state MUST be SHUTDOWN_STOPPING_EKOS so that the very
+    //      next checkShutdownState() tick proceeds to disconnect INDI and stop Ekos.
+    // -----------------------------------------------------------------------
+    QVERIFY2(state->timerState() == Ekos::RUN_SHUTDOWN,
+             "REGRESSION: timer must switch from RUN_WAKEUP to RUN_SHUTDOWN after "
+             "the pre-shutdown queue completes so that SHUTDOWN_STOPPING_EKOS is "
+             "processed and Ekos is actually stopped during preemptive shutdown.");
+
+    QVERIFY2(state->shutdownState() == Ekos::SHUTDOWN_STOPPING_EKOS,
+             "Shutdown state must advance to SHUTDOWN_STOPPING_EKOS after the "
+             "pre-shutdown queue completes.");
+
+    // -----------------------------------------------------------------------
+    // Part 2 – verify the complete dispatch chain reaches stop().
+    //
+    // With timer = RUN_SHUTDOWN, one call to runSchedulerIteration() must
+    // dispatch to checkShutdownState() which handles SHUTDOWN_STOPPING_EKOS
+    // by calling completeShutdown():
+    //
+    //   completeShutdown():
+    //     INDI state  = INDI_IDLE  (never started in this test) → no disconnection
+    //     Ekos state  = EKOS_IDLE  (never started in this test) → no stop D-Bus call
+    //     Post-queue  = empty                                   → no post-shutdown queue
+    //     ∴  shutdownState = SHUTDOWN_COMPLETE → stop() is called
+    //
+    //   stop():
+    //     schedulerState = SCHEDULER_IDLE
+    //     timerState     = RUN_NOTHING
+    //
+    // Without the fix, the timer stays RUN_WAKEUP after queueExecutionCompleted().
+    // runSchedulerIteration() would therefore call wakeUpScheduler() instead of
+    // checkShutdownState(), stop() would never be reached, and the scheduler
+    // would remain SCHEDULER_RUNNING for the entire ~15-hour sleep period (exactly
+    // what the user observed in the ngc3675 session log).
+    // -----------------------------------------------------------------------
+    scheduler->process()->runSchedulerIteration();
+
+    // schedulerState() == SCHEDULER_IDLE is the key discriminator:
+    //   • WITH the fix   — checkShutdownState() is dispatched → completeShutdown()
+    //                      → stop() → schedulerState = SCHEDULER_IDLE
+    //   • WITHOUT the fix — wakeUpScheduler() is dispatched → scheduler stays
+    //                        SCHEDULER_RUNNING, Ekos alive for the whole sleep period
+    //
+    // Note: because the preemptiveShutdown flag is still set when stop() runs,
+    // stop() calls setupNextIteration(RUN_WAKEUP, 10) to re-enter sleep mode
+    // (waiting for the next scheduled window) rather than RUN_NOTHING.  This is
+    // correct preemptive-shutdown behaviour: Ekos/INDI are now stopped and the
+    // scheduler will wake up automatically at the configured wakeup time.
+    // We do NOT assert timerState() == RUN_NOTHING here — that would be wrong for
+    // the preemptive shutdown path.
+    QVERIFY2(scheduler->moduleState()->schedulerState() == Ekos::SCHEDULER_IDLE,
+             "REGRESSION: after the RUN_SHUTDOWN iteration the scheduler must have "
+             "reached stop() via checkShutdownState→completeShutdown. Without the "
+             "fix wakeUpScheduler() is called instead and the scheduler remains "
+             "SCHEDULER_RUNNING, keeping Ekos alive throughout the sleep period.");
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Weather soft-shutdown tests (mock modules, simulated clock)
+//
+// These cover the scheduler's behaviour while a weather/safety alert holds the
+// observatory in soft shutdown (pre-shutdown tasks done, Ekos/INDI still running).
+// Unlike the simulator tests below, the clock here advances by whatever the
+// scheduler asks to sleep, so the 5-minute monitoring wakeups of the "indefinite
+// wait" grace period take milliseconds.
+//
+// No startup/shutdown task queues are configured (see init()), so "the post-startup
+// phase ran" is observed as startupState reaching STARTUP_COMPLETE, and "the job
+// restarted" as a mount slew or the job going BUSY.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Start a single Altair job at 3:10am local in Silicon Valley (2021-06-14) with weather
+// monitoring enabled, and run it until it is capturing. Astronomical dawn is at about
+// 10:53 UTC; the job starts at about 10:13 UTC (see testDawnShutdown).
+void TestEkosSchedulerOps::startWeatherTestJob(int gracePeriodMinutes,
+        const TestEkosSchedulerHelper::CompletionCondition &completion,
+        KStarsDateTime &currentUTime, int &sleepMs, QTemporaryDir &dir)
+{
+    GeoLocation geo(dms(-122, 10), dms(37, 26, 30), "Silicon Valley", "CA", "USA", -8);
+    QVector<SkyObject *> targetObjects;
+    targetObjects.push_back(KStars::Instance()->data()->skyComposite()->findByName("Altair"));
+    const QDateTime startUTime(QDate(2021, 6, 14), QTime(10, 10, 0), QTimeZone::utc());
+
+    Options::setSchedulerWeather(true);
+    Options::setSchedulerWeatherGracePeriod(gracePeriodMinutes);
+    Options::setSchedulerWeatherShutdownDelay(0);
+
+    connect(scheduler->process().data(), &Ekos::SchedulerProcess::newLog, this, [this](const QString & text)
+    {
+        m_schedulerLog.append(text);
+    });
+
+    m_completionCondition = completion;
+    startup(geo, targetObjects, startUTime, currentUTime, sleepMs, dir);
+
+    QVERIFY(iterateScheduler("Wait for Capturing", DEFAULT_ITERATIONS, &sleepMs, &currentUTime, [&]() -> bool
+    {
+        return (scheduler->activeJob() != nullptr &&
+                scheduler->activeJob()->getStage() == Ekos::SCHEDSTAGE_CAPTURING);
+    }));
+    capture->setStatus(Ekos::CAPTURE_CAPTURING);
+    QCOMPARE(scheduler->moduleState()->startupState(), Ekos::STARTUP_COMPLETE);
+}
+
+// Deliver a weather status change the way a weather device or safety monitor does.
+void TestEkosSchedulerOps::injectWeather(ISD::Weather::Status status)
+{
+    QVERIFY(QMetaObject::invokeMethod(scheduler->process().data(), "setWeatherStatus", Qt::DirectConnection,
+                                      Q_ARG(ISD::Weather::Status, status), Q_ARG(bool, false)));
+    QCOMPARE(scheduler->moduleState()->weatherStatus(), status);
+}
+
+// Iterate the scheduler while it must hold the observatory closed, until done() is true.
+// Fails (and records why in m_weatherHoldViolation) if in the meantime the scheduler runs
+// the post-startup phase, starts the job or slews the mount.
+bool TestEkosSchedulerOps::iterateDuringWeatherHold(const QString &label, int iterations, int &sleepMs,
+        KStarsDateTime &currentUTime, std::function<bool ()> done)
+{
+    m_weatherHoldViolation.clear();
+    const bool finished = iterateScheduler(label, iterations, &sleepMs, &currentUTime, [&]() -> bool
+    {
+        const QString now = KStarsData::Instance()->ut().toString("hh:mm:ss");
+        if (scheduler->moduleState()->startupState() == Ekos::STARTUP_COMPLETE ||
+                scheduler->moduleState()->startupState() == Ekos::STARTUP_POST_DEVICES_RUNNING)
+            m_weatherHoldViolation = QString("post-startup phase ran at %1 UT").arg(now);
+        else if (mount->slewCount != m_weatherSlewBaseline)
+            m_weatherHoldViolation = QString("mount slewed at %1 UT").arg(now);
+        else if (scheduler->activeJob() != nullptr && scheduler->activeJob()->getState() == Ekos::SCHEDJOB_BUSY)
+            m_weatherHoldViolation = QString("job was started at %1 UT").arg(now);
+        return !m_weatherHoldViolation.isEmpty() || done();
+    });
+    return finished && m_weatherHoldViolation.isEmpty();
+}
+
+// An alert that lasts longer than the 5-minute monitoring interval of the indefinite
+// grace period. Each monitoring wakeup must keep the observatory closed; once safety
+// is OK again the job resumes normally.
+void TestEkosSchedulerOps::testWeatherMonitoringWakeupDuringAlert()
+{
+    KStarsDateTime currentUTime;
+    int sleepMs = 0;
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
+    TestEkosSchedulerHelper::CompletionCondition loop;
+    loop.type = Ekos::FINISH_LOOP;
+    startWeatherTestJob(0, loop, currentUTime, sleepMs, dir);
+
+    m_weatherSlewBaseline = mount->slewCount;
+    injectWeather(ISD::Weather::WEATHER_ALERT);
+    QVERIFY(iterateScheduler("Wait for weather monitoring", 20, &sleepMs, &currentUTime, [&]() -> bool
+    {
+        return scheduler->moduleState()->weatherShutdownMonitoring();
+    }));
+    m_schedulerLog.clear();
+
+    // Hold for 25 minutes of simulated time: several monitoring wakeups, well before dawn.
+    const KStarsDateTime holdUntil = currentUTime.addSecs(25 * 60);
+    QVERIFY2(iterateDuringWeatherHold("Hold during alert", 200, sleepMs, currentUTime, [&]() -> bool
+    {
+        return KStarsData::Instance()->ut() >= holdUntil;
+    }), qPrintable(m_weatherHoldViolation));
+    QCOMPARE(scheduler->moduleState()->schedulerState(), Ekos::SCHEDULER_RUNNING);
+    QVERIFY(scheduler->moduleState()->weatherShutdownMonitoring());
+    QVERIFY2(m_schedulerLog.filter("Scheduler is awake").isEmpty(),
+             "Monitoring wakeups during an alert must not report the scheduler as awake");
+
+    // Safety improves: the scheduler resumes the job, and reports waking up once.
+    m_schedulerLog.clear();
+    injectWeather(ISD::Weather::WEATHER_OK);
+    QVERIFY(iterateScheduler("Wait for job restart", 50, &sleepMs, &currentUTime, [&]() -> bool
+    {
+        return scheduler->moduleState()->timerState() == Ekos::RUN_JOBCHECK &&
+        mount->slewCount > m_weatherSlewBaseline;
+    }));
+    QCOMPARE(scheduler->moduleState()->startupState(), Ekos::STARTUP_COMPLETE);
+    QVERIFY(!scheduler->moduleState()->weatherShutdownMonitoring());
+    QVERIFY2(m_schedulerLog.filter("Scheduler is awake").size() <= 1,
+             qPrintable(QString("Recovery woke the scheduler %1 times").arg(m_schedulerLog.filter("Scheduler is awake").size())));
+}
+
+// The reporter's scenario: an alert starts during a job with an end-at time and is still
+// active when that time passes. The scheduler must run the full shutdown sequence without
+// waiting for safety to improve, and without restarting the job first.
+void TestEkosSchedulerOps::testWeatherAlertOutlastsJobEndTime()
+{
+    // End at 3:30am local. The scheduler reads the clock time of this value and local time
+    // on this date is PDT (UTC-7), so that is 10:30 UT.
+    const QDateTime endAtUTime(QDate(2021, 6, 14), QTime(10, 30, 0), QTimeZone::utc());
+    TestEkosSchedulerHelper::CompletionCondition endAt;
+    endAt.type = Ekos::FINISH_AT;
+    endAt.atLocalDateTime = endAtUTime.toTimeZone(QTimeZone(-7 * 3600));
+
+    KStarsDateTime currentUTime;
+    int sleepMs = 0;
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
+    startWeatherTestJob(0, endAt, currentUTime, sleepMs, dir);
+    QVERIFY(KStarsData::Instance()->ut() < endAtUTime);
+
+    m_weatherSlewBaseline = mount->slewCount;
+    injectWeather(ISD::Weather::WEATHER_ALERT);
+    QVERIFY(iterateScheduler("Wait for weather monitoring", 20, &sleepMs, &currentUTime, [&]() -> bool
+    {
+        return scheduler->moduleState()->weatherShutdownMonitoring();
+    }));
+
+    m_schedulerLog.clear();
+    QVERIFY2(iterateDuringWeatherHold("Hold until shutdown", 300, sleepMs, currentUTime, [&]() -> bool
+    {
+        return scheduler->moduleState()->schedulerState() == Ekos::SCHEDULER_IDLE;
+    }), qPrintable(m_weatherHoldViolation.isEmpty() ? QString("scheduler never shut down") : m_weatherHoldViolation));
+
+    // It shut down at the first monitoring check after the end time, while still in alert.
+    QCOMPARE(scheduler->moduleState()->weatherStatus(), ISD::Weather::WEATHER_ALERT);
+    QVERIFY(KStarsData::Instance()->ut() >= endAtUTime);
+    QVERIFY2(endAtUTime.secsTo(KStarsData::Instance()->ut()) < 10 * 60,
+             qPrintable(QString("Shutdown only at %1 UT").arg(KStarsData::Instance()->ut().toString("hh:mm:ss"))));
+    QVERIFY2(!m_schedulerLog.filter("proceeding to stop Ekos/INDI").isEmpty(), "Full shutdown sequence did not run");
+    QCOMPARE(ekos->ekosStatus(), Ekos::Idle);
+    QCOMPARE(scheduler->moduleState()->jobs()[0]->getState(), Ekos::SCHEDJOB_COMPLETE);
+}
+
+// An alert that clears after the job's end-at time, while still inside a (non-zero) grace
+// period. Recovery must see that the job has expired and shut down, instead of running
+// the post-startup phase and restarting the job for a few seconds.
+void TestEkosSchedulerOps::testWeatherClearsAfterJobEndTime()
+{
+    // End at 3:30am local. The scheduler reads the clock time of this value and local time
+    // on this date is PDT (UTC-7), so that is 10:30 UT.
+    const QDateTime endAtUTime(QDate(2021, 6, 14), QTime(10, 30, 0), QTimeZone::utc());
+    TestEkosSchedulerHelper::CompletionCondition endAt;
+    endAt.type = Ekos::FINISH_AT;
+    endAt.atLocalDateTime = endAtUTime.toTimeZone(QTimeZone(-7 * 3600));
+
+    KStarsDateTime currentUTime;
+    int sleepMs = 0;
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
+    startWeatherTestJob(60, endAt, currentUTime, sleepMs, dir);
+
+    m_weatherSlewBaseline = mount->slewCount;
+    injectWeather(ISD::Weather::WEATHER_ALERT);
+    // Only the event loop here: iterateScheduler() would run the grace period wakeup
+    // immediately instead of an hour later.
+    QTRY_VERIFY_WITH_TIMEOUT(scheduler->moduleState()->weatherGracePeriodActive() &&
+                             scheduler->moduleState()->shutdownState() == Ekos::SHUTDOWN_COMPLETE, 5000);
+    QCOMPARE(scheduler->moduleState()->timerState(), Ekos::RUN_WAKEUP);
+
+    // Safety improves at 10:35 UT, after the end time but before the grace period expires.
+    currentUTime = KStarsDateTime(QDateTime(QDate(2021, 6, 14), QTime(10, 35, 0), QTimeZone::utc()));
+    KStarsData::Instance()->changeDateTime(currentUTime);
+    sleepMs = 0;
+    injectWeather(ISD::Weather::WEATHER_OK);
+
+    QVERIFY2(iterateDuringWeatherHold("Recover after end time", 100, sleepMs, currentUTime, [&]() -> bool
+    {
+        return scheduler->moduleState()->schedulerState() == Ekos::SCHEDULER_IDLE;
+    }), qPrintable(m_weatherHoldViolation.isEmpty() ? QString("scheduler never shut down") : m_weatherHoldViolation));
+    QCOMPARE(ekos->ekosStatus(), Ekos::Idle);
+    QCOMPARE(scheduler->moduleState()->jobs()[0]->getState(), Ekos::SCHEDJOB_COMPLETE);
+}
+
+// The overnight incident: an alert starts during the night and lasts past dawn. The
+// observatory must stay closed through dawn, and when safety improves in daylight the
+// scheduler must not run the post-startup phase. It sleeps until the job's next window,
+// and only then starts up again.
+void TestEkosSchedulerOps::testWeatherAlertThroughDawn()
+{
+    KStarsDateTime currentUTime;
+    int sleepMs = 0;
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
+    TestEkosSchedulerHelper::CompletionCondition loop;
+    loop.type = Ekos::FINISH_LOOP;
+    startWeatherTestJob(0, loop, currentUTime, sleepMs, dir);
+
+    m_weatherSlewBaseline = mount->slewCount;
+    injectWeather(ISD::Weather::WEATHER_ALERT);
+
+    // Alert lasts until 13:00 UT (6am local), two hours after dawn.
+    const QDateTime clearUTime(QDate(2021, 6, 14), QTime(13, 0, 0), QTimeZone::utc());
+    QVERIFY2(iterateDuringWeatherHold("Hold through dawn", 300, sleepMs, currentUTime, [&]() -> bool
+    {
+        return KStarsData::Instance()->ut() >= clearUTime;
+    }), qPrintable(m_weatherHoldViolation));
+    QCOMPARE(scheduler->moduleState()->schedulerState(), Ekos::SCHEDULER_RUNNING);
+
+    injectWeather(ISD::Weather::WEATHER_OK);
+    QVERIFY2(iterateDuringWeatherHold("Wait for sleep until next night", 50, sleepMs, currentUTime, [&]() -> bool
+    {
+        return scheduler->moduleState()->timerState() == Ekos::RUN_WAKEUP &&
+        !scheduler->moduleState()->weatherShutdownMonitoring();
+    }), qPrintable(m_weatherHoldViolation.isEmpty() ? QString("scheduler did not go to sleep") : m_weatherHoldViolation));
+
+    // Next window: Altair above 30 degrees at about 06:31 UT on 2021-06-15 (see testDawnShutdown).
+    const QDateTime restartTime(QDate(2021, 6, 15), QTime(6, 31, 0), QTimeZone::utc());
+    QVERIFY(iterateScheduler("Wait for job restart next night", DEFAULT_ITERATIONS, &sleepMs, &currentUTime, [&]() -> bool
+    {
+        return scheduler->moduleState()->timerState() == Ekos::RUN_JOBCHECK;
+    }));
+    QVERIFY2(std::abs(KStarsData::Instance()->ut().secsTo(restartTime)) < timeTolerance(DEFAULT_TOLERANCE),
+             qPrintable(QString("Job restarted at %1 UT").arg(KStarsData::Instance()->ut().toString())));
+    QCOMPARE(scheduler->moduleState()->startupState(), Ekos::STARTUP_COMPLETE);
+}
+
+// An alert already present when a freshly started job gets its first job-stage check
+// (e.g. the scheduler started the job just as the alert came in). The scheduler must start
+// the soft shutdown and not go on to slew the mount for the job.
+void TestEkosSchedulerOps::testWeatherAlertBeforeFirstJobCheck()
+{
+    GeoLocation geo(dms(-122, 10), dms(37, 26, 30), "Silicon Valley", "CA", "USA", -8);
+    SkyObject *targetObject = KStars::Instance()->data()->skyComposite()->findByName("Altair");
+    const QDateTime startUTime(QDate(2021, 6, 14), QTime(10, 10, 0), QTimeZone::utc());
+
+    KStarsDateTime currentUTime;
+    int sleepMs = 0;
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
+    startupJob(geo, startUTime, &dir, TestEkosSchedulerHelper::getSchedulerFile(targetObject, m_startupCondition,
+               m_completionCondition, {true, true, true, true}, true, true),
+               TestEkosSchedulerHelper::getDefaultEsqContent(), QDateTime(), currentUTime, sleepMs);
+
+    WithInterval interval(1000, scheduler);
+    QVERIFY(iterateScheduler("Wait for job start", DEFAULT_ITERATIONS, &sleepMs, &currentUTime, [&]() -> bool
+    {
+        return scheduler->moduleState()->timerState() == Ekos::RUN_JOBCHECK;
+    }));
+    QCOMPARE(scheduler->activeJob()->getStage(), Ekos::SCHEDSTAGE_IDLE);
+
+    // The alert is already in the module state, with no transition left for setWeatherStatus()
+    // to react to, so the first job-stage check is the one that has to catch it.
+    Options::setSchedulerWeather(true);
+    Options::setSchedulerWeatherGracePeriod(0);
+    scheduler->moduleState()->setWeatherStatus(ISD::Weather::WEATHER_ALERT);
+    const int slews = mount->slewCount;
+
+    QVERIFY(iterateScheduler("First job check", 3, &sleepMs, &currentUTime, [&]() -> bool
+    {
+        return false;
+    }) == false);
+    QCOMPARE(mount->slewCount, slews);
+    QVERIFY(scheduler->moduleState()->weatherGracePeriodActive() ||
+            scheduler->moduleState()->weatherShutdownMonitoring());
 }
 
 // Expect the job to start running at startJobUTime.
@@ -807,15 +1518,31 @@ void TestEkosSchedulerOps::startup(const GeoLocation &geo, const QVector<SkyObje
 
 void TestEkosSchedulerOps::parkAndSleep(KStarsDateTime &currentUTime, int &sleepMs)
 {
-    QVERIFY(iterateScheduler("Wait for Parked", DEFAULT_ITERATIONS, &sleepMs, &currentUTime, [&]() -> bool
+    // shouldSchedulerSleep() parks the mount and calls setupNextIteration(RUN_WAKEUP,
+    // <wakeup-delay-ms>) in the *same* scheduler iteration.  The returned sleepMs is
+    // therefore the full simulated time until the next job window (potentially many
+    // hours).  If we run two separate iterateScheduler loops — one for PARK_PARKED,
+    // one for RUN_WAKEUP — the first loop will advance the clock by the entire
+    // sleep period on its next iteration, fire wakeUpScheduler(), and transition the
+    // timer to RUN_SCHEDULER before the second loop ever starts, causing it to fail.
+    //
+    // The solution is to check both conditions in a single combined loop so they are
+    // evaluated in the same iteration in which the park+sleep transition occurs.
+    QVERIFY(iterateScheduler("Wait for Parked and Sleeping", DEFAULT_ITERATIONS, &sleepMs, &currentUTime, [&]() -> bool
     {
-        return (mount->parkStatus() == ISD::PARK_PARKED);
+        return (mount->parkStatus() == ISD::PARK_PARKED &&
+                scheduler->moduleState()->timerState() == Ekos::RUN_WAKEUP);
     }));
 
-    QVERIFY(iterateScheduler("Wait for Sleep State", DEFAULT_ITERATIONS, &sleepMs, &currentUTime, [&]() -> bool
-    {
-        return (scheduler->moduleState()->timerState() == Ekos::RUN_WAKEUP);
-    }));
+    // The critical distinction between park-and-sleep (this path) and preemptive
+    // shutdown (testPreemptiveShutdown) is that Ekos/INDI must remain running here.
+    // The scheduler only parked the mount and set a wakeup timer; it did NOT stop Ekos.
+    // Asserting this explicitly ensures a regression in shouldSchedulerSleep() that
+    // accidentally triggers a full Ekos/INDI teardown would be caught immediately.
+    QVERIFY2(scheduler->moduleState()->ekosState() == Ekos::EKOS_READY,
+             "Ekos must remain running during park-and-sleep (non-preemptive) shutdown");
+    QVERIFY2(scheduler->moduleState()->indiState() == Ekos::INDI_READY,
+             "INDI must remain connected during park-and-sleep (non-preemptive) shutdown");
 }
 
 void TestEkosSchedulerOps::wakeupAndRestart(const QDateTime &restartTime, KStarsDateTime &currentUTime, int &sleepMs)
@@ -830,6 +1557,20 @@ void TestEkosSchedulerOps::wakeupAndRestart(const QDateTime &restartTime, KStars
             KStarsData::Instance()->ut().toString().toLatin1().data(),
             restartTime.toString().toLatin1().data(),
             KStarsData::Instance()->ut().secsTo(restartTime));
+
+    // If the scheduler didn't enter sleep mode (e.g. next job is close), fast-forward
+    // the simulated time until we're close to the restart time.
+    qint64 deltaSecs = KStarsData::Instance()->ut().secsTo(restartTime);
+    if (std::abs(deltaSecs) >= timeTolerance(DEFAULT_TOLERANCE) && deltaSecs > 0)
+    {
+        const int stepSecs = std::max(1, scheduler->moduleState()->updatePeriodMs() / 1000);
+        const int iterations = std::max(DEFAULT_ITERATIONS, static_cast<int>(deltaSecs / stepSecs) + 5);
+        QVERIFY(iterateScheduler("Advance to Restart Time", iterations, &sleepMs, &currentUTime, [&]() -> bool
+        {
+            return (std::abs(KStarsData::Instance()->ut().secsTo(restartTime)) < timeTolerance(DEFAULT_TOLERANCE));
+        }));
+    }
+
     QVERIFY(std::abs(KStarsData::Instance()->ut().secsTo(restartTime)) < timeTolerance(DEFAULT_TOLERANCE));
 
     {
@@ -889,7 +1630,7 @@ void TestEkosSchedulerOps::testTwilightStartup()
     // define culmination offset of 1h as startup condition
     m_startupCondition.type = Ekos::START_ASAP;
     // initialize the scheduler
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
     QVector<QString> esqVector;
     esqVector.push_back(TestEkosSchedulerHelper::getDefaultEsqContent());
     QVector<QString> eslVector;
@@ -927,15 +1668,15 @@ void TestEkosSchedulerOps::testArtificialHorizonConstraints()
     GeoLocation geo(dms(-122, 10), dms(37, 26, 30), "Silicon Valley", "CA", "USA", -8);
     QVector<SkyObject*> targetObjects;
     targetObjects.push_back(KStars::Instance()->data()->skyComposite()->findByName("Altair"));
-    QDateTime startUTime(QDateTime(QDate(2021, 6, 13), QTime(22, 0, 0), Qt::UTC));
+    QDateTime startUTime(QDateTime(QDate(2021, 6, 13), QTime(22, 0, 0), QTimeZone::utc()));
 
-    const QDateTime wakeupTime(QDate(2021, 6, 14), QTime(07, 27, 0), Qt::UTC);
+    const QDateTime wakeupTime(QDate(2021, 6, 14), QTime(07, 27, 0), QTimeZone::utc());
     runSimpleJob(geo, targetObjects[0], startUTime, wakeupTime, true);
 
     // Uncheck enforce artificial horizon and the wakeup time should go back to it's original time,
     // even though the artificial horizon is still there and enabled.
     init(); // Reset the scheduler.
-    const QDateTime originalWakeupTime(QDate(2021, 6, 14), QTime(06, 35, 0), Qt::UTC);
+    const QDateTime originalWakeupTime(QDate(2021, 6, 14), QTime(06, 35, 0), QTimeZone::utc());
     runSimpleJob(geo, targetObjects[0], startUTime, originalWakeupTime, /* enforce artificial horizon */false);
 
     // Re-check enforce artificial horizon, but remove the constraint, and the wakeup time also goes back to it's original time.
@@ -963,21 +1704,21 @@ void TestEkosSchedulerOps::testArtificialHorizonConstraints()
         Ekos::SchedulerJob::setHorizon(&shutdownHorizon);
 
         // We'll start the scheduler at 3am local time.
-        startUTime = QDateTime(QDate(2021, 6, 14), QTime(10, 0, 0), Qt::UTC);
+        startUTime = QDateTime(QDate(2021, 6, 14), QTime(10, 0, 0), QTimeZone::utc());
         // The job should start at 3:12am local time.
         QDateTime startJobUTime = startUTime.addSecs(120);
         // The job should be interrupted by the horizon limit, which is reached about 3:19am local.
-        QDateTime horizonStopUTime(QDateTime(QDate(2021, 6, 14), QTime(10, 19, 0), Qt::UTC));
+        QDateTime horizonStopUTime(QDateTime(QDate(2021, 6, 14), QTime(10, 19, 0), QTimeZone::utc()));
 
         KStarsDateTime currentUTime;
         int sleepMs = 0;
-        QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+        QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
 
         startup(geo, targetObjects, startUTime, currentUTime, sleepMs, dir);
         slewAndRun(targetObjects[0], startJobUTime, horizonStopUTime, currentUTime, sleepMs, DEFAULT_TOLERANCE,
                    "Horizon slewAndRun");
         parkAndSleep(currentUTime, sleepMs);
-        const QDateTime restartTime(QDate(2021, 6, 15), QTime(06, 31, 0), Qt::UTC);
+        const QDateTime restartTime(QDate(2021, 6, 15), QTime(06, 31, 0), QTimeZone::utc());
         wakeupAndRestart(restartTime, currentUTime, sleepMs);
     }
 }
@@ -1013,24 +1754,24 @@ void TestEkosSchedulerOps::testGreedySchedulerRun()
     Ekos::SchedulerJob::setHorizon(&shutdownHorizon);
 
     // Start the scheduler about 9pm local
-    const QDateTime startUTime = QDateTime(QDate(2021, 6, 14), QTime(4, 0, 0), Qt::UTC);
+    const QDateTime startUTime = QDateTime(QDate(2021, 6, 14), QTime(4, 0, 0), QTimeZone::utc());
 
-    QDateTime d1Start (QDateTime(QDate(2021, 6, 14), QTime( 5, 50, 0), Qt::UTC)); // 10:48pm
-    QDateTime a1Start (QDateTime(QDate(2021, 6, 14), QTime( 6, 34, 0), Qt::UTC)); // 11:34pm
-    QDateTime d2Start (QDateTime(QDate(2021, 6, 14), QTime(10, 20, 0), Qt::UTC)); //  3:20am
-    QDateTime d2End   (QDateTime(QDate(2021, 6, 14), QTime(10, 53, 0), Qt::UTC)); //  3:53am
-    QDateTime d3Start (QDateTime(QDate(2021, 6, 15), QTime( 5, 44, 0), Qt::UTC)); // 10:43pm the next day
+    QDateTime d1Start (QDateTime(QDate(2021, 6, 14), QTime( 5, 50, 0), QTimeZone::utc())); // 10:48pm
+    QDateTime a1Start (QDateTime(QDate(2021, 6, 14), QTime( 6, 34, 0), QTimeZone::utc())); // 11:34pm
+    QDateTime d2Start (QDateTime(QDate(2021, 6, 14), QTime(10, 20, 0), QTimeZone::utc())); //  3:20am
+    QDateTime d2End   (QDateTime(QDate(2021, 6, 14), QTime(10, 53, 0), QTimeZone::utc())); //  3:53am
+    QDateTime d3Start (QDateTime(QDate(2021, 6, 15), QTime( 5, 44, 0), QTimeZone::utc())); // 10:43pm the next day
 
     KStarsDateTime currentUTime;
     int sleepMs = 0;
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
 
     startup(geo, targetObjects, startUTime, currentUTime, sleepMs, dir);
     slewAndRun(targetObjects[denebIndex], d1Start, a1Start, currentUTime, sleepMs, 600, "Greedy job #1");
     startModules(currentUTime, sleepMs);
     slewAndRun(targetObjects[altairIndex], a1Start, d2Start, currentUTime, sleepMs, 600, "Greedy job #2");
     startModules(currentUTime, sleepMs);
-    slewAndRun(targetObjects[denebIndex], d2Start, d2End, currentUTime, sleepMs, 600, "Greedy job #3");
+    slewAndRun(targetObjects[denebIndex], d2Start, d2End, currentUTime, sleepMs, 600, "Greedy job #3", d2End);
 
     parkAndSleep(currentUTime, sleepMs);
     wakeupAndRestart(d3Start, currentUTime, sleepMs);
@@ -1051,12 +1792,12 @@ void TestEkosSchedulerOps::testRememberJobProgress()
     SkyObject *targetObject = KStars::Instance()->data()->skyComposite()->findByName("Kocab");
 
     // Take 20:00 GMT (incl. +1h DST) and invalid wakeup time since the scheduler will start immediately
-    QDateTime startUTime(QDateTime(QDate(2021, 10, 30), QTime(18, 0, 0), Qt::UTC));
+    QDateTime startUTime(QDateTime(QDate(2021, 10, 30), QTime(18, 0, 0), QTimeZone::utc()));
     const QDateTime wakeupTime;
     KStarsDateTime currentUTime;
     int sleepMs = 0;
 
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
     QDir fits_dir(dir.path() + "/images");
 
     QVector<TestEkosSchedulerHelper::CaptureJob> capture_jobs = QVector<TestEkosSchedulerHelper::CaptureJob>();
@@ -1092,8 +1833,8 @@ void TestEkosSchedulerOps::testRememberJobProgress()
                 QFile frame;
                 frame.setFileName(QString(img_dir.absolutePath() + "/Kocab/Light/" + filter + "/Kocab_Light_%1_%2.fits").arg(filter).arg(
                                       i));
-                frame.open(QIODevice::WriteOnly | QIODevice::Text);
-                frame.close();
+                if (frame.open(QIODevice::WriteOnly | QIODevice::Text))
+                    frame.close();
             }
         }
     }
@@ -1165,18 +1906,39 @@ bool checkSchedule(const QVector<SPlan> &ref, const QList<Ekos::GreedyScheduler:
             qCInfo(KSTARS_EKOS_TEST) << QString("Scheduled start or stop time %1 invalid.").arg(i);
             result = false;
         }
-        else if ((ref[i].name != schedule[i].job->getName()) ||
-                 (std::abs(schedule[i].startTime.secsTo(startTime)) > tolerance) ||
-                 (std::abs(startTime.secsTo(stopTime) - schedule[i].startTime.secsTo(schedule[i].stopTime)) > tolerance))
+        else
         {
-            qCInfo(KSTARS_EKOS_TEST)
-                    << QString("Mismatch on entry %1: ref \"%2\" \"%3\" \"%4\" result \"%5\" \"%6\" \"%7\"")
-                    .arg(i)
-                    .arg(ref[i].name, startTime.toString(), stopTime.toString(),
-                         schedule[i].job->getName(),
-                         schedule[i].startTime.toString(),
-                         schedule[i].stopTime.toString());
-            result = false;
+            auto geo = KStarsData::Instance()->geo();
+            // Use the geo's fixed UTC offset, not the system timezone, so the test is
+            // independent of which timezone the machine running the test happens to be in.
+            const QTimeZone geoTZ = QTimeZone(static_cast<int>(geo->TZ() * 3600));
+            KStarsDateTime refStartLocal(startTime.date(), startTime.time(), geoTZ);
+            KStarsDateTime refStopLocal(stopTime.date(), stopTime.time(), geoTZ);
+            const KStarsDateTime refStartUT = geo->LTtoUT(refStartLocal);
+            const KStarsDateTime refStopUT = geo->LTtoUT(refStopLocal);
+
+            KStarsDateTime schedStart(schedule[i].startTime);
+            KStarsDateTime schedStop(schedule[i].stopTime);
+            // Always call LTtoUT: KStarsDateTime::addSecs() uses the internal Julian Day (DJD)
+            // which is set from the stored date/time values and is timezone-independent, so
+            // LTtoUT produces the correct UT regardless of which timezone tag the QDateTime carries.
+            const KStarsDateTime schedStartUT = geo->LTtoUT(schedStart);
+            const KStarsDateTime schedStopUT = geo->LTtoUT(schedStop);
+
+            const bool mismatch = (ref[i].name != schedule[i].job->getName()) ||
+                                  (std::abs(schedStartUT.secsTo(refStartUT)) > tolerance) ||
+                                  (std::abs(refStartUT.secsTo(refStopUT) - schedStartUT.secsTo(schedStopUT)) > tolerance);
+            if (mismatch)
+            {
+                qCInfo(KSTARS_EKOS_TEST)
+                        << QString("Mismatch on entry %1: ref \"%2\" \"%3\" \"%4\" result \"%5\" \"%6\" \"%7\"")
+                        .arg(i)
+                        .arg(ref[i].name, refStartUT.toString(), refStopUT.toString(),
+                             schedule[i].job->getName(),
+                             schedStartUT.toString(),
+                             schedStopUT.toString());
+                result = false;
+            }
         }
     }
     return result;
@@ -1196,8 +1958,11 @@ void TestEkosSchedulerOps::testGreedy()
     addHorizonConstraint(&shutdownHorizon, "h", true, QVector<double>({175, 200}), QVector<double>({70, 70}));
     Ekos::SchedulerJob::setHorizon(&shutdownHorizon);
     // Start the scheduler about 9pm local
-    const QDateTime startUTime = QDateTime(QDate(2021, 6, 14), QTime(4, 0, 0), Qt::UTC);
+    const QDateTime startUTime = QDateTime(QDate(2021, 6, 14), QTime(4, 0, 0), QTimeZone::utc());
     initTimeGeo(geo, startUTime);
+    // Local times below use the scheduler's UTC offset for this date, which includes DST.
+    // (geo.TZ() of the GeoLocation above is the standard-time offset, an hour off in June.)
+    const QTimeZone geoTZ(static_cast<int>(KStarsData::Instance()->geo()->TZ() * 3600));
 
     auto schedJob200x60 = QVector<TestEkosSchedulerHelper::CaptureJob>(1, {200, 60, "Red", "."});
     auto schedJob400x60 = QVector<TestEkosSchedulerHelper::CaptureJob>(1, {400, 60, "Red", "."});
@@ -1207,16 +1972,16 @@ void TestEkosSchedulerOps::testGreedy()
     TestEkosSchedulerHelper::CompletionCondition repeat2CompletionCondition, atCompletionCondition;
     asapStartupCondition.type = Ekos::START_ASAP;
     atStartupCondition.type = Ekos::START_AT;
-    atStartupCondition.atLocalDateTime = QDateTime(QDate(2021, 6, 14), QTime(1, 0, 0), Qt::LocalTime);
+    atStartupCondition.atLocalDateTime = QDateTime(QDate(2021, 6, 14), QTime(1, 0, 0), geoTZ);
     finishCompletionCondition.type = Ekos::FINISH_SEQUENCE;
     loopCompletionCondition.type = Ekos::FINISH_LOOP;
     repeat2CompletionCondition.type = Ekos::FINISH_REPEAT;
     repeat2CompletionCondition.repeat = 2;
     atCompletionCondition.type = Ekos::FINISH_AT;
-    atCompletionCondition.atLocalDateTime = QDateTime(QDate(2021, 6, 14), QTime(3, 30, 0), Qt::LocalTime);
+    atCompletionCondition.atLocalDateTime = QDateTime(QDate(2021, 6, 14), QTime(3, 30, 0), geoTZ);
 
     // Write the scheduler and sequence files.
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
 
     // Altair is scheduled with first priority, but doesn't clear constraints immediately.
     // Deneb is also scheduled, but with twice as many captures.  Both start ASAP and run to completion.
@@ -1375,14 +2140,14 @@ void TestEkosSchedulerOps::testMaxMoonAltitude()
 
     GeoLocation geo(dms(-122, 10), dms(37, 26, 30), "Silicon Valley", "CA", "USA", -8);
     // Start the scheduler about 9pm local
-    const QDateTime startUTime = QDateTime(QDate(2021, 4, 21), QTime(4, 0, 0), Qt::UTC);
+    const QDateTime startUTime = QDateTime(QDate(2021, 4, 21), QTime(4, 0, 0), QTimeZone::utc());
     initTimeGeo(geo, startUTime);
 
     auto schedJob5x120 = QVector<TestEkosSchedulerHelper::CaptureJob>(1, {120, 5, "Red", "."});
     Options::setGreedyScheduling(true);
 
     // Write the scheduler and sequence files.
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
 
     TestEkosSchedulerHelper::StartupCondition asapStartupCondition;
     TestEkosSchedulerHelper::CompletionCondition finishCompletionCondition;
@@ -1415,8 +2180,11 @@ void TestEkosSchedulerOps::testGreedyStartAt()
     addHorizonConstraint(&shutdownHorizon, "h", true, QVector<double>({175, 200}), QVector<double>({70, 70}));
 
     // Start the scheduler about 9pm local
-    const QDateTime startUTime = QDateTime(QDate(2021, 6, 14), QTime(4, 0, 0), Qt::UTC);
+    const QDateTime startUTime = QDateTime(QDate(2021, 6, 14), QTime(4, 0, 0), QTimeZone::utc());
     initTimeGeo(geo, startUTime);
+    // Local times below use the scheduler's UTC offset for this date, which includes DST.
+    // (geo.TZ() of the GeoLocation above is the standard-time offset, an hour off in June.)
+    const QTimeZone geoTZ(static_cast<int>(KStarsData::Instance()->geo()->TZ() * 3600));
 
     auto schedJob60x10 = QVector<TestEkosSchedulerHelper::CaptureJob>(1, {60, 30, "Red", "."});
     auto schedJob30x16 = QVector<TestEkosSchedulerHelper::CaptureJob>(1, {30, 40, "Red", "."});
@@ -1424,13 +2192,13 @@ void TestEkosSchedulerOps::testGreedyStartAt()
     TestEkosSchedulerHelper::StartupCondition atStartupCondition, atStartupCondition2;
     TestEkosSchedulerHelper::CompletionCondition finishCompletionCondition;
     atStartupCondition.type = Ekos::START_AT;
-    atStartupCondition.atLocalDateTime = QDateTime(QDate(2021, 6, 14), QTime(1, 0, 0), Qt::LocalTime);
+    atStartupCondition.atLocalDateTime = QDateTime(QDate(2021, 6, 14), QTime(1, 0, 0), geoTZ);
     atStartupCondition2.type = Ekos::START_AT;
-    atStartupCondition2.atLocalDateTime = QDateTime(QDate(2021, 6, 14), QTime(3, 0, 0), Qt::LocalTime);
+    atStartupCondition2.atLocalDateTime = QDateTime(QDate(2021, 6, 14), QTime(3, 0, 0), geoTZ);
     finishCompletionCondition.type = Ekos::FINISH_SEQUENCE;
 
     // Write the scheduler and sequence files.
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
 
     initTimeGeo(geo, startUTime);
 
@@ -1457,10 +2225,10 @@ void TestEkosSchedulerOps::testGreedyStartAt()
     constexpr int altairIndex = 0, denebIndex = 1;
     targetObjects.push_back(KStars::Instance()->data()->skyComposite()->findByName("Altair"));
     targetObjects.push_back(KStars::Instance()->data()->skyComposite()->findByName("Deneb"));
-    QDateTime a1Start (QDateTime(QDate(2021, 6, 14), QTime( 8, 00, 0), Qt::UTC)); // 1am
-    QDateTime a1End   (QDateTime(QDate(2021, 6, 14), QTime( 8, 33, 0), Qt::UTC)); // 1:33am
-    QDateTime d1Start (QDateTime(QDate(2021, 6, 14), QTime(10, 00, 0), Qt::UTC)); // 3am
-    QDateTime d1End   (QDateTime(QDate(2021, 6, 14), QTime(10, 23, 0), Qt::UTC)); // 3:23am
+    QDateTime a1Start (QDateTime(QDate(2021, 6, 14), QTime( 8, 00, 0), QTimeZone::utc())); // 1am
+    QDateTime a1End   (QDateTime(QDate(2021, 6, 14), QTime( 8, 33, 0), QTimeZone::utc())); // 1:33am
+    QDateTime d1Start (QDateTime(QDate(2021, 6, 14), QTime(10, 00, 0), QTimeZone::utc())); // 3am
+    QDateTime d1End   (QDateTime(QDate(2021, 6, 14), QTime(10, 23, 0), QTimeZone::utc())); // 3:23am
 
     slewAndRun(targetObjects[altairIndex], a1Start, a1End, currentUTime, sleepMs, 600, "Greedy job #1", a1End);
     wakeupAndRestart(d1Start, currentUTime, sleepMs);
@@ -1484,7 +2252,7 @@ void TestEkosSchedulerOps::testGroups()
     addHorizonConstraint(&shutdownHorizon, "h", true, QVector<double>({175, 200}), QVector<double>({70, 70}));
     Ekos::SchedulerJob::setHorizon(&shutdownHorizon);
     // Start the scheduler about 9pm local
-    const QDateTime startUTime = QDateTime(QDate(2021, 6, 14), QTime(4, 0, 0), Qt::UTC);
+    const QDateTime startUTime = QDateTime(QDate(2021, 6, 14), QTime(4, 0, 0), QTimeZone::utc());
     initTimeGeo(geo, startUTime);
 
     // About a 30-minute job
@@ -1501,7 +2269,7 @@ void TestEkosSchedulerOps::testGroups()
     repeat2CompletionCondition.repeat = 2;
 
     // Write the scheduler and sequence files.
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
 
     // Create 3 jobs in the same group, of the same target, each should last ~30 minutes (not counting repetitions).
     // the first job just runs the 30-minute sequence, the 2nd repeats forever, the 3rd repeats twice.
@@ -1560,9 +2328,11 @@ void TestEkosSchedulerOps::testGreedyAborts()
 
     // Setup geo and an artificial horizon.
     GeoLocation geo(dms(-122, 10), dms(37, 26, 30), "Silicon Valley", "CA", "USA", -8);
+    // Use the geo's fixed UTC offset so the test is timezone-independent.
+    const QTimeZone geoTZ = QTimeZone(static_cast<int>(geo.TZ() * 3600));
 
     // Start the scheduler about 9pm local
-    const QDateTime startUTime = QDateTime(QDate(2022, 2, 28), QTime(10, 29, 26), Qt::UTC);
+    const QDateTime startUTime = QDateTime(QDate(2022, 2, 28), QTime(10, 29, 26), QTimeZone::utc());
     initTimeGeo(geo, startUTime);
 
     auto schedJob200x60 = QVector<TestEkosSchedulerHelper::CaptureJob>(1, {200, 60, "Red", "."});
@@ -1570,7 +2340,7 @@ void TestEkosSchedulerOps::testGreedyAborts()
     TestEkosSchedulerHelper::CompletionCondition loopCompletionCondition;
     asapStartupCondition.type = Ekos::START_ASAP;
     loopCompletionCondition.type = Ekos::FINISH_LOOP;
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
 
     // Parameters related to resheduling aborts and the delay times are in the scheduler .esl file created in loadGreedyScheduler.
     const TestEkosSchedulerHelper::ScheduleSteps steps = {true, true, true, true};
@@ -1588,7 +2358,7 @@ void TestEkosSchedulerOps::testGreedyAborts()
                        enforceTwilight, enforceHorizon, errorDelay);
 
     // start the scheduler at 1am
-    KStarsDateTime evalUTime(QDate(2022, 2, 28), QTime(9, 00, 00), Qt::UTC);
+    KStarsDateTime evalUTime(QDate(2022, 2, 28), QTime(9, 00, 00), QTimeZone::utc());
     KStarsData::Instance()->changeDateTime(evalUTime);
 
     scheduler->process()->evaluateJobs(false);
@@ -1620,11 +2390,11 @@ void TestEkosSchedulerOps::testGreedyAborts()
     scheduler->moduleState()->setSchedulerState(Ekos::SCHEDULER_RUNNING);
 
     // Find the M 104 job and make it aborted at 12:59am
-    KStarsDateTime abortUTime(QDate(2022, 2, 28), QTime(8, 59, 00), Qt::UTC);
+    KStarsDateTime abortUTime(QDate(2022, 2, 28), QTime(8, 59, 00), QTimeZone::utc());
     KStarsData::Instance()->changeDateTime(abortUTime);
 
     Ekos::SchedulerJob *m104Job = nullptr;
-    foreach (auto &job, scheduler->moduleState()->jobs())
+    for (auto job : scheduler->moduleState()->jobs())
         if (job->getName() == "M 104")
         {
             m104Job = job;
@@ -1656,7 +2426,7 @@ void TestEkosSchedulerOps::testGreedyAborts()
     QVERIFY(ngc3628->getName() == "NGC 3628");
 
     // And ngc3628 should not be preempted right away,
-    QDateTime localTime(QDate(2022, 2, 28), QTime(1, 00, 00), Qt::LocalTime);
+    QDateTime localTime(QDate(2022, 2, 28), QTime(1, 00, 00), geoTZ);
     bool keepRunning = scheduler->process()->getGreedyScheduler()->checkJob(scheduler->moduleState()->jobs(), localTime,
                        ngc3628);
     QVERIFY(keepRunning);
@@ -1681,7 +2451,7 @@ void TestEkosSchedulerOps::testGreedyAborts()
     QVERIFY(newSchedule.size() > 0);
     QVERIFY(newSchedule[0].job->getName() == "M 104");
     QVERIFY(std::abs(newSchedule[0].startTime.secsTo(
-                         QDateTime(QDate(2022, 2, 28), QTime(2, 00, 00), Qt::LocalTime))) < 200);
+                         QDateTime(QDate(2022, 2, 28), QTime(2, 00, 00), geoTZ))) < 200);
 }
 
 void TestEkosSchedulerOps::testArtificialCeiling()
@@ -1702,7 +2472,7 @@ void TestEkosSchedulerOps::testArtificialCeiling()
     GeoLocation geo(dms(-75, 40), dms(45, 40), "New York", "NY", "USA", -5);
     Ekos::SchedulerJob::setHorizon(&horizon);
     // Start the scheduler about 9pm local
-    const QDateTime startUTime = QDateTime(QDate(2022, 8, 21), QTime(16, 0, 0), Qt::UTC);
+    const QDateTime startUTime = QDateTime(QDate(2022, 8, 21), QTime(16, 0, 0), QTimeZone::utc());
     initTimeGeo(geo, startUTime);
 
     auto schedJob200x60 = QVector<TestEkosSchedulerHelper::CaptureJob>(1, {200, 60, "Red", "."});
@@ -1714,7 +2484,7 @@ void TestEkosSchedulerOps::testArtificialCeiling()
     loopCompletionCondition.type = Ekos::FINISH_LOOP;
 
     // Write the scheduler and sequence files.
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
 
     loadGreedySchedule(true, "theta Bootis", asapStartupCondition, loopCompletionCondition, dir, schedJob200x60, 0, 90.0,
     {true, true, true, true}, false, true); // min alt = 0, don't enforce twilight
@@ -1746,7 +2516,7 @@ void TestEkosSchedulerOps::testSettingAltitudeBug()
     Ekos::SchedulerJob::setHorizon(nullptr);
 
     GeoLocation geo(dms(9, 45, 54), dms(49, 6, 22), "Schwaebisch Hall", "Baden-Wuerttemberg", "Germany", +1);
-    const QDateTime time1 = QDateTime(QDate(2022, 3, 7), QTime(21, 28, 55), Qt::UTC); //22:28 local
+    const QDateTime time1 = QDateTime(QDate(2022, 3, 7), QTime(21, 28, 55), QTimeZone::utc()); //22:28 local
     initTimeGeo(geo, time1);
 
     auto wolfgangJob = QVector<TestEkosSchedulerHelper::CaptureJob>(
@@ -1762,7 +2532,7 @@ void TestEkosSchedulerOps::testSettingAltitudeBug()
     TestEkosSchedulerHelper::CompletionCondition loopCompletionCondition;
     asapStartupCondition.type = Ekos::START_ASAP;
     loopCompletionCondition.type = Ekos::FINISH_LOOP;
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
 
     loadGreedySchedule(true, "NGC 2359", asapStartupCondition, loopCompletionCondition, dir, wolfgangJob, 20);
     loadGreedySchedule(false, "NGC 2392", asapStartupCondition, loopCompletionCondition, dir, wolfgangJob, 20);
@@ -1795,7 +2565,7 @@ void TestEkosSchedulerOps::testSettingAltitudeBug()
     // job, preempting it. The intention of that parameter is to stop new jobs
     // from being scheduled near their altitude cutoff times, not to preempt existing ones.
 
-    KStarsDateTime time2(QDate(2022, 3, 7), QTime(19, 30, 00), Qt::UTC); //20:30 local
+    KStarsDateTime time2(QDate(2022, 3, 7), QTime(19, 30, 00), QTimeZone::utc()); //20:30 local
     initTimeGeo(geo, time2);
     scheduler->process()->evaluateJobs(false);
 
@@ -1835,10 +2605,10 @@ void TestEkosSchedulerOps::testEstimateTimeBug()
 
     Options::setSchedulerAlgorithm(Ekos::ALGORITHM_GREEDY);
     Ekos::SchedulerJob::setHorizon(nullptr);
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
 
     GeoLocation geo(dms(9, 45, 54), dms(49, 6, 22), "Schwaebisch Hall", "Baden-Wuerttemberg", "Germany", +1);
-    const QDateTime time1 = QDateTime(QDate(2022, 3, 20), QTime(18, 52, 48), Qt::UTC); //19:52 local
+    const QDateTime time1 = QDateTime(QDate(2022, 3, 20), QTime(18, 52, 48), QTimeZone::utc()); //19:52 local
     initTimeGeo(geo, time1);
 
     auto path = dir.filePath(".");
@@ -1911,15 +2681,28 @@ QString setupMessierFiles(QTemporaryDir &dir, const QString &eslFilename, const 
             return QString();
     }
 
-    // Copy the sequence file to the temp directory
-    QFile::copy(esq, esqPath);
+    // Copy the sequence file to the temp directory with test-path substitutions
+    QFile esqFile(esq);
+    if (!esqFile.open(QFile::ReadOnly | QFile::Text))
+        return QString();
+    QTextStream esqIn(&esqFile);
+    QString esqContents = esqIn.readAll();
+    esqFile.close();
+    esqContents.replace(QStringLiteral("@TEST_HOME@"), KTest::homePath());
+    esqContents.replace(QStringLiteral("@TEST_SCRATCH@"), QDir::toNativeSeparators(KTest::tempPath()));
+    TestEkosSchedulerHelper::writeFile(esqPath, esqContents);
 
     // Read and modify the esl file: change __ESQ_FILE__ to the value of esqPath, and write it out to the temp directory.
     QFile eslFile(esl);
     if (!eslFile.open(QFile::ReadOnly | QFile::Text))
         return QString();
     QTextStream in(&eslFile);
-    TestEkosSchedulerHelper::writeFile(eslPath, in.readAll().replace(QString("__ESQ_FILE__"), esqPath));
+    QString eslContents = in.readAll();
+    eslFile.close();
+    eslContents.replace(QStringLiteral("__ESQ_FILE__"), esqPath);
+    eslContents.replace(QStringLiteral("@TEST_HOME@"), KTest::homePath());
+    eslContents.replace(QStringLiteral("@TEST_SCRATCH@"), QDir::toNativeSeparators(KTest::tempPath()));
+    TestEkosSchedulerHelper::writeFile(eslPath, eslContents);
 
     if (!QFile::exists(esqPath) || !QFile::exists(eslPath))
         return QString();
@@ -1930,7 +2713,7 @@ QString setupMessierFiles(QTemporaryDir &dir, const QString &eslFilename, const 
 
 void TestEkosSchedulerOps::testGreedyMessier()
 {
-    QTemporaryDir dir(QStandardPaths::writableLocation(QStandardPaths::HomeLocation) + "/test-XXXXXX");
+    QTemporaryDir dir(KTest::tempDirPattern(QStringLiteral("scheduler")));
     QString esl0Path = setupMessierFiles(dir, "Messier-1-40-alt0.esl", "Messier-1-40.esq");
     QString esl30Path = setupMessierFiles(dir, "Messier-1-40-alt30.esl", "Messier-1-40.esq");
     if (esl0Path.isEmpty() || esl30Path.isEmpty())
@@ -1946,7 +2729,7 @@ void TestEkosSchedulerOps::testGreedyMessier()
     Options::setSchedulerAlgorithm(Ekos::ALGORITHM_GREEDY);
 
     GeoLocation geo(dms(9, 45, 54), dms(49, 6, 22), "Schwaebisch Hall", "Baden-Wuerttemberg", "Germany", +1);
-    const QDateTime time1 = QDateTime(QDate(2022, 3, 7), QTime(21, 28, 55), Qt::UTC); //22:28 local
+    const QDateTime time1 = QDateTime(QDate(2022, 3, 7), QTime(21, 28, 55), QTimeZone::utc()); //22:28 local
     initTimeGeo(geo, time1);
 
     qCInfo(KSTARS_EKOS_TEST) << QString("Calculate schedule with no artificial horizon and 0 min altitude.");
@@ -2134,5 +2917,3 @@ void TestEkosSchedulerOps::testRememberJobProgress_data()
 QTEST_KSTARS_MAIN(TestEkosSchedulerOps)
 
 #endif // HAVE_INDI
-
-

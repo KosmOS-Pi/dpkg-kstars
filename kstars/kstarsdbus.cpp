@@ -8,6 +8,7 @@
 
 #include "kstars.h"
 
+#include "auxiliary/ksutils.h"
 #include "colorscheme.h"
 #include "eyepiecefield.h"
 #include "imageexporter.h"
@@ -280,7 +281,7 @@ bool KStars::setGeoLocation(const QString &city, const QString &province, const 
     //Set the geographic location
     bool cityFound(false);
 
-    foreach (GeoLocation *loc, data()->geoList)
+    for (auto loc : data()->geoList)
     {
         if (loc->translatedName() == city && (province.isEmpty() || loc->translatedProvince() == province) &&
                 loc->translatedCountry() == country)
@@ -710,7 +711,7 @@ void KStars::loadColorScheme(const QString &name)
 
     Options::setColorSchemeFile(name);
 
-    emit colorSchemeChanged();
+    Q_EMIT colorSchemeChanged();
 
     map()->forceUpdate();
 }
@@ -953,7 +954,7 @@ void KStars::renderEyepieceView(const QString &objectName, const QString &destPa
         if (!QFile::exists(imagePath))
         {
             // We must download a DSS image
-            tempFile.open();
+            (void)tempFile.open();
             QEventLoop loop;
             std::function<void(bool)> slot = [&loop](bool unused)
             {
@@ -1079,21 +1080,42 @@ void KStars::openFITS(const QUrl &imageURL)
 #endif
 }
 
+void KStars::openFITS(const QList<QUrl> &imageURLs)
+{
+#ifndef HAVE_CFITSIO
+    qWarning() << "KStars does not support loading FITS. Please recompile KStars with FITS support.";
+#else
+    QSharedPointer<FITSViewer> fv = createFITSViewer();
+    fv->openFiles(imageURLs);
+#endif
+}
+
+void KStars::openFITSDirectory(const QString &dirPath)
+{
+#ifndef HAVE_CFITSIO
+    qWarning() << "KStars does not support loading FITS. Please recompile KStars with FITS support.";
+#else
+    QSharedPointer<FITSViewer> fv = createFITSViewer();
+    fv->blinkDirectory(dirPath);
+#endif
+}
+
 QStringList KStars::listSkyMapViews()
 {
     QStringList output;
-    for (const SkyMapView& view : SkyMapViewManager::getViews()) {
+    for (const SkyMapView &view : SkyMapViewManager::getViews())
+    {
         output.append(view.name);
     }
     return output;
 }
 
-bool KStars::setSkyMapView(const QString& viewName)
+bool KStars::setSkyMapView(const QString &viewName)
 {
     return slotApplySkyMapView(viewName);
 }
 
-bool KStars::setFOVIndicatorVisibility(const QString& fovName, bool visibility)
+bool KStars::setFOVIndicatorVisibility(const QString &fovName, bool visibility)
 {
     if (!getFOVIndicators().contains(fovName))
         return false; // Invalid FOV name
@@ -1101,21 +1123,24 @@ bool KStars::setFOVIndicatorVisibility(const QString& fovName, bool visibility)
     // Based on KStars::slotTargetSymbol(bool)
     QStringList visibleFOVNames = Options::fOVNames();
     int ix = visibleFOVNames.indexOf(fovName);
-    if (ix < 0 && visibility) {
+    if (ix < 0 && visibility)
+    {
         visibleFOVNames.append(fovName);
     }
-    if (ix >= 0 && !visibility) {
+    if (ix >= 0 && !visibility)
+    {
         visibleFOVNames.removeAt(ix);
     }
     Options::setFOVNames(visibleFOVNames);
     KStarsData::Instance()->syncFOV();
-    if (map()) {
+    if (map())
+    {
         map()->forceUpdate();
     }
     return true;
 }
 
-bool KStars::getFOVIndicatorVisibility(const QString& fovName)
+bool KStars::getFOVIndicatorVisibility(const QString &fovName)
 {
     return (Options::fOVNames().indexOf(fovName) >= 0);
 }
@@ -1123,11 +1148,13 @@ bool KStars::getFOVIndicatorVisibility(const QString& fovName)
 QStringList KStars::getFOVIndicators()
 {
     KStarsData* data = KStarsData::Instance();
-    if (!data) { // Should not happen
+    if (!data)   // Should not happen
+    {
         return {};
     }
     QStringList output;
-    for (const FOV* fov : data->getAvailableFOVs()) {
+    for (const FOV * fov : data->getAvailableFOVs())
+    {
         output.append(fov->name());
     }
     return output;
@@ -1159,8 +1186,8 @@ void KStars::setSkyMapMirrored(bool mirrored)
 QString KStars::getToggleableActionStates()
 {
     QJsonObject actionStates;
-    const auto& actions = actionCollection()->actions();
-    for (const QAction* action : actions)
+    const auto &actions = actionCollection()->actions();
+    for (const QAction * action : actions)
     {
         if (!action->isCheckable())
             continue;
@@ -1172,25 +1199,26 @@ QString KStars::getToggleableActionStates()
 QStringList KStars::getActions()
 {
     QStringList result;
-    const auto& actions = actionCollection()->actions();
-    for (const QAction* action : actions)
+    const auto &actions = actionCollection()->actions();
+    for (const QAction * action : actions)
     {
         result.append(action->objectName());
     }
     return result;
 }
 
-bool KStars::activateAction(const QString& actionName)
+bool KStars::activateAction(const QString &actionName)
 {
     QAction* action = actionCollection()->action(actionName);
-    if (!action) {
+    if (!action)
+    {
         return false;
     }
     action->activate(QAction::Trigger);
     return true;
 }
 
-bool KStars::setToggleableActionState(const QString& actionName, const bool state)
+bool KStars::setToggleableActionState(const QString &actionName, const bool state)
 {
     QAction* action = actionCollection()->action(actionName);
     if (!action || !action->isCheckable())
@@ -1198,4 +1226,9 @@ bool KStars::setToggleableActionState(const QString& actionName, const bool stat
     if (action->isChecked() != state)
         action->activate(QAction::Trigger);
     return true;
+}
+
+void KStars::setGlobalSettings(const QVariantMap &settings)
+{
+    KSUtils::setGlobalSettings(settings);
 }

@@ -1,104 +1,113 @@
-FROM ubuntu:24.10
+ARG BUILD_IMAGE=ubuntu:24.04
+# ARG BUILD_IMAGE=ubuntu:25.10
+FROM ${BUILD_IMAGE}
 
-# Suitable for builds
-RUN apt update && apt -y install --no-install-recommends software-properties-common gpg-agent
-RUN apt update && add-apt-repository ppa:mutlaqja/ppa
-RUN apt update && apt -y install --no-install-recommends \
-      gcc-multilib \
-      g++-multilib \
-      make \
-      gettext \
-      coreutils \
-      cmake \
-      extra-cmake-modules
-RUN apt update && apt -y install --no-install-recommends \
-      libeigen3-dev \
-      zlib1g-dev \
-      libcfitsio-dev \
-      libnova-dev \
-      wcslib-dev \
-      libraw-dev \
-      libgsl-dev \
-      libsecret-1-dev
-RUN apt update && apt -y install --no-install-recommends \
-      qt6-base-dev \
-      qt6-declarative-dev \
-      qt6-multimedia-dev \
-      qt6-positioning-dev \
-      libqt6websockets6-dev \
-      libqt6svg6-dev \
-      libkf6doctools-dev \
-      libkf6config-dev \
-      libkf6guiaddons-dev \
-      libkf6i18n-dev \
-      libkf6newstuff-dev \
-      libkf6notifications-dev \
-      libkf6xmlgui-dev \
-      libkf6plotting-dev \
-      libkf6crash-dev \
-      libkf6notifyconfig-dev \
-      libqt6sql6-sqlite \
-      libqt6datavisualization6-dev
-RUN apt update && apt -y install --no-install-recommends \
-      phonon4qt6-backend-vlc \
-      qtkeychain-qt6-dev \
-      qml-module-qtquick-controls
+ARG QT_VERSION=6
+ARG TARGET=ubuntu
 
-# Suitable for tests
-RUN apt update && add-apt-repository ppa:mutlaqja/ppa
-RUN apt update && add-apt-repository ppa:pch/phd2
+ENV HOME=/root
+ENV TARGET=${TARGET}
+ENV THREADS=10
+ENV SRC_DIR=$HOME/git
 
+RUN mkdir -p "$HOME/bin"
+
+# add additional repository
+RUN apt update && \
+    apt -y install --no-install-recommends \
+           software-properties-common \
+	   gpg-agent \
+	   git && \
+    add-apt-repository -y ppa:mutlaqja/ppa
+
+
+# #######################
+# INDI installation
+# #######################
+ARG REPO_INDI=https://github.com/indilib/indi.git
+ARG BRANCH_INDI=master
+
+ENV PACKAGE=indi
+ENV BUILD_DIR=$HOME/build/$PACKAGE
+ENV REPO=${REPO_INDI}
+ENV BRANCH=${BRANCH_INDI}
+
+COPY --chmod=+x build-indi.sh "$HOME/bin/build-indi.sh"
+COPY --chmod=+x install-indi.sh "$HOME/bin/install-indi.sh"
+
+RUN "$HOME/bin/install-indi.sh"
+
+# #######################
+# StellarSolver installation
+# #######################
+ARG REPO_STELLARSOLVER=https://github.com/sterne-jaeger/stellarsolver.git
+ARG BRANCH_STELLARSOLVER=master
+
+ENV PACKAGE=stellarsolver
+ENV BUILD_DIR=$HOME/build/$PACKAGE
+ENV REPO=${REPO_STELLARSOLVER}
+ENV BRANCH=${BRANCH_STELLARSOLVER}
+
+COPY --chmod=+x build-stellarsolver.sh "$HOME/bin/build-stellarsolver.sh"
+COPY --chmod=+x install-stellarsolver.sh "$HOME/bin/install-stellarsolver.sh"
+
+RUN "$HOME/bin/install-stellarsolver.sh"
+
+# #######################
+# PHD2 installation
+# #######################
+ARG REPO_PHD2=https://github.com/OpenPHDGuiding/phd2.git
+ARG BRANCH_PHD2=master
+
+ENV PACKAGE=phd2
+ENV BUILD_DIR=$HOME/build/$PACKAGE
+ENV REPO=${REPO_PHD2}
+ENV BRANCH=${BRANCH_PHD2}
 ENV TZ=Greenwich
-RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
-RUN apt update && apt -y --no-install-recommends install \
-      make \
-      cmake \
-      extra-cmake-modules \
-      xplanet \
-      xplanet-images \
-      astrometry.net \
-      kded5 \
-      kinit \
-      breeze-icon-theme \
-      gsc gsc-data \
-      phd2 \
-      xvfb
 
-# qt6 theme
+COPY --chmod=+x build-phd2.sh "$HOME/bin/build-phd2.sh"
+COPY --chmod=+x install-phd2.sh "$HOME/bin/install-phd2.sh"
+COPY phd2-cmake-minimum.patch /tmp/phd2-cmake-minimum.patch
+
+RUN add-apt-repository -y ppa:pch/phd2 && apt update
+
+RUN "$HOME/bin/install-phd2.sh"
+
+#######################
+# install openCV
+#######################
+ARG REPO_OPENCV=https://github.com/opencv/opencv.git
+ARG BRANCH_OPENCV=master
+
+COPY --chmod=+x install-opencv.sh $HOME/bin/install-opencv.sh
+
+ENV PACKAGE=opencv
+ENV BUILD_DIR=$HOME/build/$PACKAGE
+ENV REPO=$REPO_OPENCV
+ENV BRANCH=$BRANCH_OPENCV
+
+RUN "$HOME/bin/install-opencv.sh"
+
+#######################
+# install GSC
+#######################
+COPY --chmod=+x build-gsc.sh "$HOME/bin/build-gsc.sh"
+COPY --chmod=+x install-gsc.sh "$HOME/bin/install-gsc.sh"
+
+ENV PACKAGE=gsc
+ENV BUILD_DIR=$HOME/build/$PACKAGE
+
+RUN "$HOME/bin/install-gsc.sh"
+
+#######################
+# prepare image
+#######################
 ENV QT_QPA_PLATFORMTHEME=qt6ct
-RUN apt update && apt -y --no-install-recommends install qt6ct
-RUN d=/root/.config/qt6ct ; mkdir -p "$d" && echo '[Appearance]\nicon_theme=breeze' > "$d/qt6ct.conf"
-
-# Ninja
-RUN apt update && apt -y --no-install-recommends install ninja-build
-
-# CCache
 ENV CCACHE_DIR=/var/ccache
-RUN apt update && apt -y --no-install-recommends install ccache
-RUN mkdir -p $CCACHE_DIR && chmod a=rwx $CCACHE_DIR && update-ccache-symlinks
 
-# AppImage
-RUN apt update && apt -y --no-install-recommends install \
-      python3-pip \
-      python3-setuptools \
-      patchelf \
-      desktop-file-utils \
-      libgdk-pixbuf2.0-dev \
-      fakeroot \
-      wget
+RUN mkdir -p "$HOME/bin"
+COPY --chmod=+x prepare-kstars-ci.sh "$HOME/bin/prepare-kstars-ci.sh"
 
-# Saxon
-RUN apt install -y --no-install-recommends \
-      libsaxon-java \
-      openjdk-11-jre-headless
-
-# Astrometry
-ADD http://data.astrometry.net/4200/index-4208.fits /root/.local/share/kstars/astrometry/
-ADD http://data.astrometry.net/4200/index-4209.fits /root/.local/share/kstars/astrometry/
-ADD http://data.astrometry.net/4200/index-4210.fits /root/.local/share/kstars/astrometry/
-
-# From https://invent.kde.org/sysadmin/ci-tooling/-/blob/master/system-images/suse-qt615/Dockerfile
-RUN apt update && apt -y install dbus
-RUN dbus-uuidgen > /etc/machine-id
+RUN "$HOME/bin/prepare-kstars-ci.sh"
 
 CMD /bin/bash

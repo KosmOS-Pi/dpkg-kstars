@@ -52,12 +52,12 @@ ENDIF()
 # ADD_TEST(NAME TestEkosProfiles COMMAND test_ekos)
 # SET_TESTS_PROPERTIES( TestEkosProfiles PROPERTIES LABELS "stable;ui")
 
-ADD_EXECUTABLE(test_ekos_simulator ${KSTARS_UI_EKOS_SRC} test_ekos_simulator.cpp)
+ADD_EXECUTABLE(test_ekos_simulator ${KSTARS_UI_EKOS_SRC} test_ekos_simulator.cpp test_ekos_helper.cpp)
 TARGET_LINK_LIBRARIES(test_ekos_simulator ${KSTARS_UI_EKOS_LIBS})
 ADD_TEST(NAME TestEkosSimulator COMMAND test_ekos_simulator)
 # SET_TESTS_PROPERTIES( TestEkosSimulator PROPERTIES LABELS "stable;ui")
 
-ADD_EXECUTABLE(test_ekos_focus ${KSTARS_UI_EKOS_SRC} test_ekos_focus.cpp)
+ADD_EXECUTABLE(test_ekos_focus ${KSTARS_UI_EKOS_SRC} test_ekos_focus.cpp  test_ekos_helper.cpp)
 TARGET_LINK_LIBRARIES(test_ekos_focus ${KSTARS_UI_EKOS_LIBS})
 ADD_TEST(NAME TestEkosFocus COMMAND test_ekos_focus)
 # SET_TESTS_PROPERTIES( TestEkosFocus PROPERTIES LABELS "stable;ui")
@@ -67,7 +67,7 @@ TARGET_LINK_LIBRARIES(test_ekos_capture ${KSTARS_UI_EKOS_LIBS})
 ADD_TEST(NAME TestEkosCapture COMMAND test_ekos_capture)
 SET_TESTS_PROPERTIES( TestEkosCapture PROPERTIES LABELS "stable;ui" TIMEOUT 600)
 
-ADD_EXECUTABLE(test_ekos_filterwheel ${KSTARS_UI_EKOS_SRC} test_ekos_filterwheel.cpp)
+ADD_EXECUTABLE(test_ekos_filterwheel ${KSTARS_UI_EKOS_SRC} test_ekos_filterwheel.cpp test_ekos_helper.cpp)
 TARGET_LINK_LIBRARIES(test_ekos_filterwheel ${KSTARS_UI_EKOS_LIBS})
 ADD_TEST(NAME TestEkosFilterWheel COMMAND test_ekos_filterwheel)
 
@@ -79,6 +79,8 @@ TARGET_LINK_LIBRARIES(test_ekos_capture_count ${KSTARS_UI_EKOS_LIBS})
 
 ADD_EXECUTABLE(test_ekos_capture_workflow ${KSTARS_UI_EKOS_SRC} test_ekos_helper.cpp test_ekos_capture_helper.cpp test_ekos_capture_workflow.cpp)
 TARGET_LINK_LIBRARIES(test_ekos_capture_workflow ${KSTARS_UI_EKOS_LIBS})
+ADD_TEST(NAME TestEkosCaptureWorkflow COMMAND test_ekos_capture_workflow)
+SET_TESTS_PROPERTIES(TestEkosCaptureWorkflow PROPERTIES LABELS "stable;ui" TIMEOUT 600 RESOURCE_LOCK "kstars-ui")
 
 ADD_EXECUTABLE(test_ekos_align ${KSTARS_UI_EKOS_SRC} test_ekos_helper.cpp test_ekos_capture_helper.cpp test_ekos_scheduler_helper.cpp test_ekos_align.cpp)
 TARGET_LINK_LIBRARIES(test_ekos_align ${KSTARS_UI_EKOS_LIBS})
@@ -120,11 +122,11 @@ ADD_EXECUTABLE(test_ekos_scheduler ${KSTARS_UI_EKOS_SRC} test_ekos_scheduler.cpp
 TARGET_LINK_LIBRARIES(test_ekos_scheduler ${KSTARS_UI_EKOS_LIBS})
 ADD_CUSTOM_COMMAND( TARGET test_ekos_scheduler POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy
-            ${CMAKE_CURRENT_SOURCE_DIR}/../scheduler/1x1s_Lum.esq
+            ${CMAKE_CURRENT_SOURCE_DIR}/../ekos/scheduler/1x1s_Lum.esq
             ${CMAKE_CURRENT_BINARY_DIR}/1x1s_Lum.esq)
 ADD_CUSTOM_COMMAND( TARGET test_ekos_scheduler POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy
-            ${CMAKE_CURRENT_SOURCE_DIR}/../scheduler/1x1s_RGBLumRGB.esq
+            ${CMAKE_CURRENT_SOURCE_DIR}/../ekos/scheduler/1x1s_RGBLumRGB.esq
             ${CMAKE_CURRENT_BINARY_DIR}/1x1s_RGBLumRGB.esq)
 ADD_TEST(NAME TestEkosScheduler COMMAND test_ekos_scheduler)
 SET_TESTS_PROPERTIES( TestEkosScheduler PROPERTIES LABELS "stable;ui" TIMEOUT 120 )
@@ -146,6 +148,21 @@ ADD_CUSTOM_COMMAND( TARGET test_ekos_scheduler_ops POST_BUILD
 
 ADD_TEST(NAME TestEkosSchedulerOps COMMAND test_ekos_scheduler_ops)
 SET_TESTS_PROPERTIES( TestEkosSchedulerOps PROPERTIES LABELS "stable;ui" TIMEOUT 200 )
+
+# Weather tests with the INDI simulators. Each test function must run in a process of its own.
+ADD_EXECUTABLE(test_ekos_scheduler_weather ${KSTARS_UI_EKOS_SRC} test_ekos_helper.cpp test_ekos_scheduler_helper.cpp test_ekos_scheduler_weather.cpp)
+TARGET_LINK_LIBRARIES(test_ekos_scheduler_weather ${KSTARS_UI_EKOS_LIBS})
+SET(SCHEDULER_WEATHER_TESTS
+    testWeatherSoftShutdownSimulator
+    testWeatherHardShutdownSimulator
+    testWeatherMonitoringModeSimulator
+    testWeatherRecoveryAfterDawnRunsShutdown)
+SET(SCHEDULER_WEATHER_TEST_NAMES)
+FOREACH(weather_test ${SCHEDULER_WEATHER_TESTS})
+    ADD_TEST(NAME TestEkosSchedulerWeather_${weather_test} COMMAND test_ekos_scheduler_weather ${weather_test})
+    SET_TESTS_PROPERTIES( TestEkosSchedulerWeather_${weather_test} PROPERTIES LABELS "stable;ui" TIMEOUT 400 )
+    LIST(APPEND SCHEDULER_WEATHER_TEST_NAMES TestEkosSchedulerWeather_${weather_test})
+ENDFOREACH()
 
 ADD_EXECUTABLE(test_artificial_horizon ${KSTARS_UI_EKOS_SRC} test_artificial_horizon.cpp)
 TARGET_LINK_LIBRARIES(test_artificial_horizon ${KSTARS_UI_EKOS_LIBS})
@@ -170,7 +187,27 @@ SET_TESTS_PROPERTIES( TestEkosMount PROPERTIES LABELS "no-xvfb;ui" TIMEOUT 600 )
 ADD_EXECUTABLE(test_catalog_download ${KSTARS_UI_EKOS_SRC} test_catalog_download.cpp)
 TARGET_LINK_LIBRARIES(test_catalog_download ${KSTARS_UI_EKOS_LIBS})
 ADD_TEST(NAME TestCatalogDownload COMMAND test_catalog_download)
-SET_TESTS_PROPERTIES( TestCatalogDownload PROPERTIES LABELS "stable;ui" TIMEOUT 600 )
+SET_TESTS_PROPERTIES( TestCatalogDownload PROPERTIES
+    LABELS "stable;ui"
+    TIMEOUT 600
+    ENVIRONMENT "QTEST_FUNCTION_TIMEOUT=600000"
+)
+
+# These UI tests share global resources (KStars instance, INDI simulators, DBus services) and are not safe to run in parallel.
+set_tests_properties(
+    TestEkosSimulator
+    TestEkosFocus
+    TestEkosCapture
+    TestEkosFilterWheel
+    TestEkosMeridianFlipState
+    TestEkosScheduler
+    TestEkosSchedulerOps
+    ${SCHEDULER_WEATHER_TEST_NAMES}
+    TestArtificialHorizon
+    TestEkosMount
+    TestCatalogDownload
+    PROPERTIES RESOURCE_LOCK kstars-ui
+)
 
 ELSE ()
 

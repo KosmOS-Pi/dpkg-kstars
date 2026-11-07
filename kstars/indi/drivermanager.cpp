@@ -9,6 +9,7 @@
 #include "config-kstars.h"
 
 #include "clientmanager.h"
+#include "deviceinfo.h"
 #include "driverinfo.h"
 #include "guimanager.h"
 #include "indilistener.h"
@@ -78,6 +79,7 @@ DriverManager *DriverManager::Instance()
         _INDIDBus = new INDIDBus(KStars::Instance());
 
         qRegisterMetaType<QSharedPointer<DriverInfo>>("QSharedPointer<DriverInfo>");
+        qRegisterMetaType<QSharedPointer<DeviceInfo>>("QSharedPointer<DeviceInfo>");
     }
 
     return _DriverManager;
@@ -354,7 +356,7 @@ void DriverManager::startDevices(const QList<QSharedPointer<DriverInfo>> &dList)
 
         if (port <= 0)
         {
-            emit serverFailed(host, port, i18n("Cannot start INDI server: port error."));
+            Q_EMIT serverFailed(host, port, i18n("Cannot start INDI server: port error."));
             return;
         }
 
@@ -362,7 +364,7 @@ void DriverManager::startDevices(const QList<QSharedPointer<DriverInfo>> &dList)
 
         if (serverManager == nullptr)
         {
-            emit serverFailed(host, port, i18n("Failed to create local INDI server"));
+            Q_EMIT serverFailed(host, port, i18n("Failed to create local INDI server"));
             return;
         }
 
@@ -384,7 +386,7 @@ void DriverManager::startLocalDrivers(ServerManager *serverManager)
     connect(serverManager, &ServerManager::driverStarted, this, &DriverManager::processDriverStartup, Qt::UniqueConnection);
     connect(serverManager, &ServerManager::driverFailed, this, &DriverManager::processDriverFailure, Qt::UniqueConnection);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    QtConcurrent::run(&ServerManager::startDriver, serverManager, serverManager->pendingDrivers().first());
+    (void)QtConcurrent::run(&ServerManager::startDriver, serverManager, serverManager->pendingDrivers().first());
 #else
     QtConcurrent::run(serverManager, &ServerManager::startDriver, serverManager->pendingDrivers().first());
 #endif
@@ -392,14 +394,20 @@ void DriverManager::startLocalDrivers(ServerManager *serverManager)
 
 void DriverManager::processDriverStartup(const QSharedPointer<DriverInfo> &driver)
 {
-    emit driverStarted(driver);
+    Q_EMIT driverStarted(driver);
 
+    // The ServerManager can have been stopped and destroyed (e.g. a rapid profile
+    // stop) between when this driver's startDriver() dispatched driverStarted()
+    // and this queued slot actually running; there is nothing left to continue with.
     auto manager = driver->getServerManager();
+    if (manager == nullptr)
+        return;
+
     // Do we have more pending drivers?
     if (manager->pendingDrivers().count() > 0)
     {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-        QtConcurrent::run(&ServerManager::startDriver, manager, manager->pendingDrivers().first());
+        (void)QtConcurrent::run(&ServerManager::startDriver, manager, manager->pendingDrivers().first());
 #else
         QtConcurrent::run(manager, &ServerManager::startDriver, manager->pendingDrivers().first());
 #endif
@@ -418,18 +426,21 @@ void DriverManager::processDriverStartup(const QSharedPointer<DriverInfo> &drive
 
 void DriverManager::processDriverFailure(const QSharedPointer<DriverInfo> &driver, const QString &message)
 {
-    emit driverFailed(driver, message);
+    Q_EMIT driverFailed(driver, message);
 
     qCWarning(KSTARS_INDI) << "Driver" << driver->getName() << "failed to start. Retrying in 5 seconds...";
 
     QTimer::singleShot(5000, this, [driver]()
     {
         auto manager = driver->getServerManager();
+        if (manager == nullptr)
+            return;
+
         // Do we have more pending drivers?
         if (manager->pendingDrivers().count() > 0)
         {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-            QtConcurrent::run(&ServerManager::startDriver, manager, manager->pendingDrivers().first());
+            (void)QtConcurrent::run(&ServerManager::startDriver, manager, manager->pendingDrivers().first());
 #else
             QtConcurrent::run(manager, &ServerManager::startDriver, manager->pendingDrivers().first());
 #endif
@@ -469,13 +480,24 @@ void DriverManager::stopDevices(const QList<QSharedPointer<DriverInfo>> &dList)
         if (cm == nullptr)
             continue;
 
+        // Defensive check: if cm is no longer in our tracked clients list it was already
+        // cleaned up by a prior setClientFailed/setClientTerminated handler. The DriverInfo
+        // may still hold a stale (or even dangling) pointer in that case, so skip it.
+        if (!clients.contains(cm))
+            continue;
+
         cm->removeManagedDriver(dv);
 
         if (cm->count() == 0)
         {
             GUIManager::Instance()->removeClient(cm);
             INDIListener::Instance()->removeClient(cm);
-            cm->disconnectServer();
+            // Use disconnectAll() rather than disconnectServer() so that
+            // m_PendingDisconnection is set to true before the disconnect happens.
+            // This prevents the INDI background thread's serverDisconnected() callback
+            // from doing redundant work (retries, emitting terminated, etc.) on a
+            // ClientManager that is about to be deleted.
+            cm->disconnectAll();
             clients.removeOne(cm);
             cm->deleteLater();
 
@@ -545,7 +567,7 @@ void DriverManager::activateHostDisconnection()
     processRemoteTree(false);
 }
 
-ClientManager *DriverManager::getClientManager(const QSharedPointer<DriverInfo> &driver)
+ClientManager * DriverManager::getClientManager(const QSharedPointer<DriverInfo> &driver)
 {
     auto cm = driver->getClientManager();
     if (cm)
@@ -661,7 +683,7 @@ void DriverManager::setClientFailed(const QString &message)
 
     KNotification::beep();
 
-    emit clientFailed(host, port, message);
+    Q_EMIT clientFailed(host, port, message);
 
     GUIManager::Instance()->removeClient(client);
     INDIListener::Instance()->removeClient(client);
@@ -690,7 +712,7 @@ void DriverManager::setClientTerminated(const QString &message)
 
     KNotification::beep();
 
-    emit clientTerminated(host, port, message);
+    Q_EMIT clientTerminated(host, port, message);
 
     GUIManager::Instance()->removeClient(client);
     INDIListener::Instance()->removeClient(client);
@@ -710,7 +732,7 @@ void DriverManager::setServerStarted()
     auto manager = qobject_cast<ServerManager*>(sender());
     qCDebug(KSTARS_INDI) << "INDI: INDI Server started locally on port " << manager->getPort();
     startLocalDrivers(manager);
-    emit serverStarted(manager->getHost(), manager->getPort());
+    Q_EMIT serverStarted(manager->getHost(), manager->getPort());
 }
 
 void DriverManager::setServerFailed(const QString &message)
@@ -731,7 +753,7 @@ void DriverManager::setServerFailed(const QString &message)
     if (server->getMode() == SERVER_ONLY)
         KSNotification::error(message);
 
-    emit serverFailed(server->getHost(), server->getPort(), message);
+    Q_EMIT serverFailed(server->getHost(), server->getPort(), message);
     servers.removeOne(server);
     server->deleteLater();
 
@@ -756,7 +778,7 @@ void DriverManager::setServerTerminated(const QString &message)
     if (server->getMode() == SERVER_ONLY)
         KSNotification::error(message);
 
-    emit serverTerminated(server->getHost(), server->getPort(), message);
+    Q_EMIT serverTerminated(server->getHost(), server->getPort(), message);
     servers.removeOne(server);
     server->deleteLater();
 
@@ -829,7 +851,7 @@ void DriverManager::setClientStarted()
     KSNotification::event(QLatin1String("ConnectionSuccessful"),
                           i18n("Connected to INDI server"));
 
-    emit clientStarted(clientManager->getHost(), clientManager->getPort());
+    Q_EMIT clientStarted(clientManager->getHost(), clientManager->getPort());
 }
 
 bool DriverManager::disconnectRemoteHost(const QSharedPointer<DriverInfo> &driver)
@@ -1352,7 +1374,7 @@ void DriverManager::updateCustomDrivers()
     KStarsData::Instance()->logObject()->readAll();
 
     // Find custom telescope to ADD/UPDATE
-    foreach (OAL::Scope *s, *(KStarsData::Instance()->logObject()->scopeList()))
+    for (auto s : * (KStarsData::Instance()->logObject()->scopeList()))
     {
         name = label = s->name();
 
@@ -1402,7 +1424,7 @@ void DriverManager::updateCustomDrivers()
     }
 
     // Find custom telescope to REMOVE
-    foreach (QSharedPointer<DriverInfo>dev, driversList)
+    for (auto dev : driversList)
     {
         // If it's from primary xml file or it is in a running state, continue.
         if (dev->getDriverSource() != EM_XML || dev->getClientState())
@@ -1453,7 +1475,7 @@ void DriverManager::addINDIHost()
 
         //search for duplicates
         //for (uint i=0; i < ksw->data()->INDIHostsList.count(); i++)
-        foreach (QSharedPointer<DriverInfo>host, driversList)
+        for (auto host : driversList)
             if (hostItem->getName() == host->getName() &&
                     hostItem->getPort() == host->getPort())
             {
@@ -1522,7 +1544,7 @@ void DriverManager::removeINDIHost()
     if (ui->clientTreeWidget->currentItem() == nullptr)
         return;
 
-    foreach (QSharedPointer<DriverInfo>host, driversList)
+    for (auto host : driversList)
         if (ui->clientTreeWidget->currentItem()->text(HOST_NAME_COLUMN) ==
                 host->getName() &&
                 ui->clientTreeWidget->currentItem()->text(HOST_PORT_COLUMN).toInt() ==
@@ -1571,7 +1593,7 @@ void DriverManager::saveHosts()
     QTextStream outstream(&file);
 
     //for (uint i= 0; i < ksw->data()->INDIHostsList.count(); i++)
-    foreach (QSharedPointer<DriverInfo>host, driversList)
+    for (auto host : driversList)
     {
         if (host->getDriverSource() != HOST_SOURCE)
             continue;

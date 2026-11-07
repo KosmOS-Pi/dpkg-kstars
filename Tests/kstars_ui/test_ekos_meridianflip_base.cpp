@@ -48,6 +48,10 @@ bool TestEkosMeridianFlipBase::startEkosProfile()
 
 void TestEkosMeridianFlipBase::initTestCase()
 {
+    // determine once whether real astrometry solving can be tested (index files installed);
+    // used by test cases to QSKIP gracefully instead of failing when solving is unavailable
+    astrometry_available = m_CaptureHelper->isAstrometryAvailable();
+
     // ensure EKOS is running
     KVERIFY_EKOS_IS_HIDDEN();
     KTRY_OPEN_EKOS();
@@ -273,7 +277,7 @@ bool TestEkosMeridianFlipBase::prepareMFTestcase(bool guideDeviation, bool initi
     QFETCH(double, exptime);
     QFETCH(QString, filters);
 
-    KWRAP_SUB(foreach(QString filter, filters.split(",")) KTRY_CAPTURE_ADD_LIGHT(exptime, count, 0, filter, "test",
+    KWRAP_SUB(for (auto filter : filters.split(",")) KTRY_CAPTURE_ADD_LIGHT(exptime, count, 0, filter, "test",
               destination.path()));
 
     QFETCH(bool, guide);

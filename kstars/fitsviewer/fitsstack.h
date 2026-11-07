@@ -26,6 +26,8 @@
 #include <QObject>
 #include <QPointer>
 
+#include <functional>
+
 // Include OpenCV headers after Windows headers
 #ifdef _WIN32
 #pragma push_macro("NOMINMAX")
@@ -107,7 +109,7 @@ class FITSStack : public QObject
         Q_OBJECT
 
     public:
-        explicit FITSStack(FITSData *parent, LiveStackChannel channel, LiveStackData params);
+        explicit FITSStack(FITSData *parent, StackChannel channel, StackData params);
         virtual ~FITSStack() override;
 
         /**
@@ -144,7 +146,8 @@ class FITSStack : public QObject
          * @param bytesPerPixel. Set to zero to skip this check
          * @param cvType
          */
-        void addMaster(const bool dark, void *imageBuffer, const int width, const int height, const int bytesPerPixel, const int cvType);
+        void addMaster(const bool dark, void *imageBuffer, const int width, const int height, const int bytesPerPixel,
+                       const int cvType);
 
         /**
          * @brief solverDone called when plate solving completes, so start next action.
@@ -173,11 +176,29 @@ class FITSStack : public QObject
          */
         bool stackn();
 
+        // Reported after each postProcessImage() stage completes (gradient correction,
+        // deconvolution, sharpen, denoise) — this instance's own m_Channel plus a short
+        // human-readable stage label, e.g. (StackChannel::RED, "Denoising"). Lets a
+        // caller driving several channels' redoPostProcessStack() in parallel (see
+        // FITSData::redoPostProcessStack()) surface per-channel, per-stage progress
+        // without polling.
+        using PostProcessProgressCallback = std::function<void(StackChannel channel, const QString &stage)>;
+        // Polled before each stage — return true to abandon this call as soon as
+        // possible. postProcessImage() then returns an empty Mat (the same "nothing
+        // usable" signal it already gives on failure); redoPostProcessStack() leaves
+        // the previous m_StackedImageFinal untouched rather than overwrite it with a
+        // partial result.
+        using PostProcessCancelCallback = std::function<bool()>;
+
         /**
          * @brief Redo post-processing on the stack
          * @param Post processing parameters
+         * @param onProgress / isCancelled optional — see PostProcessProgressCallback /
+         * PostProcessCancelCallback.
          */
-        void redoPostProcessStack(const LiveStackPPData &ppParams);
+        void redoPostProcessStack(const StackPPData &ppParams,
+                                  const PostProcessProgressCallback &onProgress = PostProcessProgressCallback(),
+                                  const PostProcessCancelCallback &isCancelled = PostProcessCancelCallback());
 
         /**
          * @brief Get the WCS data structure for stacked image
@@ -222,9 +243,21 @@ class FITSStack : public QObject
          * @brief Get stack data structure
          * @return stack data structure
          */
-        const LiveStackData &getStackData() const
+        const StackData &getStackData() const
         {
             return m_StackData;
+        }
+
+        /**
+         * @brief Replace the stack parameters in place. FITSData constructs the
+         * per-channel FITSStack objects before it has inspected the folder, so the
+         * auto-sized numInMem it derives afterwards (see FITSData::loadStack())
+         * has to be pushed into each already-built stack rather than passed to the
+         * constructor.
+         */
+        void setStackData(const StackData &data)
+        {
+            m_StackData = data;
         }
 
         /**
@@ -235,6 +268,54 @@ class FITSStack : public QObject
         {
             return m_StackedImageFinal.clone();
         }
+
+        /**
+         * @brief Free everything this stack only needs to fold further subs in: the
+         * sigma-clip state, resident and running subs, the ImageMM latent, the
+         * calibration masters and the post-processed copy. The linear stack
+         * (m_StackedImage32F) is kept, so redoPostProcessStack() still works exactly.
+         *
+         * Only for a stack that will receive no more subs (a finished batch session,
+         * see FITSData::setStackBatchMode()). The combined result the caller goes on to
+         * use lives in FITSData's own m_StackedImageMat, not here.
+         */
+        void releaseBatchState();
+
+        /**
+         * @brief Also free the linear stack kept by releaseBatchState(). After this,
+         * redoPostProcessStack() has nothing to recompute from (see hasLinearStack()).
+         */
+        void releaseLinearStack();
+
+        /**
+         * @brief Whether the linear stack redoPostProcessStack() recomputes from is still held
+         */
+        bool hasLinearStack() const
+        {
+            return !m_StackedImage32F.empty();
+        }
+
+        double linearStackBytes() const
+        {
+            return static_cast<double>(m_StackedImage32F.total()) * m_StackedImage32F.elemSize();
+        }
+
+        /**
+         * @brief Post process the passed in stack. Public (rather than alongside the
+         * other stacking internals below) so a caller with no per-channel FITSStack
+         * session at all — e.g. FITSData::redoPostProcessStack() on an "adopted" image
+         * from postprocess_blend_channels, which has no m_Stacks entries to redo — can
+         * still run gradient/denoise/deconv/sharpen via a throwaway FITSStack instance,
+         * using only this call and this instance's m_StackData.postProcessing.
+         * @param Image to process
+         * @param onProgress / isCancelled optional — see PostProcessProgressCallback /
+         * PostProcessCancelCallback.
+         * @return Processed image, or an empty Mat if cancelled (isCancelled() returned
+         * true before a stage started) or if a stage failed.
+         */
+        cv::Mat postProcessImage(const cv::Mat &image,
+                                 const PostProcessProgressCallback &onProgress = PostProcessProgressCallback(),
+                                 const PostProcessCancelCallback &isCancelled = PostProcessCancelCallback());
 
         /**
          * @brief Gets the downscaling factor for the use downscale option
@@ -257,7 +338,12 @@ class FITSStack : public QObject
             return m_MaxSubSNR;
         }
 
-      signals:
+        int getNumSubsStacked() const
+        {
+            return (m_RunningStackImageData.numSubs == 0) ? m_StackImageData.size() : m_RunningStackImageData.numSubs;
+        }
+
+    Q_SIGNALS:
         /**
          * @brief Update the Stack Monitor
          * @param subs is a vector of subs to update
@@ -265,14 +351,16 @@ class FITSStack : public QObject
          */
         void updateStackMon(const QVector<LiveStackFile> &subs, const QVector<LiveStackStageInfo> &infos);
 
-    public slots:
-    private:      
+    public Q_SLOTS:
+    private:
         typedef enum
         {
             PLATESOLVE_IN_PROGRESS,
             PLATESOLVE_FAILED,
             CALIBRATION_FAILED,
+            CORRECTION_FAILED,
             ALIGNMENT_FAILED,
+            TRAILING_REJECTED,
             OK
         } StackSubStatus;
 
@@ -289,6 +377,7 @@ class FITSStack : public QObject
             cv::Mat psfKernel;
             StackSubStatus status = StackSubStatus::OK;
             bool isCalibrated = false;
+            bool isCorrected = false;
             bool isAligned = false;
             struct wcsprm * wcsprm;
             double hfr = -1;
@@ -372,13 +461,22 @@ class FITSStack : public QObject
         bool calibrateSub(const LiveStackFile &subFile, cv::Mat &sub);
 
         /**
+         * @brief Correct sub by removing hot/cold pixels
+         * @param subFile file structure
+         * @param sub
+         * @return success (or not)
+         */
+        bool correctSub(const LiveStackFile &subFile, cv::Mat &sub);
+
+        /**
          * @brief Stack the passed in vector of subs
          * @param initial stack (or incremental)
          * @param totalWeight is the weight of the current stack if this is an incremental stack
+         * @param hitMap is a pixel weighting used by normalization
          * @param stack is returned to the caller
          * @return success (or not)
          */
-        bool stackSubs(const bool initial, float &totalWeight, cv::Mat &stack);
+        bool stackSubs(const bool initial, float &totalWeight, cv::Mat &hitMap, cv::Mat &stack);
 
         /**
          * @brief Stack the passed in vector of subs using Sigma Clipping
@@ -396,7 +494,7 @@ class FITSStack : public QObject
          * @param weights to apply to sigma clipping
          */
         void stackSigmaClipPixel(int x, const std::vector<const float *> &imagesPtrs, float* finalImagePtr,
-                                 const QVector<cv::Vec4f *> &sigmaClipPtr, const QVector<float> &weights);
+                                 const QVector<cv::Vec3f *> &sigmaClipPtr, const QVector<float> &weights);
 
         /**
          * @brief Stack the passed in vector of subs to an existing stack using Sigma Clipping
@@ -411,7 +509,7 @@ class FITSStack : public QObject
          * @param lsd         User specified parameters.
          * @return The stacked image.
          */
-        cv::Mat stackSubsImageMM(const QVector<float> &weights, const LiveStackData &lsd);
+        cv::Mat stackSubsImageMM(const QVector<float> &weights, const StackData &lsd);
 
         /**
          * @brief Incrementally update the ImageMM stack using new subframes.
@@ -419,7 +517,7 @@ class FITSStack : public QObject
          * @param lsd         User specified parameters.
          * @return The updated latent floating-point image (`cv::Mat`, type `CV_32F`).
          */
-        cv::Mat stacknSubsImageMM(const QVector<float> &weights, const LiveStackData &lsd);
+        cv::Mat stacknSubsImageMM(const QVector<float> &weights, const StackData &lsd);
 
         /**
          * @brief Build a complete list of subframes and corresponding weights for ImageMM stacking.
@@ -442,7 +540,7 @@ class FITSStack : public QObject
          * @return Final latent image (same size/channels as inputs).
          */
         cv::Mat imageMMCore(QVector<StackImageData> &subs, cv::Mat &latent, double &sigma,
-                            const QVector<float> &weights, const LiveStackData &lsd, bool incremental);
+                            const QVector<float> &weights, const StackData &lsd, bool incremental);
 
         /**
          * @brief Initialize latent image if empty, using weighted mean of subs.
@@ -480,8 +578,8 @@ class FITSStack : public QObject
          *         - `accumDen`: accumulated denominator term (Σ Fᵀ(w·F·x))
          */
         std::pair<cv::Mat, cv::Mat> imageMMAccumulateChannel(const QVector<StackImageData> &subs,
-                                const std::vector<std::vector<cv::Mat>> &subsChannels, const cv::Mat &latentChannel,
-                                const QVector<float> &normWeights, double sigma, int channelIndex);
+                const std::vector<std::vector<cv::Mat>> &subsChannels, const cv::Mat &latentChannel,
+                const QVector<float> &normWeights, double sigma, int channelIndex);
 
         /**
          * @brief Perform a multiplicative pixel-wise update to the latent image channel.
@@ -535,17 +633,35 @@ class FITSStack : public QObject
         void setWCSStackImage(const QSharedPointer<wcsprm> &wcs);
 
         /**
-         * @brief Post process the passed in stack
-         * @param Image to process
-         * @return Processed image
-         */
-        cv::Mat postProcessImage(const cv::Mat &image);
-
-        /**
          * @brief Return the weights for each sub for the stacking process
          * @return weights
          */
         QVector<float> getWeights();
+
+        /**
+         * @brief normalize brightness of subs to be stacked
+         * @param initial stack (or incremental)
+         * @param weights of subs
+         * @param hitMap of subs
+         * @param stack is returned to the caller
+         */
+        void normalizeSubs(const bool initial, const QVector<float> &weights, cv::Mat &hitMap, cv::Mat &stack);
+
+        /**
+         * @brief Return a binary mask for the passed in sub
+         * @param sub
+         * @return binary mask
+         */
+        cv::Mat getBinaryMask(const cv::Mat &sub);
+
+        /**
+         * @brief Normalizes a sub to match the brightness and contrast of the reference.
+         * @param sub The incoming frame (already aligned to the master).
+         * @param subMask The mask for the sub CV_8U
+         * @param ref Reference image to normalize to
+         * @param refMask The mask for the ref image CV_8U
+         */
+        void linearNormalization(cv::Mat &sub, const cv::Mat &subMask, const cv::Mat &ref, const cv::Mat &refMask);
 
         /**
          * @brief Return the Signal-To-Noise ratio of the passed in image
@@ -553,6 +669,14 @@ class FITSStack : public QObject
          * @return SNR (0.0 on failure)
          */
         double getSNR(const cv::Mat &image);
+
+        /**
+         * @brief Performs Automatic Gradient Removal
+         * @param image is the input image
+         * @param strength of gradient removal to apply
+         * @return the gradient corrected image
+        */
+        cv::Mat gradientCorrection(const cv::Mat& input, const double strength);
 
         /**
          * @brief Return a PSF for stars (upto 20) in the passed in image
@@ -574,15 +698,17 @@ class FITSStack : public QObject
          * @brief Called to transition initial stack data to running stack
          * @param numSubs in the initial stack
          * @param totalWeight of subs processed so far
+         * @param hitMap is a pixel weighting used by normalization
          */
-        void setupRunningStack(const int numSubs, const float totalWeight);
+        void setupRunningStack(const int numSubs, const float totalWeight, const cv::Mat &hitMap);
 
         /**
          * @brief Called to update running stack data
          * @param numSubs processed so far
          * @param totalWeight of subs processed so far
+         * @param hitMap is a pixel weighting used by normalization
          */
-        void updateRunningStack(const int numSubs, const float totalWeight);
+        void updateRunningStack(const int numSubs, const float totalWeight, const cv::Mat &hitMap);
 
         /**
          * @brief Tidy up initial stack data, e.g. free heap
@@ -610,7 +736,7 @@ class FITSStack : public QObject
             double sigma = 0.0; // Blended sigma
         };
 
-        QVector<StackImageData> m_StackImageData;
+        QVector < StackImageData > m_StackImageData;
 
         struct RunningStackImageData
         {
@@ -618,10 +744,11 @@ class FITSStack : public QObject
             double ref_hfr;
             int ref_numStars;
             float totalWeight;
+            cv::Mat hitMap;
             ImageMMState imageMMState;
-            QVector<StackImageData> runningSubs;
+            QVector < StackImageData > runningSubs;
         };
-        RunningStackImageData m_RunningStackImageData { 0, -1.0, 0, 0.0, {}, {} };
+        RunningStackImageData m_RunningStackImageData { 0, -1.0, 0, 0.0, {}, {}, {} };
 
         // SNR of subs
         double m_MeanSubSNR { 0 };
@@ -633,21 +760,23 @@ class FITSStack : public QObject
         bool m_InitialStackDone { false };
 
         // Channel associated with this stack
-        LiveStackChannel m_Channel;
+        StackChannel m_Channel;
 
         // Stack data user options
-        LiveStackData m_StackData;
+        StackData m_StackData;
 
         // Calibration
         cv::Mat m_MasterDark;
         cv::Mat m_MasterFlatInv;
 
         // Aligning
-        QSharedPointer<wcsprm> m_AlignMasterWCS;
+        QSharedPointer < wcsprm > m_AlignMasterWCS;
 
         // Stacking
         cv::Mat m_StackedImage32F;
-        QVector<cv::Mat> m_SigmaClip32FC4;
+        // Per-pixel sigma-clip state: (lower bound, upper bound, accumulated weight). The
+        // weighted sum is recovered from the stacked image (see stacknSubsSigmaClipping()).
+        QVector < cv::Mat > m_SigmaClip32FC3;
         cv::Mat m_StackedImageFinal;
         double m_ImageMMLastSigma = -1.0;
         float m_ImageMMTotalWeight = 0.0f;
@@ -656,7 +785,10 @@ class FITSStack : public QObject
         cv::Mat m_ImageMMVar32F;
 
         // Stack Image
-        struct wcsprm * m_WCSStackImage { nullptr };
+        struct wcsprm * m_WCSStackImage
+        {
+            nullptr
+        };
 
         float m_Width { 0.0f };
         float m_Height { 0.0f };

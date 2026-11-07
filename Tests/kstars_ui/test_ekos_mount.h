@@ -18,6 +18,7 @@
 #include <QObject>
 #include <QPushButton>
 #include <QComboBox>
+#include <QAbstractButton>
 #include <QDoubleSpinBox>
 #include <QSpinBox>
 #include <QCheckBox>
@@ -74,7 +75,7 @@
     if (!track) \
         QTimer::singleShot(1000, [&]{ \
         QDialog * const dialog = qobject_cast <QDialog*> (QApplication::activeModalWidget()); \
-        if(dialog != nullptr) emit dialog->accept(); }); \
+        if(dialog != nullptr) Q_EMIT dialog->accept(); }); \
     Ekos::Manager::Instance()->mountModule()->setTrackEnabled(track); \
     if (track) \
         QTRY_VERIFY_WITH_TIMEOUT(Ekos::Manager::Instance()->mountModule()->status() == ISD::Mount::Status::MOUNT_TRACKING, 30000); \
@@ -100,7 +101,7 @@
     if (!track) \
         QTimer::singleShot(1000, [&]{ \
         QDialog * const dialog = qobject_cast <QDialog*> (QApplication::activeModalWidget()); \
-        if(dialog != nullptr) emit dialog->accept(); }); \
+        if(dialog != nullptr) Q_EMIT dialog->accept(); }); \
     Ekos::Manager::Instance()->mountModule()->setTrackEnabled(track); \
     if (track) \
         QTRY_VERIFY_WITH_TIMEOUT(Ekos::Manager::Instance()->mountModule()->status() == ISD::Mount::Status::MOUNT_TRACKING, 30000); \
@@ -108,32 +109,32 @@
 
 class TestEkosMount : public QObject
 {
-    Q_OBJECT
+        Q_OBJECT
 
-public:
-    explicit TestEkosMount(QObject *parent = nullptr);
+    public:
+        explicit TestEkosMount(QObject *parent = nullptr);
 
-private slots:
-    void initTestCase();
-    void cleanupTestCase();
+    private Q_SLOTS:
+        void initTestCase();
+        void cleanupTestCase();
 
-    void init();
-    void cleanup();
+        void init();
+        void cleanup();
 
-    void testMountCtrlCoordLabels();
-    void testMountCtrlCoordConversion();
-    void testMountCtrlGoto();
-    void testMountCtrlSync();
+        void testMountCtrlCoordLabels();
+        void testMountCtrlCoordConversion();
+        void testMountCtrlGoto();
+        void testMountCtrlSync();
 
-private:
-    Ekos::Manager *ekos;
-    QWindow *mountControl;
-    QObject *raLabel, *deLabel, *raText, *deText,
-        *coordRaDe, *coordAzAl, *coordHaDe,
-        *raValue, *deValue, *azValue, *altValue, *haValue, *zaValue,
-        *gotoButton, *syncButton;
-    double degreePrecision = 2 * 1.0 / 3600.0;
-    double hourPrecision = 2 * 15.0 / 3600.0;
+    private:
+        Ekos::Manager *ekos;
+        QWidget *mountControl;
+        QObject *raLabel, *deLabel, *raText, *deText,
+                *coordRaDe, *coordAzAl, *coordHaDe,
+                *raValue, *deValue, *azValue, *altValue, *haValue, *zaValue,
+                *gotoButton, *syncButton;
+        double degreePrecision = 2 * 1.0 / 3600.0;
+        double hourPrecision = 2 * 15.0 / 3600.0;
 
 
 };

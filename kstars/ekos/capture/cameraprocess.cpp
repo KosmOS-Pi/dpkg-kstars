@@ -30,6 +30,7 @@
 #include "fitsviewer/fitsviewer.h"
 
 #include "ksnotification.h"
+#include "auxiliary/ksutils.h"
 #include <ekos_capture_debug.h>
 
 #include <QJsonDocument>
@@ -69,18 +70,18 @@ CameraProcess::CameraProcess(QSharedPointer<CameraState> newModuleState,
     connect(&m_CaptureScript, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error)
     {
         Q_UNUSED(error)
-        emit newLog(m_CaptureScript.errorString());
+        Q_EMIT newLog(m_CaptureScript.errorString());
         scriptFinished(-1, QProcess::NormalExit);
     });
     connect(&m_CaptureScript, &QProcess::readyReadStandardError, this,
             [this]()
     {
-        emit newLog(m_CaptureScript.readAllStandardError());
+        Q_EMIT newLog(m_CaptureScript.readAllStandardError());
     });
     connect(&m_CaptureScript, &QProcess::readyReadStandardOutput, this,
             [this]()
     {
-        emit newLog(m_CaptureScript.readAllStandardOutput());
+        Q_EMIT newLog(m_CaptureScript.readAllStandardOutput());
     });
 }
 
@@ -134,7 +135,7 @@ bool CameraProcess::setDustCap(ISD::DustCap *device)
         return false;
 
     devices()->setDustCap(device);
-    state()->setDustCapState(CAP_UNKNOWN);
+    state()->setDustCapState(ISD::DustCap::CAP_UNKNOWN);
 
     return true;
 
@@ -146,7 +147,7 @@ bool CameraProcess::setLightBox(ISD::LightBox *device)
         return false;
 
     devices()->setLightBox(device);
-    state()->setLightBoxLightState(CAP_LIGHT_UNKNOWN);
+    state()->setLightBoxLightState(ISD::LightBox::LIGHT_UNKNOWN);
 
     return true;
 }
@@ -166,9 +167,28 @@ bool CameraProcess::setCamera(ISD::Camera *device)
     if (devices()->getActiveCamera() == device)
         return false;
 
-    // disable passing through new frames to the FITS viewer
     if (activeCamera())
+    {
+        // disable passing through new frames to the FITS viewer
         disconnect(activeCamera(), &ISD::Camera::newImage, this, &CameraProcess::showFITSPreview);
+
+        // Disconnect all video-streaming signals bound to the old camera.
+        // updateVideoWindow is connected here in setCamera(); showVideoFrame and
+        // closeVideoWindow are connected lazily inside getVideoWindow(). All three
+        // must be severed before we switch cameras so the new camera gets clean,
+        // correctly wired connections.
+        disconnect(activeCamera(), &ISD::Camera::updateVideoWindow, this, &CameraProcess::updateVideoWindow);
+        disconnect(activeCamera(), &ISD::Camera::showVideoFrame,    this, &CameraProcess::showVideoFrame);
+        disconnect(activeCamera(), &ISD::Camera::closeVideoWindow,  this, &CameraProcess::closeVideoWindow);
+    }
+
+    // Tear down the stale video window. It was constructed for the previous camera
+    // (holds an internal m_Camera pointer to it and carries camera-specific signal
+    // connections). Resetting to null forces getVideoWindow() to build a fresh
+    // StreamWG for the new camera the next time streaming is requested.
+    // Qt's QObject destructor automatically disconnects all signals/slots that
+    // target the StreamWG object itself, so no manual cleanup is needed for those.
+    m_VideoWindow.reset();
 
     devices()->setActiveCamera(device);
 
@@ -220,6 +240,12 @@ void CameraProcess::toggleVideo(bool enabled)
             }
         }
 
+        // Ensure the chip is in normal capture mode (not FITS_GUIDE from a previous guide session)
+        // so that stream frames are routed to the video window, not the guide pipeline.
+        auto activeChip = devices()->getActiveChip();
+        if (activeChip)
+            activeChip->setCaptureMode(FITS_NORMAL);
+
         // turn on streaming
         devices()->getActiveCamera()->setVideoStreamEnabled(true);
     }
@@ -235,7 +261,7 @@ void CameraProcess::toggleSequence()
         if (capturestate == CAPTURE_PAUSE_PLANNED)
             state()->setCaptureState(CAPTURE_CAPTURING);
 
-        emit newLog(i18n("Sequence resumed."));
+        Q_EMIT newLog(i18n("Sequence resumed."));
 
         // Call from where ever we have left of when we paused
         switch (state()->getContinueAction())
@@ -244,7 +270,10 @@ void CameraProcess::toggleSequence()
                 resumeSequence();
                 break;
             case CAPTURE_CONTINUE_ACTION_NEXT_EXPOSURE:
-                startNextExposure();
+                // use checkNextExposure() so that actions that are still pending when the
+                // sequence resumes (like a re-focus) are retried instead of stalling the sequence
+                m_CaptureOperationsTimer.invalidate();
+                checkNextExposure();
                 break;
             default:
                 break;
@@ -256,7 +285,7 @@ void CameraProcess::toggleSequence()
     }
     else
     {
-        emit stopCapture(CAPTURE_ABORTED);
+        Q_EMIT stopCapture(CAPTURE_ABORTED);
     }
 }
 
@@ -268,16 +297,16 @@ void CameraProcess::startNextPendingJob()
         if (nextJob != nullptr)
         {
             startJob(nextJob);
-            emit jobStarting();
+            Q_EMIT jobStarting();
         }
         else // do nothing if no job is pending
-            emit newLog(i18n("No pending jobs found. Please add a job to the sequence queue."));
+            Q_EMIT newLog(i18n("No pending jobs found. Please add a job to the sequence queue."));
     }
     else
     {
         // Add a new job from the current capture settings.
         // If this succeeds, Capture will call this function again.
-        emit createJob();
+        Q_EMIT createJob();
     }
 }
 
@@ -285,7 +314,7 @@ void CameraProcess::jobCreated(QSharedPointer<SequenceJob> newJob)
 {
     if (newJob.isNull())
     {
-        emit newLog(i18n("No new job created."));
+        Q_EMIT newLog(i18n("No new job created."));
         return;
     }
     // a job has been created successfully
@@ -308,17 +337,17 @@ void CameraProcess::capturePreview(bool loop)
 {
     if (state()->getFocusState() >= FOCUS_PROGRESS)
     {
-        emit newLog(i18n("Cannot capture while focus module is busy."));
+        Q_EMIT newLog(i18n("Cannot capture while focus module is busy."));
     }
     else if (activeJob() == nullptr)
     {
         if (loop && !state()->isLooping())
         {
             state()->setLooping(true);
-            emit newLog(i18n("Starting framing..."));
+            Q_EMIT newLog(i18n("Starting framing..."));
         }
         // create a preview job
-        emit createJob(SequenceJob::JOBTYPE_PREVIEW);
+        Q_EMIT createJob(SequenceJob::JOBTYPE_PREVIEW);
     }
     else
     {
@@ -369,9 +398,9 @@ void CameraProcess::stopCapturing(CaptureState targetState)
                     resetJobStatus(JOB_IDLE);
                     break;
             }
-            emit captureAborted(activeJob()->getCoreProperty(SequenceJob::SJ_Exposure).toDouble());
+            Q_EMIT captureAborted(activeJob()->getCoreProperty(SequenceJob::SJ_Exposure).toDouble());
             KSNotification::event(QLatin1String("CaptureFailed"), stopText, KSNotification::Capture, eventType);
-            emit newLog(stopText);
+            Q_EMIT newLog(stopText);
 
             // special case: if pausing has been requested, we pause
             if (state()->getCaptureState() == CAPTURE_PAUSE_PLANNED &&
@@ -383,7 +412,7 @@ void CameraProcess::stopCapturing(CaptureState targetState)
             {
                 int index = state()->allJobs().indexOf(activeJob());
                 state()->changeSequenceValue(index, "Status", "Aborted");
-                emit updateJobTable(activeJob());
+                Q_EMIT updateJobTable(activeJob());
             }
         }
 
@@ -406,7 +435,7 @@ void CameraProcess::stopCapturing(CaptureState targetState)
 
     // stop focusing if capture is aborted
     if (state()->getCaptureState() == CAPTURE_FOCUSING && targetState == CAPTURE_ABORTED)
-        emit abortFocus();
+        Q_EMIT abortFocus();
 
     state()->setCaptureState(targetState);
 
@@ -433,7 +462,7 @@ void CameraProcess::stopCapturing(CaptureState targetState)
         devices()->getActiveChip()->abortExposure();
 
     // communicate successful stop
-    emit captureStopped();
+    Q_EMIT captureStopped();
 }
 
 void CameraProcess::pauseCapturing()
@@ -443,14 +472,14 @@ void CameraProcess::pauseCapturing()
         // Ensure that the pause function is only called during frame capturing
         // Handling it this way is by far easier than trying to enable/disable the pause button
         // Fixme: make pausing possible at all stages. This makes it necessary to separate the pausing states from CaptureState.
-        emit newLog(i18n("Pausing only possible while frame capture is running."));
+        Q_EMIT newLog(i18n("Pausing only possible while frame capture is running."));
         qCInfo(KSTARS_EKOS_CAPTURE) << "Pause button pressed while not capturing.";
         return;
     }
     // we do not decide at this stage how to resume, since pause is only planned here
     state()->setContinueAction(CAPTURE_CONTINUE_ACTION_NONE);
     state()->setCaptureState(CAPTURE_PAUSE_PLANNED);
-    emit newLog(i18n("Sequence shall be paused after current exposure is complete."));
+    Q_EMIT newLog(i18n("Sequence shall be paused after current exposure is complete."));
 }
 
 void CameraProcess::startJob(const QSharedPointer<SequenceJob> &job)
@@ -463,7 +492,7 @@ void CameraProcess::prepareJob(const QSharedPointer<SequenceJob> &job)
 {
     if (activeCamera() == nullptr || activeCamera()->isConnected() == false)
     {
-        emit newLog(i18n("No camera detected. Check train configuration and connection settings."));
+        Q_EMIT newLog(i18n("No camera detected. Check train configuration and connection settings."));
         job->abort();
         return;
     }
@@ -573,11 +602,11 @@ void CameraProcess::prepareJob(const QSharedPointer<SequenceJob> &job)
         {
             updatedCaptureCompleted(activeJob()->getCoreProperty(
                                         SequenceJob::SJ_Count).toInt());
-            emit newLog(i18n("Job requires %1-second %2 images, has already %3/%4 captures and does not need to run.",
-                             QString("%L1").arg(job->getCoreProperty(SequenceJob::SJ_Exposure).toDouble(), 0, 'f', 3),
-                             job->getCoreProperty(SequenceJob::SJ_Filter).toString(),
-                             activeJob()->getCompleted(),
-                             activeJob()->getCoreProperty(SequenceJob::SJ_Count).toInt()));
+            Q_EMIT newLog(i18n("Job requires %1-second %2 images, has already %3/%4 captures and does not need to run.",
+                               QString("%L1").arg(job->getCoreProperty(SequenceJob::SJ_Exposure).toDouble(), 0, 'f', 3),
+                               job->getCoreProperty(SequenceJob::SJ_Filter).toString(),
+                               activeJob()->getCompleted(),
+                               activeJob()->getCoreProperty(SequenceJob::SJ_Count).toInt()));
             processJobCompletion2();
 
             /* FIXME: find a clearer way to exit here */
@@ -588,11 +617,11 @@ void CameraProcess::prepareJob(const QSharedPointer<SequenceJob> &job)
             if (activeJob()->getFrameType() != FRAME_VIDEO)
             {
                 // There are captures to process
-                emit newLog(i18n("Job requires %1-second %2 images, has %3/%4 frames captured and will be processed.",
-                                 QString("%L1").arg(job->getCoreProperty(SequenceJob::SJ_Exposure).toDouble(), 0, 'f', 3),
-                                 job->getCoreProperty(SequenceJob::SJ_Filter).toString(),
-                                 activeJob()->getCompleted(),
-                                 activeJob()->getCoreProperty(SequenceJob::SJ_Count).toInt()));
+                Q_EMIT newLog(i18n("Job requires %1-second %2 images, has %3/%4 frames captured and will be processed.",
+                                   QString("%L1").arg(job->getCoreProperty(SequenceJob::SJ_Exposure).toDouble(), 0, 'f', 3),
+                                   job->getCoreProperty(SequenceJob::SJ_Filter).toString(),
+                                   activeJob()->getCompleted(),
+                                   activeJob()->getCoreProperty(SequenceJob::SJ_Count).toInt()));
 
                 // Emit progress update - done a few lines below
                 // emit newImage(nullptr, activeJob());
@@ -601,10 +630,10 @@ void CameraProcess::prepareJob(const QSharedPointer<SequenceJob> &job)
             }
             else
             {
-                emit newLog(i18n("Job requires %1 x %2-second %3 video and will be processed.",
-                                 activeJob()->getCoreProperty(SequenceJob::SJ_Count).toInt(),
-                                 QString("%L1").arg(activeJob()->getCoreProperty(SequenceJob::SJ_Exposure).toDouble(), 0, 'f', 3),
-                                 activeJob()->getCoreProperty(SequenceJob::SJ_Filter).toString()));
+                Q_EMIT newLog(i18n("Job requires %1 x %2-second %3 video and will be processed.",
+                                   activeJob()->getCoreProperty(SequenceJob::SJ_Count).toInt(),
+                                   QString("%L1").arg(activeJob()->getCoreProperty(SequenceJob::SJ_Exposure).toDouble(), 0, 'f', 3),
+                                   activeJob()->getCoreProperty(SequenceJob::SJ_Filter).toString()));
             }
         }
     }
@@ -641,7 +670,7 @@ void CameraProcess::prepareJob(const QSharedPointer<SequenceJob> &job)
         }
     }
 
-    emit jobPrepared(job);
+    Q_EMIT jobPrepared(job);
 
     prepareActiveJobStage1();
 
@@ -671,7 +700,7 @@ void CameraProcess::prepareActiveJobStage2()
         qWarning(KSTARS_EKOS_CAPTURE) << "prepareActiveJobStage2 with null activeJob().";
     }
     else
-        emit newImage(activeJob(), state()->imageData());
+        Q_EMIT newImage(activeJob(), state()->imageData());
 
 
     /* Disable this restriction, let the sequence run even if focus did not run prior to the capture.
@@ -724,7 +753,7 @@ void CameraProcess::executeJob()
     state()->setUseGuideHead((devices()->getActiveChip()->getType() == ISD::CameraChip::PRIMARY_CCD) ?
                              false : true);
 
-    emit syncGUIToJob(activeJob());
+    Q_EMIT syncGUIToJob(activeJob());
 
     // If the job is a dark flat, let's find the optimal exposure from prior
     // flat exposures.
@@ -756,17 +785,27 @@ void CameraProcess::prepareJobExecution()
         return;
     }
 
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Starting job execution preparation";
+
     state()->setBusy(true);
 
     // Update guiderActive before prepareCapture.
     activeJob()->setCoreProperty(SequenceJob::SJ_GuiderActive,
                                  state()->isActivelyGuiding());
 
+    // Sync the CameraState shadow copies for dust cap and light box from the real
+    // INDI device state before any speculative writes happen inside prepareCapture().
+    if (devices()->dustCap())
+        state()->setDustCapState(devices()->dustCap()->status());
+    if (devices()->lightBox())
+        state()->setLightBoxLightState(devices()->lightBox()->lightStatus());
+
     // signal that capture preparation steps should be executed
+    qCDebug(KSTARS_EKOS_CAPTURE) << "Calling activeJob()->prepareCapture()";
     activeJob()->prepareCapture();
 
     // update the UI
-    emit jobExecutionPreparationStarted();
+    Q_EMIT jobExecutionPreparationStarted();
 }
 
 void CameraProcess::refreshOpticalTrain(QString name)
@@ -807,7 +846,11 @@ IPState CameraProcess::checkLightFramePendingTasks()
 
     // step 3: check if a meridian flip is active
     if (state()->checkMeridianFlipActive())
+    {
+        // Invalidate capture operations timer during meridian flip to prevent timeout
+        m_CaptureOperationsTimer.invalidate();
         return IPS_BUSY;
+    }
 
     // step 4: check guide deviation for non meridian flip stages if the initial guide limit is set.
     //         Wait until the guide deviation is reported to be below the limit (@see setGuideDeviation(double, double)).
@@ -833,8 +876,8 @@ IPState CameraProcess::checkLightFramePendingTasks()
     // JM 2023.12.20: Must make to resume if we have a light frame.
     if (state()->getGuideState() == GUIDE_SUSPENDED && activeJob()->getFrameType() == FRAME_LIGHT)
     {
-        emit newLog(i18n("Autoguiding resumed."));
-        emit resumeGuiding();
+        Q_EMIT newLog(i18n("Autoguiding resumed."));
+        Q_EMIT resumeGuiding();
         // No need to return IPS_BUSY here, we can continue immediately.
         // In the case that the capturing sequence has a guiding limit,
         // capturing will be interrupted by setGuideDeviation().
@@ -870,24 +913,24 @@ void CameraProcess::captureStarted(CaptureResult rc)
                 if (index >= 0 && index < state()->getSequence().count())
                     state()->changeSequenceValue(index, "Status", "In Progress");
 
-                emit updateJobTable(activeJob());
+                Q_EMIT updateJobTable(activeJob());
             }
-            emit captureRunning();
+            Q_EMIT captureRunning();
         }
         break;
 
         case CAPTURE_FRAME_ERROR:
-            emit newLog(i18n("Failed to set sub frame."));
+            Q_EMIT newLog(i18n("Failed to set sub frame."));
             stopCapturing(CAPTURE_ABORTED);
             break;
 
         case CAPTURE_BIN_ERROR:
-            emit newLog((i18n("Failed to set binning.")));
+            Q_EMIT newLog((i18n("Failed to set binning.")));
             stopCapturing(CAPTURE_ABORTED);
             break;
 
         case CAPTURE_FOCUS_ERROR:
-            emit newLog((i18n("Cannot capture while focus module is busy.")));
+            Q_EMIT newLog((i18n("Cannot capture while focus module is busy.")));
             stopCapturing(CAPTURE_ABORTED);
             break;
     }
@@ -974,7 +1017,7 @@ IPState CameraProcess::resumeSequence()
                 state()->getMeridianFlipState()->checkMeridianFlipActive() == false)
         {
             qCInfo(KSTARS_EKOS_CAPTURE) << "Resuming guiding...";
-            emit resumeGuiding();
+            Q_EMIT resumeGuiding();
         }
 
         // If looping, we just increment the file system image count
@@ -1085,7 +1128,7 @@ void CameraProcess::processFITSData(const QSharedPointer<FITSData> &data, const 
         if (data)
             qCWarning(KSTARS_EKOS_CAPTURE) << blobInfo << "Ignoring received FITS as active job is null.";
 
-        emit processingFITSfinished(false);
+        Q_EMIT processingFITSfinished(false);
         return;
     }
 
@@ -1094,7 +1137,7 @@ void CameraProcess::processFITSData(const QSharedPointer<FITSData> &data, const 
         if (data)
             qCWarning(KSTARS_EKOS_CAPTURE) << blobInfo << "Ignoring Received FITS as meridian flip stage is" <<
                                            state()->getMeridianFlipState()->getMeridianFlipStage();
-        emit processingFITSfinished(false);
+        Q_EMIT processingFITSfinished(false);
         return;
     }
 
@@ -1108,7 +1151,7 @@ void CameraProcess::processFITSData(const QSharedPointer<FITSData> &data, const 
             qCWarning(KSTARS_EKOS_CAPTURE) << blobInfo << "Ignoring Received FITS as current capture state is not active" <<
                                            state()->getCaptureState();
 
-            emit processingFITSfinished(false);
+            Q_EMIT processingFITSfinished(false);
             return;
         }
 
@@ -1121,7 +1164,7 @@ void CameraProcess::processFITSData(const QSharedPointer<FITSData> &data, const 
                     qCWarning(KSTARS_EKOS_CAPTURE) << blobInfo << "Ignoring Received FITS as it does not correspond to the target chip"
                                                    << devices()->getActiveChip()->getType();
 
-                emit processingFITSfinished(false);
+                Q_EMIT processingFITSfinished(false);
                 return;
             }
         }
@@ -1132,7 +1175,7 @@ void CameraProcess::processFITSData(const QSharedPointer<FITSData> &data, const 
             qCWarning(KSTARS_EKOS_CAPTURE) << blobInfo << "Ignoring Received FITS as it has the wrong capture mode" <<
                                            devices()->getActiveChip()->getCaptureMode();
 
-            emit processingFITSfinished(false);
+            Q_EMIT processingFITSfinished(false);
             return;
         }
 
@@ -1142,7 +1185,7 @@ void CameraProcess::processFITSData(const QSharedPointer<FITSData> &data, const 
             qCWarning(KSTARS_EKOS_CAPTURE) << blobInfo << "Ignoring Received FITS as the blob device name does not equal active camera"
                                            << activeCamera()->getDeviceName();
 
-            emit processingFITSfinished(false);
+            Q_EMIT processingFITSfinished(false);
             return;
         }
 
@@ -1256,7 +1299,10 @@ void CameraProcess::processFITSData(const QSharedPointer<FITSData> &data, const 
 
     // JM 2020-06-17: Emit newImage for LOCAL images (stored on remote host)
     //if (m_Camera->getUploadMode() == ISD::Camera::UPLOAD_LOCAL)
-    emit newImage(thejob, state()->imageData());
+    // When looping/framing, continueFramingAction() is called immediately after and emits its
+    // own newImage — skip here to avoid firing the signal twice for the same frame.
+    if (!state()->isLooping())
+        Q_EMIT newImage(thejob, state()->imageData());
 
     // Check if we need to execute post capture script first
     if (runCaptureScript(SCRIPT_POST_CAPTURE) == IPS_BUSY)
@@ -1267,7 +1313,7 @@ void CameraProcess::processFITSData(const QSharedPointer<FITSData> &data, const 
         resumeSequence();
 
     // hand over to the capture module
-    emit processingFITSfinished(true);
+    Q_EMIT processingFITSfinished(true);
 }
 
 void CameraProcess::showFITSPreview(const QSharedPointer<FITSData> &data)
@@ -1279,7 +1325,7 @@ void CameraProcess::showFITSPreview(const QSharedPointer<FITSData> &data)
 
 void CameraProcess::processNewRemoteFile(QString file)
 {
-    emit newLog(i18n("Remote image saved to %1", file));
+    Q_EMIT newLog(i18n("Remote image saved to %1", file));
     // call processing steps without image data if the image is stored only remotely
     QString nothing("");
     if (activeCamera() && activeCamera()->getUploadMode() == ISD::Camera::UPLOAD_REMOTE)
@@ -1305,8 +1351,8 @@ IPState CameraProcess::processPreCaptureCalibrationStage()
     if (activeJob()->getFrameType() != FRAME_LIGHT
             && state()->getGuideState() == GUIDE_GUIDING)
     {
-        emit newLog(i18n("Autoguiding suspended."));
-        emit suspendGuiding();
+        Q_EMIT newLog(i18n("Autoguiding suspended."));
+        Q_EMIT suspendGuiding();
     }
 
     // Run necessary tasks for each frame type
@@ -1335,7 +1381,7 @@ void CameraProcess::updatePreCaptureCalibrationStatus()
     // If process was aborted or stopped by the user
     if (state()->isBusy() == false)
     {
-        emit newLog(i18n("Warning: Calibration process was prematurely terminated."));
+        Q_EMIT newLog(i18n("Warning: Calibration process was prematurely terminated."));
         return;
     }
 
@@ -1386,13 +1432,13 @@ void CameraProcess::processJobCompletion2()
             oneSequence["Status"] = "Complete";
             seqArray.replace(index, oneSequence);
             state()->setSequence(seqArray);
-            emit sequenceChanged(seqArray);
-            emit updateJobTable(activeJob());
+            Q_EMIT sequenceChanged(seqArray);
+            Q_EMIT updateJobTable(activeJob());
         }
     }
     // stopping clears the planned state, therefore skip if pause planned
     if (state()->getCaptureState() != CAPTURE_PAUSE_PLANNED)
-        emit stopCapture();
+        Q_EMIT stopCapture();
 
     // Check if there are more pending jobs and execute them
     if (resumeSequence() == IPS_OK)
@@ -1403,12 +1449,12 @@ void CameraProcess::processJobCompletion2()
         KSNotification::event(QLatin1String("CaptureSuccessful"), i18n("Camera capture sequence completed"),
                               KSNotification::Capture);
 
-        emit stopCapture(CAPTURE_COMPLETE);
+        Q_EMIT stopCapture(CAPTURE_COMPLETE);
 
         //Resume guiding if it was suspended before
         //if (isAutoGuiding && currentCCD->getChip(ISD::CameraChip::GUIDE_CCD) == guideChip)
         if (state()->getGuideState() == GUIDE_SUSPENDED && state()->suspendGuidingOnDownload())
-            emit resumeGuiding();
+            Q_EMIT resumeGuiding();
     }
 
 }
@@ -1437,7 +1483,7 @@ IPState CameraProcess::startNextJob()
                 state()->getMeridianFlipState()->checkMeridianFlipActive() == false)
         {
             qCDebug(KSTARS_EKOS_CAPTURE) << "Resuming guiding...";
-            emit resumeGuiding();
+            Q_EMIT resumeGuiding();
         }
 
         return IPS_OK;
@@ -1457,8 +1503,8 @@ void CameraProcess::captureImage()
     // Bail out if we have no CCD anymore
     if (!activeCamera() || !activeCamera()->isConnected())
     {
-        emit newLog(i18n("Error: Lost connection to camera."));
-        emit stopCapture(CAPTURE_ABORTED);
+        Q_EMIT newLog(i18n("Error: Lost connection to camera."));
+        Q_EMIT stopCapture(CAPTURE_ABORTED);
         return;
     }
 
@@ -1485,8 +1531,8 @@ void CameraProcess::captureImage()
             if (activeCamera()->getEncodingFormat() != "FITS" &&
                     activeCamera()->getEncodingFormat() != "XISF")
             {
-                emit newLog(i18n("Cannot calculate ADU levels in non-FITS images."));
-                emit stopCapture(CAPTURE_ABORTED);
+                Q_EMIT newLog(i18n("Cannot calculate ADU levels in non-FITS images."));
+                Q_EMIT stopCapture(CAPTURE_ABORTED);
                 return;
             }
 
@@ -1578,18 +1624,22 @@ void CameraProcess::captureImage()
         activeCamera()->setFastExposureEnabled(true);
     }
 
-    emit captureTarget(activeJob()->getCoreProperty(SequenceJob::SJ_TargetName).toString());
-    emit captureImageStarted();
+    Q_EMIT captureTarget(activeJob()->getCoreProperty(SequenceJob::SJ_TargetName).toString());
+    Q_EMIT captureImageStarted();
 }
 
 void CameraProcess::resetFrame()
 {
+    // The reset frame button can be clicked while no camera is selected
+    if (!activeCamera())
+        return;
+
     devices()->setActiveChip(state()->useGuideHead() ?
                              devices()->getActiveCamera()->getChip(
                                  ISD::CameraChip::GUIDE_CCD) :
                              devices()->getActiveCamera()->getChip(ISD::CameraChip::PRIMARY_CCD));
     devices()->getActiveChip()->resetFrame();
-    emit updateFrameProperties(1);
+    Q_EMIT updateFrameProperties(1);
 }
 
 void CameraProcess::setExposureProgress(ISD::CameraChip *tChip, double value, IPState ipstate)
@@ -1604,14 +1654,14 @@ void CameraProcess::setExposureProgress(ISD::CameraChip *tChip, double value, IP
         return;
 
     double deltaMS = std::ceil(1000.0 * value - state()->lastRemainingFrameTimeMS());
-    emit updateCaptureCountDown(int(deltaMS));
+    Q_EMIT updateCaptureCountDown(int(deltaMS));
     state()->setLastRemainingFrameTimeMS(state()->lastRemainingFrameTimeMS() + deltaMS);
 
     if (activeJob())
     {
         activeJob()->setExposeLeft(value);
 
-        emit newExposureProgress(activeJob());
+        Q_EMIT newExposureProgress(activeJob());
     }
 
     if (activeJob() && ipstate == IPS_ALERT)
@@ -1620,7 +1670,7 @@ void CameraProcess::setExposureProgress(ISD::CameraChip *tChip, double value, IP
 
         activeJob()->setCaptureRetires(retries);
 
-        emit newLog(i18n("Capture failed. Check INDI Control Panel for details."));
+        Q_EMIT newLog(i18n("Capture failed. Check INDI Control Panel for details."));
 
         if (retries >= 3)
         {
@@ -1628,7 +1678,7 @@ void CameraProcess::setExposureProgress(ISD::CameraChip *tChip, double value, IP
             return;
         }
 
-        emit newLog((i18n("Restarting capture attempt #%1", retries)));
+        Q_EMIT newLog((i18n("Restarting capture attempt #%1", retries)));
 
         state()->setNextSequenceID(1);
 
@@ -1646,7 +1696,7 @@ void CameraProcess::setExposureProgress(ISD::CameraChip *tChip, double value, IP
         {
             if (activeJob()->getStatus() == JOB_BUSY)
             {
-                emit processingFITSfinished(false);
+                Q_EMIT processingFITSfinished(false);
                 return;
             }
         }
@@ -1655,10 +1705,10 @@ void CameraProcess::setExposureProgress(ISD::CameraChip *tChip, double value, IP
                 && state()->suspendGuidingOnDownload())
         {
             qCDebug(KSTARS_EKOS_CAPTURE) << "Autoguiding suspended until primary camera chip completes downloading...";
-            emit suspendGuiding();
+            Q_EMIT suspendGuiding();
         }
 
-        emit downloadingFrame();
+        Q_EMIT downloadingFrame();
 
         //This will start the clock to see how long the download takes.
         state()->downloadTimer().start();
@@ -1676,7 +1726,7 @@ void CameraProcess::setDownloadProgress()
         {
             state()->imageCountDown().setHMS(0, 0, 0);
             state()->imageCountDownAddMSecs(int(std::ceil(downloadTimeLeft * 1000)));
-            emit newDownloadProgress(downloadTimeLeft);
+            Q_EMIT newDownloadProgress(downloadTimeLeft);
         }
     }
 
@@ -1684,7 +1734,7 @@ void CameraProcess::setDownloadProgress()
 
 IPState CameraProcess::continueFramingAction(const QSharedPointer<FITSData> &imageData)
 {
-    emit newImage(activeJob(), imageData);
+    Q_EMIT newImage(activeJob(), imageData);
     // If fast exposure is on, do not capture again, it will be captured by the driver.
     if (activeCamera()->isFastExposureEnabled() == false)
     {
@@ -1720,7 +1770,7 @@ IPState CameraProcess::updateDownloadTimesAction()
 
         QString dLTimeString = QString::number(currentDownloadTime, 'd', 2);
         QString estimatedTimeString = QString::number(state()->averageDownloadTime(), 'd', 2);
-        emit newLog(i18n("Download Time: %1 s, New Download Time Estimate: %2 s.", dLTimeString, estimatedTimeString));
+        Q_EMIT newLog(i18n("Download Time: %1 s, New Download Time Estimate: %2 s.", dLTimeString, estimatedTimeString));
     }
     return IPS_OK;
 }
@@ -1733,9 +1783,9 @@ IPState CameraProcess::previewImageCompletedAction()
         activeCamera()->setUploadMode(activeJob()->getUploadMode());
         // Reset active job pointer
         state()->setActiveJob(nullptr);
-        emit stopCapture(CAPTURE_COMPLETE);
+        Q_EMIT stopCapture(CAPTURE_COMPLETE);
         if (state()->getGuideState() == GUIDE_SUSPENDED && state()->suspendGuidingOnDownload())
-            emit resumeGuiding();
+            Q_EMIT resumeGuiding();
         return IPS_OK;
     }
     else
@@ -1786,8 +1836,8 @@ void CameraProcess::updateCompletedCaptureCountersAction()
     state()->addCapturedFrame(activeJob()->getSignature());
 
     // report that the image has been received
-    emit newLog(i18n("Received image %1 out of %2.", activeJob()->getCompleted(),
-                     activeJob()->getCoreProperty(SequenceJob::SJ_Count).toInt()));
+    Q_EMIT newLog(i18n("Received image %1 out of %2.", activeJob()->getCompleted(),
+                       activeJob()->getCoreProperty(SequenceJob::SJ_Count).toInt()));
 
     // Invalidate the timer so that it would be restart next time it is triggered.
     m_CaptureOperationsTimer.invalidate();
@@ -1823,12 +1873,12 @@ IPState CameraProcess::updateImageMetadataAction(QSharedPointer<FITSData> imageD
 
         // avoid logging that we captured a temporary file
         if (state()->isLooping() == false && activeJob() != nullptr && activeJob()->jobType() != SequenceJob::JOBTYPE_PREVIEW)
-            emit newLog(i18n("Captured %1", filename));
+            Q_EMIT newLog(i18n("Captured %1", filename));
 
         auto remainingPlaceholders = PlaceholderPath::remainingPlaceholders(filename);
         if (remainingPlaceholders.size() > 0)
         {
-            emit newLog(
+            Q_EMIT newLog(
                 i18n("WARNING: remaining and potentially unknown placeholders %1 in %2",
                      remainingPlaceholders.join(", "), filename));
         }
@@ -1855,7 +1905,7 @@ IPState CameraProcess::updateImageMetadataAction(QSharedPointer<FITSData> imageD
                  "starCount =" << metadata["starCount"].toInt() << "median =" << metadata["median"].toInt() << "eccentricity =" <<
                                      metadata["eccentricity"].toDouble();
 
-        emit captureComplete(metadata);
+        Q_EMIT captureComplete(metadata);
     }
     return IPS_OK;
 }
@@ -1868,11 +1918,10 @@ IPState CameraProcess::runCaptureScript(ScriptTypes scriptType, bool precond)
         if (captureScript.isEmpty() == false && precond)
         {
             state()->setCaptureScriptType(scriptType);
-            m_CaptureScript.start(captureScript);
+            KSUtils::startProcess(m_CaptureScript, captureScript);
             m_CaptureScript.write(generateScriptInput());
             m_CaptureScript.closeWriteChannel();
-            //m_CaptureScript.start("/bin/bash", QStringList() << captureScript);
-            emit newLog(i18n("Executing capture script %1", captureScript));
+            Q_EMIT newLog(i18n("Executing capture script %1", captureScript));
             return IPS_BUSY;
         }
     }
@@ -1887,7 +1936,7 @@ void CameraProcess::scriptFinished(int exitCode, QProcess::ExitStatus status)
     switch (state()->captureScriptType())
     {
         case SCRIPT_PRE_CAPTURE:
-            emit newLog(i18n("Pre capture script finished with code %1.", exitCode));
+            Q_EMIT newLog(i18n("Pre capture script finished with code %1.", exitCode));
             if (activeJob() && activeJob()->getStatus() == JOB_IDLE)
                 prepareJobExecution();
             else
@@ -1898,7 +1947,7 @@ void CameraProcess::scriptFinished(int exitCode, QProcess::ExitStatus status)
             break;
 
         case SCRIPT_POST_CAPTURE:
-            emit newLog(i18n("Post capture script finished with code %1.", exitCode));
+            Q_EMIT newLog(i18n("Post capture script finished with code %1.", exitCode));
 
             // If we're done, proceed to completion.
             if (activeJob() == nullptr
@@ -1910,7 +1959,7 @@ void CameraProcess::scriptFinished(int exitCode, QProcess::ExitStatus status)
             // Else check if meridian condition is met.
             else if (state()->checkMeridianFlipReady())
             {
-                emit newLog(i18n("Processing meridian flip..."));
+                Q_EMIT newLog(i18n("Processing meridian flip..."));
             }
             // Then if nothing else, just resume sequence.
             else
@@ -1920,12 +1969,12 @@ void CameraProcess::scriptFinished(int exitCode, QProcess::ExitStatus status)
             break;
 
         case SCRIPT_PRE_JOB:
-            emit newLog(i18n("Pre job script finished with code %1.", exitCode));
+            Q_EMIT newLog(i18n("Pre job script finished with code %1.", exitCode));
             prepareActiveJobStage2();
             break;
 
         case SCRIPT_POST_JOB:
-            emit newLog(i18n("Post job script finished with code %1.", exitCode));
+            Q_EMIT newLog(i18n("Post job script finished with code %1.", exitCode));
             processJobCompletion2();
             break;
 
@@ -1945,10 +1994,10 @@ void CameraProcess::selectCamera(QString name)
         if (activeCamera() && activeCamera()->getDeviceName() == name)
             checkCamera();
 
-        emit refreshCamera(true);
+        Q_EMIT refreshCamera(true);
     }
     else
-        emit refreshCamera(false);
+        Q_EMIT refreshCamera(false);
 
 }
 
@@ -1980,7 +2029,7 @@ void CameraProcess::checkCamera()
         devices()->setActiveChip(activeCamera()->getChip(ISD::CameraChip::PRIMARY_CCD));
     }
 
-    emit refreshCameraSettings();
+    Q_EMIT refreshCameraSettings();
 }
 
 void CameraProcess::syncDSLRToTargetChip(const QString &model)
@@ -2024,9 +2073,11 @@ void CameraProcess::reconnectCameraDriver(const QString &camera, const QString &
         return;
     }
 
-    QTimer::singleShot(5000, this, [ &, camera, filterWheel]()
+    QTimer::singleShot(5000, this, [guard = QPointer<CameraProcess>(this), camera, filterWheel]()
     {
-        reconnectCameraDriver(camera, filterWheel);
+        if (!guard)
+            return;
+        guard->reconnectCameraDriver(camera, filterWheel);
     });
 }
 
@@ -2064,7 +2115,7 @@ void CameraProcess::removeDevice(const QSharedPointer<ISD::GenericDevice> &devic
         devices()->dustCap()->disconnect(this);
         devices()->setDustCap(nullptr);
         state()->hasDustCap = false;
-        state()->setDustCapState(CAP_UNKNOWN);
+        state()->setDustCapState(ISD::DustCap::CAP_UNKNOWN);
     }
 
     // Light Boxes
@@ -2073,7 +2124,7 @@ void CameraProcess::removeDevice(const QSharedPointer<ISD::GenericDevice> &devic
         devices()->lightBox()->disconnect(this);
         devices()->setLightBox(nullptr);
         state()->hasLightBox = false;
-        state()->setLightBoxLightState(CAP_LIGHT_UNKNOWN);
+        state()->setLightBoxLightState(ISD::LightBox::LIGHT_UNKNOWN);
     }
 
     // Cameras
@@ -2098,7 +2149,7 @@ void CameraProcess::removeDevice(const QSharedPointer<ISD::GenericDevice> &devic
 
         QTimer::singleShot(1000, this, [this]()
         {
-            emit refreshFilterSettings();
+            Q_EMIT refreshFilterSettings();
         });
     }
 }
@@ -2111,22 +2162,24 @@ void CameraProcess::processCaptureTimeout()
     {
         state()->setCaptureTimeoutCounter(0);
         state()->setDeviceRestartCounter(0);
-        emit newLog(i18n("Exposure timeout. Aborting..."));
-        emit stopCapture(CAPTURE_ABORTED);
+        Q_EMIT newLog(i18n("Exposure timeout. Aborting..."));
+        Q_EMIT stopCapture(CAPTURE_ABORTED);
         return;
     }
 
     if (state()->captureTimeoutCounter() > 3 && activeCamera())
     {
-        emit newLog(i18n("Exposure timeout. More than 3 have been detected, will restart driver."));
+        Q_EMIT newLog(i18n("Exposure timeout. More than 3 have been detected, will restart driver."));
         QString camera = activeCamera()->getDeviceName();
         QString fw = (devices()->filterWheel() != nullptr) ?
                      devices()->filterWheel()->getDeviceName() : "";
-        emit driverTimedout(camera);
-        QTimer::singleShot(5000, this, [ &, camera, fw]()
+        Q_EMIT driverTimedout(camera);
+        QTimer::singleShot(5000, this, [guard = QPointer<CameraProcess>(this), camera, fw]()
         {
-            state()->setDeviceRestartCounter(state()->deviceRestartCounter() + 1);
-            reconnectCameraDriver(camera, fw);
+            if (!guard)
+                return;
+            guard->state()->setDeviceRestartCounter(guard->state()->deviceRestartCounter() + 1);
+            guard->reconnectCameraDriver(camera, fw);
         });
         return;
     }
@@ -2136,7 +2189,7 @@ void CameraProcess::processCaptureTimeout()
         if (activeCamera() && activeJob())
         {
             setCamera(true);
-            emit newLog(i18n("Exposure timeout. Restarting exposure..."));
+            Q_EMIT newLog(i18n("Exposure timeout. Restarting exposure..."));
             activeCamera()->setEncodingFormat("FITS");
             auto rememberState = state()->getCaptureState();
             state()->setCaptureState(CAPTURE_IDLE);
@@ -2162,8 +2215,8 @@ void CameraProcess::processCaptureTimeout()
         {
             state()->setCaptureTimeoutCounter(0);
             state()->setDeviceRestartCounter(0);
-            emit newLog(i18n("Exposure timeout. Too many. Aborting..."));
-            emit stopCapture(CAPTURE_ABORTED);
+            Q_EMIT newLog(i18n("Exposure timeout. Too many. Aborting..."));
+            Q_EMIT stopCapture(CAPTURE_ABORTED);
             return;
         }
     }
@@ -2181,15 +2234,15 @@ void CameraProcess::processCaptureError(ISD::Camera::ErrorType type)
 
         activeJob()->setCaptureRetires(retries);
 
-        emit newLog(i18n("Capture failed. Check INDI Control Panel for details."));
+        Q_EMIT newLog(i18n("Capture failed. Check INDI Control Panel for details."));
 
         if (retries >= 3)
         {
-            emit stopCapture(CAPTURE_ABORTED);
+            Q_EMIT stopCapture(CAPTURE_ABORTED);
             return;
         }
 
-        emit newLog(i18n("Restarting capture attempt #%1", retries));
+        Q_EMIT newLog(i18n("Restarting capture attempt #%1", retries));
 
         state()->setNextSequenceID(1);
 
@@ -2198,7 +2251,7 @@ void CameraProcess::processCaptureError(ISD::Camera::ErrorType type)
     }
     else
     {
-        emit stopCapture(CAPTURE_ABORTED);
+        Q_EMIT stopCapture(CAPTURE_ABORTED);
     }
 }
 
@@ -2211,39 +2264,42 @@ bool CameraProcess::checkFlatCalibration(QSharedPointer<FITSData> imageData, dou
     double currentADU = imageData->getADU();
     bool outOfRange = false, saturated = false;
 
-    switch (imageData->bpp())
+    if (currentADU > 0) // WRE 2025-12-13: Frames with ADU 0 might have 8-bit encoding
     {
-        case 8:
-            if (activeJob()->getCoreProperty(SequenceJob::SJ_TargetADU).toDouble() > UINT8_MAX)
-                outOfRange = true;
-            else if (currentADU / UINT8_MAX > 0.95)
-                saturated = true;
-            break;
+        switch (imageData->bpp())
+        {
+            case 8:
+                if (activeJob()->getCoreProperty(SequenceJob::SJ_TargetADU).toDouble() > UINT8_MAX)
+                    outOfRange = true;
+                else if (currentADU / UINT8_MAX > 0.95)
+                    saturated = true;
+                break;
 
-        case 16:
-            if (activeJob()->getCoreProperty(SequenceJob::SJ_TargetADU).toDouble() > UINT16_MAX)
-                outOfRange = true;
-            else if (currentADU / UINT16_MAX > 0.95)
-                saturated = true;
-            break;
+            case 16:
+                if (activeJob()->getCoreProperty(SequenceJob::SJ_TargetADU).toDouble() > UINT16_MAX)
+                    outOfRange = true;
+                else if (currentADU / UINT16_MAX > 0.95)
+                    saturated = true;
+                break;
 
-        case 32:
-            if (activeJob()->getCoreProperty(SequenceJob::SJ_TargetADU).toDouble() > UINT32_MAX)
-                outOfRange = true;
-            else if (currentADU / UINT32_MAX > 0.95)
-                saturated = true;
-            break;
+            case 32:
+                if (activeJob()->getCoreProperty(SequenceJob::SJ_TargetADU).toDouble() > UINT32_MAX)
+                    outOfRange = true;
+                else if (currentADU / UINT32_MAX > 0.95)
+                    saturated = true;
+                break;
 
-        default:
-            break;
+            default:
+                break;
+        }
     }
 
     if (outOfRange)
     {
-        emit newLog(i18n("Flat calibration failed. Captured image is only %1-bit while requested ADU is %2.",
-                         QString::number(imageData->bpp())
-                         , QString::number(activeJob()->getCoreProperty(SequenceJob::SJ_TargetADU).toDouble(), 'f', 2)));
-        emit stopCapture(CAPTURE_ABORTED);
+        Q_EMIT newLog(i18n("Flat calibration failed. Captured image is only %1-bit while requested ADU is %2.",
+                           QString::number(imageData->bpp())
+                           , QString::number(activeJob()->getCoreProperty(SequenceJob::SJ_TargetADU).toDouble(), 'f', 2)));
+        Q_EMIT stopCapture(CAPTURE_ABORTED);
         return false;
     }
     else if (saturated)
@@ -2251,8 +2307,8 @@ bool CameraProcess::checkFlatCalibration(QSharedPointer<FITSData> imageData, dou
         double nextExposure = activeJob()->getCoreProperty(SequenceJob::SJ_Exposure).toDouble() * 0.1;
         nextExposure = qBound(exp_min, nextExposure, exp_max);
 
-        emit newLog(i18n("Current image is saturated (%1). Next exposure is %2 seconds.",
-                         QString::number(currentADU, 'f', 0), QString("%L1").arg(nextExposure, 0, 'f', 6)));
+        Q_EMIT newLog(i18n("Current image is saturated (%1). Next exposure is %2 seconds.",
+                           QString::number(currentADU, 'f', 0), QString("%L1").arg(nextExposure, 0, 'f', 6)));
 
         activeJob()->setCalibrationStage(SequenceJobState::CAL_CALIBRATION);
         activeJob()->setCoreProperty(SequenceJob::SJ_Exposure, nextExposure);
@@ -2264,15 +2320,15 @@ bool CameraProcess::checkFlatCalibration(QSharedPointer<FITSData> imageData, dou
         return false;
     }
 
-    double ADUDiff = fabs(currentADU - activeJob()->getCoreProperty(
-                              SequenceJob::SJ_TargetADU).toDouble());
+    double ADUDiff = std::abs(currentADU - activeJob()->getCoreProperty(
+                                  SequenceJob::SJ_TargetADU).toDouble());
 
     // If it is within tolerance range of target ADU
     if (ADUDiff <= state()->targetADUTolerance())
     {
         if (activeJob()->getCalibrationStage() == SequenceJobState::CAL_CALIBRATION)
         {
-            emit newLog(
+            Q_EMIT newLog(
                 i18n("Current ADU %1 within target ADU tolerance range.", QString::number(currentADU, 'f', 0)));
             activeCamera()->setUploadMode(activeJob()->getUploadMode());
             auto placeholderPath = PlaceholderPath();
@@ -2301,17 +2357,17 @@ bool CameraProcess::checkFlatCalibration(QSharedPointer<FITSData> imageData, dou
 
     if (nextExposure <= 0 || std::isnan(nextExposure))
     {
-        emit newLog(
+        Q_EMIT newLog(
             i18n("Unable to calculate optimal exposure settings, please capture the flats manually."));
-        emit stopCapture(CAPTURE_ABORTED);
+        Q_EMIT stopCapture(CAPTURE_ABORTED);
         return false;
     }
 
     // Limit to minimum and maximum values
     nextExposure = qBound(exp_min, nextExposure, exp_max);
 
-    emit newLog(i18n("Current ADU is %1 Next exposure is %2 seconds.", QString::number(currentADU, 'f', 0),
-                     QString("%L1").arg(nextExposure, 0, 'f', 6)));
+    Q_EMIT newLog(i18n("Current ADU is %1 Next exposure is %2 seconds.", QString::number(currentADU, 'f', 0),
+                       QString("%L1").arg(nextExposure, 0, 'f', 6)));
 
     activeJob()->setCalibrationStage(SequenceJobState::CAL_CALIBRATION);
     activeJob()->setCoreProperty(SequenceJob::SJ_Exposure, nextExposure);
@@ -2504,12 +2560,12 @@ void CameraProcess::updateFITSViewer(const QSharedPointer<FITSData> data, const 
                     auto tabs = getFITSViewer()->tabs();
                     if (tabIndex < tabs.size() && captureMode == FITS_NORMAL)
                     {
-                        emit newView(tabs[tabIndex]->getView());
+                        Q_EMIT newView(tabs[tabIndex]->getView());
                         tabs[tabIndex]->disconnect(this);
                         connect(tabs[tabIndex], &FITSTab::updated, this, [this]
                         {
                             auto tab = qobject_cast<FITSTab *>(sender());
-                            emit newView(tab->getView());
+                            Q_EMIT newView(tab->getView());
                         });
                     }
                 }
@@ -2611,7 +2667,7 @@ bool CameraProcess::loadSequenceQueue(const QString &fileURL,
     }
 
     for (auto j : state()->allJobs())
-        emit addJob(j);
+        Q_EMIT addJob(j);
 
     return true;
 }
@@ -2668,7 +2724,7 @@ bool CameraProcess::checkPausing(CaptureContinueAction continueAction)
 {
     if (state()->getCaptureState() == CAPTURE_PAUSE_PLANNED)
     {
-        emit newLog(i18n("Sequence paused."));
+        Q_EMIT newLog(i18n("Sequence paused."));
         state()->setCaptureState(CAPTURE_PAUSED);
         // disconnect camera device
         setCamera(false);
@@ -2732,7 +2788,7 @@ const QSharedPointer<SequenceJob> CameraProcess::findNextPendingJob()
     // Scheduler will never ignore job progress and doesn't use this path
     else if (state()->ignoreJobProgress())
     {
-        emit newLog(i18n("Warning: option \"Always Reset Sequence When Starting\" is enabled and resets the sequence counts."));
+        Q_EMIT newLog(i18n("Warning: option \"Always Reset Sequence When Starting\" is enabled and resets the sequence counts."));
         resetAllJobs();
     }
 
@@ -2744,7 +2800,7 @@ void CameraProcess::resetJobStatus(JOBStatus newStatus)
     if (activeJob() != nullptr)
     {
         activeJob()->resetStatus(newStatus);
-        emit updateJobTable(activeJob());
+        Q_EMIT updateJobTable(activeJob());
     }
 }
 
@@ -2757,13 +2813,13 @@ void CameraProcess::resetAllJobs()
     // clear existing job counts
     m_State->clearCapturedFramesMap();
     // update the entire job table
-    emit updateJobTable(nullptr);
+    Q_EMIT updateJobTable(nullptr);
 }
 
 void CameraProcess::updatedCaptureCompleted(int count)
 {
     activeJob()->setCompleted(count);
-    emit updateJobTable(activeJob());
+    Q_EMIT updateJobTable(activeJob());
 }
 
 void CameraProcess::updateVideoRecordStatus(bool enabled)
@@ -2961,7 +3017,7 @@ void CameraProcess::restartCamera(const QString &name)
     {
         KSMessageBox::Instance()->disconnect(this);
         stopCapturing(CAPTURE_ABORTED);
-        emit driverTimedout(name);
+        Q_EMIT driverTimedout(name);
     });
     connect(KSMessageBox::Instance(), &KSMessageBox::rejected, this, [this]()
     {
@@ -3116,7 +3172,7 @@ void CameraProcess::checkCaptureOperationsTimeout(const std::function<void()> &s
     // If capture operations timer exceeds timeout, then abort.
     if (m_CaptureOperationsTimer.elapsed() >= Options::captureOperationsTimeout() * 1000)
     {
-        emit newLog(i18n("Capture operations timed out after %1 seconds.", Options::captureOperationsTimeout()));
+        Q_EMIT newLog(i18n("Capture operations timed out after %1 seconds.", Options::captureOperationsTimeout()));
         stopCapturing(CAPTURE_ABORTED);
     }
     else

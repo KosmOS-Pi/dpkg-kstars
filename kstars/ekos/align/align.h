@@ -20,7 +20,9 @@
 #include <QTime>
 #include <QTimer>
 #include <QElapsedTimer>
+#include <QPointer>
 #include <KConfigDialog>
+#include "mountmodel.h"
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 #include <QtDBus/qtdbusglobal.h>
@@ -229,6 +231,7 @@ class Align : public QWidget, public Ui::Align
              * @return True if added successfully, false if duplicate or failed to add.
              */
         bool setDome(ISD::Dome *device);
+        bool setPAC(ISD::PAC *device);
 
         /**
          * @brief setDustCap Set the dustcap device for the align module.
@@ -346,6 +349,18 @@ class Align : public QWidget, public Ui::Align
             return m_MountModel;
         }
 
+        /**
+         * @brief Ensure the MountModel instance is created (without showing the dialog).
+         * This is used by EkosLive to allow remote access to mount model settings
+         * even when the dialog hasn't been opened locally.
+         */
+        void ensureMountModelCreated();
+
+        ISD::Mount *mount() const
+        {
+            return m_Mount;
+        }
+
         PolarAlignmentAssistant *polarAlignmentAssistant() const
         {
             return m_PolarAlignmentAssistant;
@@ -459,6 +474,34 @@ class Align : public QWidget, public Ui::Align
          */
         Q_SCRIPTABLE QList<double> getTargetCoords();
 
+        /**
+         * @brief getAlignErrorResult The pointing error of the last solve (solved vs target).
+         * @return {total, dRA, dDE, dAZ, dAL} in arcsec. Each value is the sentinel 1e6
+         *         before the first solve of the session.
+         */
+        Q_SCRIPTABLE QList<double> getAlignErrorResult();
+
+        /**
+         * @brief getAccuracyThreshold The configured alignment accuracy threshold.
+         * @return Accuracy threshold in arcsec (the alignAccuracyThreshold spin box value).
+         */
+        Q_SCRIPTABLE double getAccuracyThreshold();
+
+        /**
+         * @brief getSolverIterations Number of solve/slew passes performed in the active
+         *        slew_to_target convergence loop.
+         */
+        Q_SCRIPTABLE int getSolverIterations()
+        {
+            return solverIterations;
+        }
+
+        /**
+         * @brief getMaxSolverIterations Maximum number of solve/slew passes before the
+         *        convergence loop aborts (MAXIMUM_SOLVER_ITERATIONS).
+         */
+        Q_SCRIPTABLE int getMaxSolverIterations();
+
 
         /**
           * @brief Set the alignment target where the mount is expected to point at.
@@ -473,6 +516,11 @@ class Align : public QWidget, public Ui::Align
         void setTelescopeCoordinates(const SkyPoint &position)
         {
             m_TelescopeCoord = position;
+        }
+
+        const SkyPoint &telescopeCoordinates() const
+        {
+            return m_TelescopeCoord;
         }
 
         Q_SCRIPTABLE Q_NOREPLY void setTargetPositionAngle(double value);
@@ -557,7 +605,7 @@ class Align : public QWidget, public Ui::Align
             return opsAlign;
         }
 
-    private slots:
+    private Q_SLOTS:
         // Solver timeout
         void checkRemoteAlignmentTimeout();
         void setAlignTableResult(AlignResult result);
@@ -588,7 +636,16 @@ class Align : public QWidget, public Ui::Align
         // Capture Timeout
         void processCaptureTimeout();
 
-    protected slots:
+        /**
+         * @brief reconnectDriver Reconnect the camera driver after a timeout-driven restart.
+         * @param camera name of the camera.
+         */
+        void reconnectDriver(const QString &camera);
+
+        // Rotator Timeout
+        void checkRotatorTimeout();
+
+    protected Q_SLOTS:
         /**
              * @brief After a solver process is completed successfully, sync, slew to target, or do nothing as set by the user.
              */
@@ -601,10 +658,10 @@ class Align : public QWidget, public Ui::Align
 
         void processPAHStage(int stage);
 
-    private slots:
+    private Q_SLOTS:
         void onDustCapStatusChanged(ISD::DustCap::Status status); // New slot for dustcap status changes
 
-    signals:
+    Q_SIGNALS:
         void newLog(const QString &text);
         void newStatus(Ekos::AlignState state);
         void newPAAStage(int stage);
@@ -617,6 +674,9 @@ class Align : public QWidget, public Ui::Align
         // Send new solver results
         void newSolverResults(double orientation, double ra, double dec, double pixscale);
 
+        // Command the rotator to move to a target position angle (from checkIfRotationRequired)
+        void newRotatorCommand(double targetPA);
+
         // Train changed
         void trainChanged();
 
@@ -628,6 +688,15 @@ class Align : public QWidget, public Ui::Align
 
         // Astrometry index files progress
         void newDownloadProgress(QString info);
+
+        // Mount model progress update
+        void mountModelProgressUpdated(const QVariantMap &settings);
+
+        /**
+         * @brief driverTimedout Signal emitted when camera driver times out and needs restart.
+         * @param deviceName name of the device that timed out.
+         */
+        void driverTimedout(const QString &deviceName);
 
     private:
 
@@ -776,6 +845,16 @@ class Align : public QWidget, public Ui::Align
         // Target Pierside of solver Load&Slew image to be used
         ISD::Mount::PierSide m_TargetPierside = ISD::Mount::PIER_UNKNOWN;
         double currentRotatorPA { -1 };
+        /// True if currentRotatorPA is still valid (mount hasn't moved since last solve)
+        bool m_PreviousPAValid { false };
+        /// Pier side at the time PA was last validated (for meridian flip detection)
+        ISD::Mount::PierSide m_PAValidPierSide { ISD::Mount::PIER_UNKNOWN };
+        /// Previous PA error before the last rotation command (to detect wrong direction)
+        double m_PreviousPAError { -1 };
+        /// Whether a software parity-correction retry has already been attempted this alignment
+        /// (limits to one retry, gates persisting the correction, and gates the flip-tolerance
+        /// heuristic in checkIfRotationRequired() from swallowing an in-flight retry).
+        bool m_RotatorParityRetried { false };
         /// Solver iterations count
         uint8_t solverIterations { 0 };
         /// Was solving with scale off used?
@@ -836,6 +915,11 @@ class Align : public QWidget, public Ui::Align
         // Only wait this many milliseconds for slew to start.
         // Otherwise assume it has begun.
         static constexpr int MAX_WAIT_FOR_SLEW_START_MSEC = 10000;
+        // Mount's reported RA/DE (raw property values) right before the last Slew() was
+        // commanded. Lets the ALIGN_SLEWING/IPS_OK handler recognize a fresh completion even
+        // when no IPS_BUSY was ever observed for that slew.
+        double m_PreSlewRA { 0 };
+        double m_PreSlewDE { 0 };
 
         // Online and Offline parsers
         AstrometryParser* parser { nullptr };
@@ -866,6 +950,7 @@ class Align : public QWidget, public Ui::Align
         /// Issue counters
         uint8_t m_CaptureTimeoutCounter { 0 };
         uint8_t m_CaptureErrorCounter { 0 };
+        uint8_t m_DeviceRestartCounter { 0 };
         uint8_t m_SlewErrorCounter { 0 };
         bool m_resetCaptureTimeoutCounter = false;
 
@@ -887,6 +972,7 @@ class Align : public QWidget, public Ui::Align
         QTimer m_RemoteAlignTimer;
         QElapsedTimer m_RemoteElapsedTimer;
         QTimer m_DebounceTimer;
+        QElapsedTimer m_RotatorTimer;
 
         // Align Frame
         QSharedPointer<AlignView> m_AlignView;
@@ -903,6 +989,8 @@ class Align : public QWidget, public Ui::Align
 
         // move rotator
         bool RotatorGOTO { false };
+        // True when rotation was initiated before solve (rotate-first optimization)
+        bool m_RotateBeforeSolve { false };
 
         // Align slew
         bool targetAccuracyNotMet { false };
@@ -942,9 +1030,7 @@ class Align : public QWidget, public Ui::Align
         static constexpr uint16_t DELAY_THRESHOLD_NOTIFY { 3000 };
 
         // Mount Model
-        // N.B. We do not need to use "smart pointer" here as the object memory
-        // is taken care of by the Qt framework.
-        MountModel *m_MountModel {nullptr};
+        QPointer<MountModel> m_MountModel;
         PolarAlignmentAssistant *m_PolarAlignmentAssistant {nullptr};
         ManualRotator *m_ManualRotator {nullptr};
 

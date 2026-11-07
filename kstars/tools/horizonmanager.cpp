@@ -17,6 +17,7 @@
 #include "skycomponents/skymapcomposite.h"
 
 #include <QFileDialog>
+#include <QRegularExpression>
 #include <QStandardItemModel>
 
 #include <kstars_debug.h>
@@ -370,7 +371,9 @@ void HorizonManager::slotClosed()
 {
     setSelectPoints(false);
     terminateLivePreview();
-    SkyMap::Instance()->forceUpdate();
+    // On quit, the dialog may be closed after the sky map has already been deleted
+    if (SkyMap::Instance())
+        SkyMap::Instance()->forceUpdate();
 }
 
 void HorizonManager::slotSaveChanges()
@@ -553,7 +556,7 @@ void HorizonManager::exportHorizon()
     if (filename.isEmpty())
         return;
     QFile file(filename);
-    file.open(QIODevice::WriteOnly | QIODevice::Text);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) return;
     QTextStream out(&file);
     out << "# KStars Artificial Horizon export (Alt Az)\n";
     out << "#\n";
@@ -593,15 +596,15 @@ void HorizonManager::importHorizon()
             if (line.startsWith(CEILING_KEYWORD))
             {
                 isCeiling = true;
-                name = line.mid(strlen(CEILING_KEYWORD));
+                name = line.mid(strlen(CEILING_KEYWORD)).trimmed();
             }
             else if (line.startsWith(HORIZON_KEYWORD))
             {
-                name = line.mid(strlen(HORIZON_KEYWORD));
+                name = line.mid(strlen(HORIZON_KEYWORD)).trimmed();
             }
             else
             {
-                const QStringList columns = line.split(" ");
+                const QStringList columns = line.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
                 if (columns.size() != 2 || columns[0].isEmpty() || columns[1].isEmpty()) continue;
                 SkyPoint pt;
                 pt.setAz(dms::fromString(columns[0], true));

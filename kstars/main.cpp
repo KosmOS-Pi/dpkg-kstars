@@ -23,6 +23,7 @@
 
 #if !defined(KSTARS_LITE)
 #include <KAboutData>
+#include <KDBusService>
 #endif
 
 #include "config-kstars.h"
@@ -42,6 +43,7 @@
 
 #if defined(Q_OS_MACOS)
 #include <ksnotification.h>
+#include <QMessageBox>
 #endif
 
 #include <QApplication>
@@ -105,6 +107,18 @@ int main(int argc, char *argv[])
 #endif
 
 #ifdef Q_OS_MACOS
+    // Start the bundled D-Bus session bus before anything (KDBusService in particular) connects to it,
+    // otherwise KStars exits on first launch or waits forever for a bus that never answers.
+    QString dbusLogPath;
+    if (!KSUtils::setupMacDBus(&dbusLogPath))
+    {
+        QMessageBox::critical(nullptr, i18n("KStars"),
+                              i18n("KStars could not start its D-Bus session bus and cannot run without it.\n\n"
+             "Details may be found in %1. You can also check the service status with:\n"
+             "launchctl print gui/$(id -u)/org.freedesktop.dbus-kstars", dbusLogPath));
+        return 1;
+    }
+
     //Note, this function will return true on OS X if the data directories are good to go.  If not, quit with error code 1!
     if (!KSUtils::setupMacKStarsIfNeeded())
     {
@@ -159,14 +173,15 @@ int main(int argc, char *argv[])
                         i18n("FITSViewer & Ekos Improvements. KStars OSX Port"),
                         "rlancaste@gmail.com");
     aboutData.addAuthor(i18n("Eric Dejouhanet"), QString(), "eric.dejouhanet@gmail.com",
-                        i18n("Ekos Scheduler Improvements"));
+                        i18n("CI/CD pipeline & Ekos Scheduler Improvements"));
     aboutData.addAuthor(i18n("Wolfgang Reissenberger"), QString(),
                         "sterne-jaeger@t-online.de",
                         i18n("Ekos Scheduler & Observatory Improvements"));
     aboutData.addAuthor(i18n("Hy Murveit"), QString(), "murveit@gmail.com",
-                        i18n("FITS, Focus, Guide Improvements"));
+                        i18n("Analyze module. FITS, Focus, Guide, and Scheduler Improvements"));
     aboutData.addAuthor(i18n("John Evans"), QString(), "john.e.evans.email@gmail.com",
-                        i18n("Focus algorithms"));
+                        i18n("Focus algorithms & Livestacking"));
+    aboutData.addCredit(i18n("Tony Schriber"), i18n("Rotator Control"));
 
     // Inactive developers
     aboutData.addAuthor(i18n("Csaba Kertesz"), QString(), "csaba.kertesz@gmail.com", "");
@@ -195,13 +210,14 @@ int main(int argc, char *argv[])
     aboutData.addAuthor(i18n("Rishab Arora"), QString(), "ra.rishab@gmail.com");
 
     // Contributors
+    aboutData.addCredit(i18n("Andreas Ruthner"), i18n("Numerous fixes in Guiding, Streaming, and Scheduler."));
+    aboutData.addCredit(i18n("Christian Kemper"), i18n("Mount Model wizard improvements. Cities database refactor."));
+    aboutData.addCredit(i18n("Thomas Nemer"), i18n("Ekos MCP server and AI skills."));
     aboutData.addCredit(
         i18n("Valery Kharitonov"),
         i18n("Converted labels containing technical terms to links to documentation"));
     aboutData.addCredit(i18n("Ana-Maria Constantin"),
                         i18n("Technical documentation on Astronomy and KStars"));
-    aboutData.addCredit(i18n("Andrew Stepanenko"),
-                        i18n("Guiding code based on lin_guider"));
     aboutData.addCredit(i18n("Nuno Pinheiro"), i18n("Artwork"));
     aboutData.addCredit(
         i18n("Utkarsh Simha"),
@@ -216,8 +232,9 @@ int main(int argc, char *argv[])
     aboutData.addCredit(i18n("Jamie Smith"), i18n("KStars OSX Port."));
     aboutData.addCredit(i18n("Patrick Molenaar"), i18n("Bahtinov Focus Assistant."));
     aboutData.addCredit(i18n("Philipp Auersperg-Castell"), i18n("Supernovae daily updates"));
-    aboutData.addCredit(i18n("Tony Schriber"), i18n("Rotator Dialog improvements"));
     aboutData.addCredit(i18n("Joseph McGee"), i18n("Sub-exposure calculator based on Dr Robin Glover's work"));
+    aboutData.addCredit(i18n("Project Nayuki"), i18n("QR Code generator library (MIT)"), QString(),
+                        "https://www.nayuki.io/page/qr-code-generator-library");
 
     KAboutData::setApplicationData(aboutData);
     QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("kstars")));
@@ -412,6 +429,56 @@ int main(int argc, char *argv[])
     QDir(KSPaths::writableLocation(QStandardPaths::TempLocation)).mkpath(qAppName());
 
 #ifndef KSTARS_LITE
+    // KDBusService derives the well-known D-Bus name (org.kde.kstars) from the
+    // organization domain and application name. Set the domain explicitly so it
+    // matches the name the desktop file advertises and that scripts already use.
+    QCoreApplication::setOrganizationDomain(QStringLiteral("kde.org"));
+
+    // Single-instance support: when KStars is launched again (e.g. "Open With" from
+    // a file manager), the already-running instance receives the request and opens the
+    // file(s), while this duplicate instance exits.
+    KDBusService dbusService(KDBusService::Unique);
+    if (!dbusService.isRegistered())
+        return 0;
+
+    // Opens the given FITS/image files and raises the main window.
+    const auto openRequestedFiles = [](const QList<QUrl> &fileUrls)
+    {
+        KStars *ks = KStars::Instance();
+        if (ks == nullptr)
+            return;
+
+        for (const QUrl &url : fileUrls)
+            ks->openFITS(url);
+
+        ks->show();
+        ks->raise();
+        ks->activateWindow();
+    };
+
+    QObject::connect(&dbusService, &KDBusService::activateRequested, &app,
+                     [openRequestedFiles](const QStringList & arguments, const QString & workingDirectory)
+    {
+        Q_UNUSED(workingDirectory);
+
+        QList<QUrl> fileUrls;
+        // arguments[0] is the executable name; the rest are the files/URLs to open.
+        for (int i = 1; i < arguments.size(); ++i)
+        {
+            const QString &argument = arguments.at(i);
+            if (argument.startsWith(QLatin1Char('-')))
+                continue;
+            fileUrls.append(QUrl::fromUserInput(argument, QDir::currentPath()));
+        }
+        openRequestedFiles(fileUrls);
+    });
+
+    QObject::connect(&dbusService, &KDBusService::openRequested, &app,
+                     [openRequestedFiles](const QList<QUrl> &uris)
+    {
+        openRequestedFiles(uris);
+    });
+
     KStars::createInstance(true, !parser.isSet("paused"), datestring);
 
     // no session.. just start up normally
@@ -420,7 +487,7 @@ int main(int argc, char *argv[])
     // take arguments
     if (!urls.isEmpty())
     {
-        foreach (const QString &url, urls)
+        for (auto url : urls)
         {
             const QUrl u = QUrl::fromUserInput(url, QDir::currentPath());
 

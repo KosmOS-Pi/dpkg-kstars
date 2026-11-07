@@ -5,6 +5,7 @@
 */
 
 #include "opticaltrainmanager.h"
+#include "opticaltraindbusinterface.h"
 #include <kstars_debug.h>
 
 #include "ksnotification.h"
@@ -13,14 +14,18 @@
 #include "kstars.h"
 #include "indi/indilistener.h"
 #include "indi/indipropertyexporter.h"
+#include "indi/indicommon.h"
 #include "ekos/auxiliary/profilesettings.h"
+#include "ekos/auxiliary/devicecleanupdialog.h"
 #include "oal/equipmentwriter.h"
+#include "profileinfo.h"
 
 #include <QTimer>
 #include <QSqlTableModel>
 #include <QSqlDatabase>
 #include <QSqlRecord>
 #include <QJsonDocument>
+#include <QSet>
 
 #include <basedevice.h>
 
@@ -64,8 +69,10 @@ OpticalTrainManager::OpticalTrainManager() : QDialog(KStars::Instance())
 
     connect(this, &QDialog::finished, this, [this]()
     {
-        emit configurationRequested(false);
+        Q_EMIT configurationRequested(false);
     });
+
+    connect(this, &OpticalTrainManager::updated, this, &OpticalTrainManager::refreshCleanupButtonState);
 
     // Mount Combo
     connect(mountComboBox, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this,
@@ -155,8 +162,6 @@ OpticalTrainManager::OpticalTrainManager() : QDialog(KStars::Instance())
         }
     });
 
-    connect(resetB, &QPushButton::clicked, this, &OpticalTrainManager::reset);
-
     connect(opticalElementsB, &QPushButton::clicked, this, [this]()
     {
         QScopedPointer<EquipmentWriter> writer(new EquipmentWriter());
@@ -164,6 +169,8 @@ OpticalTrainManager::OpticalTrainManager() : QDialog(KStars::Instance())
         writer->exec();
         refreshOpticalElements();
     });
+
+    connect(cleanupB, &QPushButton::clicked, this, &OpticalTrainManager::openCleanupDialog);
 
     connect(trainNamesList, &QListWidget::itemClicked, this, [this](QListWidgetItem * item)
     {
@@ -221,7 +228,7 @@ void OpticalTrainManager::initModel()
         trainNamesList->clear();
         trainNamesList->addItems(m_TrainNames);
         trainNamesList->setEditTriggers(QAbstractItemView::AllEditTriggers);
-        emit updated();
+        Q_EMIT updated();
     });
 }
 
@@ -231,7 +238,7 @@ void OpticalTrainManager::syncDevices()
     if (m_Profile)
     {
         refreshModel();
-        emit updated();
+        Q_EMIT updated();
     }
 }
 
@@ -240,13 +247,46 @@ void OpticalTrainManager::syncDevices()
 ////////////////////////////////////////////////////////////////////////////
 void OpticalTrainManager::refreshModel()
 {
+    // Capture the currently selected train name BEFORE calling GetOpticalTrains(), because
+    // that call overwrites m_OpticalTrains in-place, which immediately invalidates
+    // m_CurrentOpticalTrain (a raw pointer into the old list).  Reading through the pointer
+    // after the overwrite is undefined behaviour and causes a crash.
+    QString selectedName;
+    if (trainNamesList->currentItem() != nullptr)
+        selectedName = trainNamesList->currentItem()->text();
+    else if (m_CurrentOpticalTrain != nullptr)
+        selectedName = (*m_CurrentOpticalTrain)["name"].toString();
+
     KStars::Instance()->data()->userdb()->GetOpticalTrains(m_Profile->id, m_OpticalTrains);
+
+    // m_OpticalTrains has been replaced; m_CurrentOpticalTrain is now dangling.
+    // Null it out so no other code path can accidentally use it before selectOpticalTrain()
+    // re-establishes a valid pointer into the new list.
+    m_CurrentOpticalTrain = nullptr;
+
     m_TrainNames.clear();
     for (auto &oneTrain : m_OpticalTrains)
         m_TrainNames << oneTrain["name"].toString();
 
     trainNamesList->clear();
     trainNamesList->addItems(m_TrainNames);
+
+    // Restore the previous selection so that currentItem() is never null after a refresh.
+    // A null currentItem causes updateOpticalTrainValue() to silently discard any combobox
+    // changes the user makes in the editor, meaning device re-selections are lost across
+    // sessions even though they appear to work within the current one.
+    if (!selectedName.isEmpty())
+    {
+        const auto matches = trainNamesList->findItems(selectedName, Qt::MatchExactly);
+        if (!matches.isEmpty())
+        {
+            trainNamesList->setCurrentItem(matches.first());
+            return;
+        }
+    }
+    // Fall back to the first train when no previous selection can be restored.
+    if (trainNamesList->count() > 0)
+        trainNamesList->setCurrentRow(0);
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -444,15 +484,19 @@ void OpticalTrainManager::checkOpticalTrains()
                 ProfileSettings::Instance()->setOneSetting(ProfileSettings::GuideOpticalTrain, primaryTrainID);
         }
 
-        emit updated();
+        // Register DBus objects for the newly generated trains.
+        syncDBusInterfaces();
+        Q_EMIT updated();
         show();
         raise();
-        emit configurationRequested(true);
+        Q_EMIT configurationRequested(true);
     }
     else
     {
+        // Register / update DBus objects for the existing trains on every profile load.
+        syncDBusInterfaces();
         m_CheckMissingDevicesTimer.start();
-        emit updated();
+        Q_EMIT updated();
     }
 }
 ////////////////////////////////////////////////////////////////////////////
@@ -539,7 +583,7 @@ bool OpticalTrainManager::setOpticalTrainValue(const QString &name, const QStrin
             oneTrain[field] = value;
             KStarsData::Instance()->userdb()->UpdateOpticalTrain(oneTrain, oneTrain["id"].toInt());
             syncActiveDevices();
-            emit updated();
+            Q_EMIT updated();
             return true;
         }
     }
@@ -723,6 +767,8 @@ bool OpticalTrainManager::syncDelegatesToDevices()
     for (auto &oneWidget : findChildren<QComboBox * >())
         oneWidget->blockSignals(false);
 
+    refreshCleanupButtonState();
+
     return changed;
 }
 
@@ -806,6 +852,7 @@ QString OpticalTrainManager::findTrainContainingDevice(const QString &name, Role
             case Dome:
             case Weather:
             case GPS:
+            case PAC:
                 // for those not part of an image train: do nothing
                 break;
         }
@@ -871,7 +918,7 @@ void OpticalTrainManager::openEditor(const QString &name)
     QList<QListWidgetItem*> matches = trainNamesList->findItems(name, Qt::MatchExactly);
     if (matches.count() > 0)
         trainNamesList->setCurrentItem(matches.first());
-    emit configurationRequested(true);
+    Q_EMIT configurationRequested(true);
     show();
 }
 
@@ -936,6 +983,21 @@ bool OpticalTrainManager::getGenericDevice(const QString &train, Role role, QSha
                     }
                     else
                         return false;
+                }
+                case PAC:
+                {
+#if KSTARS_HAS_INDI_PAC_INTERFACE
+                    auto devices = INDIListener::devicesByInterface(INDI::BaseDevice::PAC_INTERFACE);
+                    if (!devices.empty())
+                    {
+                        generic = devices[0];
+                        return true;
+                    }
+                    else
+                        return false;
+#else
+                    return false;
+#endif
                 }
                 default:
                     break;
@@ -1145,11 +1207,11 @@ ISD::AdaptiveOptics *OpticalTrainManager::getAdaptiveOptics(const QString &name)
 ////////////////////////////////////////////////////////////////////////////
 ///
 ////////////////////////////////////////////////////////////////////////////
-const QVariantMap OpticalTrainManager::getOpticalTrain(uint8_t id) const
+const QVariantMap OpticalTrainManager::getOpticalTrain(uint32_t id) const
 {
     for (auto &oneTrain : m_OpticalTrains)
     {
-        if (oneTrain["id"].toInt() == id)
+        if (oneTrain["id"].toUInt() == id)
             return oneTrain;
     }
 
@@ -1159,11 +1221,11 @@ const QVariantMap OpticalTrainManager::getOpticalTrain(uint8_t id) const
 ////////////////////////////////////////////////////////////////////////////
 ///
 ////////////////////////////////////////////////////////////////////////////
-bool OpticalTrainManager::exists(uint8_t id) const
+bool OpticalTrainManager::exists(uint32_t id) const
 {
     for (auto &oneTrain : m_OpticalTrains)
     {
-        if (oneTrain["id"].toInt() == id)
+        if (oneTrain["id"].toUInt() == id)
             return true;
     }
 
@@ -1190,7 +1252,8 @@ const QVariantMap OpticalTrainManager::getOpticalTrain(const QString &name) cons
 void OpticalTrainManager::refreshTrains()
 {
     refreshModel();
-    emit updated();
+    syncDBusInterfaces();
+    Q_EMIT updated();
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -1253,9 +1316,34 @@ void OpticalTrainManager::checkMissingDevices()
                                        devices.join(", ")),
                                   KSNotification::General, KSNotification::Warn);
         }
+
+        // Auto-select the first train that has a missing device so that currentItem() in the
+        // list widget is always non-null when the editor opens. Without this, the user can
+        // change combobox values while no train is selected and updateOpticalTrainValue() will
+        // silently discard the changes (the nullptr guard prevents any DB write), causing the
+        // same missing-device warning to reappear on every subsequent profile start.
+        for (auto &oneTrain : m_OpticalTrains)
+        {
+            if (devices.contains(oneTrain["mount"].toString())       ||
+                    devices.contains(oneTrain["camera"].toString())      ||
+                    devices.contains(oneTrain["focuser"].toString())     ||
+                    devices.contains(oneTrain["filterwheel"].toString()) ||
+                    devices.contains(oneTrain["guider"].toString())      ||
+                    devices.contains(oneTrain["dustcap"].toString())     ||
+                    devices.contains(oneTrain["lightbox"].toString()))
+            {
+                const QString trainName = oneTrain["name"].toString();
+                selectOpticalTrain(trainName);
+                const auto matches = trainNamesList->findItems(trainName, Qt::MatchExactly);
+                if (!matches.isEmpty())
+                    trainNamesList->setCurrentItem(matches.first());
+                break;
+            }
+        }
+
         show();
         raise();
-        emit configurationRequested(true);
+        Q_EMIT configurationRequested(true);
     }
     // No missing devices? Time to export to DB
     else
@@ -1301,6 +1389,102 @@ QStringList OpticalTrainManager::getMissingDevices() const
     }
 
     return missing;
+}
+
+////////////////////////////////////////////////////////////////////////////
+/// Collect stored device references, in the current profile's optical trains,
+/// that match no currently-connected device. Whether a match not being connected
+/// right now means "temporarily unavailable" or "gone for good" can't be
+/// determined from stored data alone, so that judgment call is left to the user.
+////////////////////////////////////////////////////////////////////////////
+QList<OpticalTrainManager::UnusedDevice> OpticalTrainManager::getUnusedDevices() const
+{
+    QList<UnusedDevice> result;
+
+    struct RoleField
+    {
+        QString field;
+        QString label;
+        const QStringList *liveNames;
+    };
+
+    const QList<RoleField> roleFields =
+    {
+        {"mount", i18n("Mount"), &m_MountNames},
+        {"camera", i18n("Camera"), &m_CameraNames},
+        {"focuser", i18n("Focuser"), &m_FocuserNames},
+        {"filterwheel", i18n("Filter wheel"), &m_FilterWheelNames},
+        {"rotator", i18n("Rotator"), &m_RotatorNames},
+        {"dustcap", i18n("Dust cap"), &m_DustCapNames},
+        {"lightbox", i18n("Light box"), &m_LightBoxNames},
+        {"guider", i18n("Guider"), &m_GuiderNames},
+    };
+
+    for (auto &train : m_OpticalTrains)
+    {
+        const QString trainName = train["name"].toString();
+
+        for (auto &role : roleFields)
+        {
+            const QString value = train[role.field].toString();
+            if (value.isEmpty() || value == "--")
+                continue;
+
+            if (role.liveNames->contains(value))
+                continue;
+
+            UnusedDevice device;
+            device.displayName = value;
+            device.subtitle = i18n("%1 - %2", trainName, role.label);
+            device.trainName = trainName;
+            device.fieldName = role.field;
+            result << device;
+        }
+    }
+
+    return result;
+}
+
+////////////////////////////////////////////////////////////////////////////
+///
+////////////////////////////////////////////////////////////////////////////
+bool OpticalTrainManager::removeUnusedDevice(const UnusedDevice &device)
+{
+    return setOpticalTrainValue(device.trainName, device.fieldName, "--");
+}
+
+////////////////////////////////////////////////////////////////////////////
+///
+////////////////////////////////////////////////////////////////////////////
+int OpticalTrainManager::cleanupUnusedDevices()
+{
+    int count = 0;
+    for (const auto &device : getUnusedDevices())
+    {
+        if (removeUnusedDevice(device))
+            count++;
+    }
+
+    refreshCleanupButtonState();
+    return count;
+}
+
+////////////////////////////////////////////////////////////////////////////
+///
+////////////////////////////////////////////////////////////////////////////
+void OpticalTrainManager::refreshCleanupButtonState()
+{
+    cleanupB->setEnabled(!getUnusedDevices().isEmpty());
+}
+
+////////////////////////////////////////////////////////////////////////////
+///
+////////////////////////////////////////////////////////////////////////////
+void OpticalTrainManager::openCleanupDialog()
+{
+    QScopedPointer<DeviceCleanupDialog> dialog(new DeviceCleanupDialog(this));
+    dialog->exec();
+    refreshCleanupButtonState();
 }
 
 ////////////////////////////////////////////////////////////////////////////
@@ -1403,7 +1587,7 @@ void OpticalTrainManager::exportTrainINDIProperties()
 ////////////////////////////////////////////////////////////////////////////
 /// Import Train INDI properties
 ////////////////////////////////////////////////////////////////////////////
-bool OpticalTrainManager::importTrainINDIProperties(QJsonArray & devices, uint32_t trainID)
+bool OpticalTrainManager::importTrainINDIProperties(QJsonArray &devices, uint32_t trainID)
 {
     uint32_t targetTrainID = trainID;
     if (targetTrainID == 0)
@@ -1413,4 +1597,51 @@ bool OpticalTrainManager::importTrainINDIProperties(QJsonArray & devices, uint32
 
     return KStarsData::Instance()->userdb()->GetOpticalTrainDevices(targetTrainID, devices);
 }
+
+////////////////////////////////////////////////////////////////////////////
+/// Sync per-train DBus interface objects with the current train list.
+////////////////////////////////////////////////////////////////////////////
+void OpticalTrainManager::syncDBusInterfaces()
+{
+    // Collect the set of database IDs that currently exist.
+    QSet<int> currentIDs;
+    for (const auto &oneTrain : m_OpticalTrains)
+        currentIDs.insert(oneTrain["id"].toInt());
+
+    // Remove DBus objects for trains that no longer exist.
+    for (auto it = m_DBusInterfaces.begin(); it != m_DBusInterfaces.end(); )
+    {
+        if (!currentIDs.contains(it.key()))
+        {
+            delete it.value();
+            it = m_DBusInterfaces.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    // Create DBus objects for newly added trains; notify existing ones of the update.
+    for (const auto &oneTrain : m_OpticalTrains)
+    {
+        int trainID = oneTrain["id"].toInt();
+        if (!m_DBusInterfaces.contains(trainID))
+            m_DBusInterfaces[trainID] = new OpticalTrainDBusInterface(trainID, this);
+        else
+            m_DBusInterfaces[trainID]->notifyUpdated();
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////
+/// Return the DBus object paths for all registered optical trains.
+////////////////////////////////////////////////////////////////////////////
+QStringList OpticalTrainManager::getOpticalTrainObjectPaths() const
+{
+    QStringList paths;
+    for (auto *iface : m_DBusInterfaces)
+        paths << iface->dbusObjectPath();
+    return paths;
+}
+
 }

@@ -67,7 +67,7 @@ void Camera::setBLOBManager(const char *device, INDI::Property prop)
         return;
 
     if (getDeviceName() == device)
-        emit newBLOBManager(prop);
+        Q_EMIT newBLOBManager(prop);
 }
 
 void Camera::registerProperty(INDI::Property prop)
@@ -126,7 +126,7 @@ void Camera::registerProperty(INDI::Property prop)
         HasCooler = true;
         CanCool   = (nvp.getPermission() != IP_RO);
         if (nvp)
-            emit newTemperatureValue(nvp[0].getValue());
+            Q_EMIT newTemperatureValue(nvp[0].getValue());
     }
     else if (prop.isNameMatch("CCD_COOLER"))
     {
@@ -256,7 +256,10 @@ void Camera::registerProperty(INDI::Property prop)
     else if (prop.isNameMatch("CCD_WEBSOCKET_SETTINGS"))
     {
         auto nvp = INDI::PropertyNumber(prop);
-        m_Media->setURL(QUrl(QString("ws://%1:%2").arg(m_Parent->getClientManager()->getHost()).arg(nvp[0].getValue())));
+        auto clientManager = m_Parent->getClientManager();
+        if (clientManager == nullptr)
+            return;
+        m_Media->setURL(QUrl(QString("ws://%1:%2").arg(clientManager->getHost()).arg(nvp[0].getValue())));
         m_Media->connectServer();
     }
     else if (prop.isNameMatch("CCD1"))
@@ -320,32 +323,32 @@ void Camera::processNumber(INDI::Property prop)
     {
         auto np = nvp.findWidgetByName("CCD_EXPOSURE_VALUE");
         if (np)
-            emit newExposureValue(primaryChip.get(), np->getValue(), nvp.getState());
+            Q_EMIT newExposureValue(primaryChip.get(), np->getValue(), nvp.getState());
         if (nvp.getState() == IPS_ALERT)
-            emit error(ERROR_CAPTURE);
+            Q_EMIT error(ERROR_CAPTURE);
     }
     else if (prop.isNameMatch("CCD_TEMPERATURE"))
     {
         HasCooler   = true;
         auto np = nvp.findWidgetByName("CCD_TEMPERATURE_VALUE");
         if (np)
-            emit newTemperatureValue(np->getValue());
+            Q_EMIT newTemperatureValue(np->getValue());
     }
     else if (prop.isNameMatch("GUIDER_EXPOSURE"))
     {
         auto np = nvp.findWidgetByName("GUIDER_EXPOSURE_VALUE");
         if (np)
-            emit newExposureValue(guideChip.get(), np->getValue(), nvp.getState());
+            Q_EMIT newExposureValue(guideChip.get(), np->getValue(), nvp.getState());
     }
     else if (prop.isNameMatch("FPS"))
     {
-        emit newFPS(nvp[0].getValue(), nvp[1].getValue());
+        Q_EMIT newFPS(nvp[0].getValue(), nvp[1].getValue());
     }
     else if (prop.isNameMatch("CCD_RAPID_GUIDE_DATA"))
     {
         if (nvp.getState() == IPS_ALERT)
         {
-            emit newGuideStarData(primaryChip.get(), -1, -1, -1);
+            Q_EMIT newGuideStarData(primaryChip.get(), -1, -1, -1);
         }
         else
         {
@@ -362,14 +365,14 @@ void Camera::processNumber(INDI::Property prop)
                 fit = np->getValue();
 
             if (dx >= 0 && dy >= 0 && fit >= 0)
-                emit newGuideStarData(primaryChip.get(), dx, dy, fit);
+                Q_EMIT newGuideStarData(primaryChip.get(), dx, dy, fit);
         }
     }
     else if (prop.isNameMatch("GUIDER_RAPID_GUIDE_DATA"))
     {
         if (nvp.getState() == IPS_ALERT)
         {
-            emit newGuideStarData(guideChip.get(), -1, -1, -1);
+            Q_EMIT newGuideStarData(guideChip.get(), -1, -1, -1);
         }
         else
         {
@@ -385,7 +388,7 @@ void Camera::processNumber(INDI::Property prop)
                 fit = np->getValue();
 
             if (dx >= 0 && dy >= 0 && fit >= 0)
-                emit newGuideStarData(guideChip.get(), dx, dy, fit);
+                Q_EMIT newGuideStarData(guideChip.get(), dx, dy, fit);
         }
     }
 }
@@ -398,7 +401,7 @@ void Camera::processSwitch(INDI::Property prop)
     {
         // Can turn cooling on/off
         HasCoolerControl = true;
-        emit coolerToggled(svp[0].getState() == ISS_ON);
+        Q_EMIT coolerToggled(svp[0].getState() == ISS_ON);
     }
     else if (QString(svp.getName()).endsWith("VIDEO_STREAM"))
     {
@@ -415,8 +418,16 @@ void Camera::processSwitch(INDI::Property prop)
 
             if (nvp)
             {
-                w = nvp[0].getValue();
-                h = nvp[1].getValue();
+                // CCD_STREAM_FRAME has four elements: X, Y, WIDTH, HEIGHT.
+                // Access by name so the order of elements in the property vector
+                // doesn't matter and we don't accidentally read X/Y as dimensions.
+                auto warg = nvp.findWidgetByName("WIDTH");
+                auto harg = nvp.findWidgetByName("HEIGHT");
+                if (warg && harg)
+                {
+                    w = warg->getValue();
+                    h = harg->getValue();
+                }
             }
 
             if (w && h)
@@ -440,11 +451,24 @@ void Camera::processSwitch(INDI::Property prop)
                 }
             }
 
-            emit updateVideoWindow(streamW, streamH, svp[0].getState() == ISS_ON);
+            // Only show/update the video window if we are NOT in guide streaming mode.
+            // Guide streaming routes frames through the guide pipeline, not StreamWG.
+            if (primaryChip->getCaptureMode() != FITS_GUIDE)
+                Q_EMIT updateVideoWindow(streamW, streamH, svp[0].getState() == ISS_ON);
         }
 
         m_isStreamEnabled = (svp[0].getState() == ISS_ON);
-        emit videoStreamToggled(m_isStreamEnabled);
+
+        // When streaming stops, release the cached guide frame and reset the
+        // dispatch flag so no stale newImage() signal is emitted after restart.
+        if (!m_isStreamEnabled)
+        {
+            QMutexLocker lock(&m_guideFrameMutex);
+            m_latestGuideStreamFrame.reset();
+            m_guideFrameSignalPending = false;
+        }
+
+        Q_EMIT videoStreamToggled(m_isStreamEnabled);
     }
     else if (svp.isNameMatch("CCD_CAPTURE_FORMAT"))
     {
@@ -465,7 +489,7 @@ void Camera::processSwitch(INDI::Property prop)
 
         if (recordOFF && recordOFF->s == ISS_ON)
         {
-            emit videoRecordToggled(false);
+            Q_EMIT videoRecordToggled(false);
             if (m_isStreamEnabled)
             {
                 m_isStreamEnabled = false;
@@ -474,7 +498,7 @@ void Camera::processSwitch(INDI::Property prop)
         }
         else if (m_isStreamEnabled == false)
         {
-            emit videoRecordToggled(true);
+            Q_EMIT videoRecordToggled(true);
             m_isStreamEnabled = true;
             KSNotification::event(QLatin1String("IndiServerMessage"), i18n("Video Recording Started"), KSNotification::INDI);
         }
@@ -497,8 +521,8 @@ void Camera::processSwitch(INDI::Property prop)
 
         if (dSwitch && dSwitch->getState() == ISS_ON)
         {
-            emit videoStreamToggled(false);
-            emit closeVideoWindow();
+            Q_EMIT videoStreamToggled(false);
+            Q_EMIT closeVideoWindow();
 
             // Clear the gain and offset properties on disconnect.
             m_GainProperty = INDI::Property();
@@ -520,7 +544,7 @@ void Camera::processText(INDI::Property prop)
     {
         auto filepath = tvp.findWidgetByName("FILE_PATH");
         if (filepath)
-            emit newRemoteFile(QString(filepath->getText()));
+            Q_EMIT newRemoteFile(QString(filepath->getText()));
     }
 }
 
@@ -551,8 +575,16 @@ void Camera::processStream(INDI::Property prop)
 
     if (streamFrame)
     {
-        w = streamFrame[0].getValue();
-        h = streamFrame[1].getValue();
+        // CCD_STREAM_FRAME has four elements: X, Y, WIDTH, HEIGHT.
+        // Access by name so the order of elements in the property vector
+        // doesn't matter and we don't accidentally read X/Y as dimensions.
+        auto warg = streamFrame.findWidgetByName("WIDTH");
+        auto harg = streamFrame.findWidgetByName("HEIGHT");
+        if (warg && harg)
+        {
+            w = warg->getValue();
+            h = harg->getValue();
+        }
     }
 
     if (w && h)
@@ -571,7 +603,175 @@ void Camera::processStream(INDI::Property prop)
         streamH = h / biny;
     }
 
-    emit showVideoFrame(prop, streamW, streamH);
+    // When the primary chip is in FITS_GUIDE mode, this is a guide stream.
+    // Route frames exclusively to the guide pipeline (latest-frame-wins) to avoid
+    // loading StreamWG unnecessarily at high frame rates.
+    if (primaryChip->getCaptureMode() == FITS_GUIDE)
+    {
+        auto bp = prop.getBLOB()->at(0);
+        QSharedPointer<FITSData> frame = buildGuideFrameFromStream(bp);
+
+        if (frame)
+        {
+            QMutexLocker locker(&m_guideFrameMutex);
+            m_latestGuideStreamFrame = frame;   // always overwrite — older frames silently dropped
+
+            if (!m_guideFrameSignalPending)
+            {
+                m_guideFrameSignalPending = true;
+                // Queue exactly one dispatch on the main thread. When it fires it picks up
+                // whatever the most recently stored frame is, ensuring we never process stale data.
+                QMetaObject::invokeMethod(this, [this]()
+                {
+                    QSharedPointer<FITSData> latest;
+                    {
+                        QMutexLocker lock(&m_guideFrameMutex);
+                        latest = m_latestGuideStreamFrame;
+                        m_guideFrameSignalPending = false;
+                    }
+                    if (latest)
+                        Q_EMIT newImage(latest, "stream");
+                }, Qt::QueuedConnection);
+            }
+        }
+    }
+    else
+    {
+        // Regular streaming — send to StreamWG as before
+        Q_EMIT showVideoFrame(prop, streamW, streamH);
+    }
+}
+
+QSharedPointer<FITSData> Camera::buildGuideFrameFromStream(INDI::WidgetViewBlob *bp)
+{
+    if (!bp || bp->getBlobLen() <= 0 || streamW <= 0 || streamH <= 0)
+        return {};
+
+#ifndef HAVE_CFITSIO
+    Q_UNUSED(bp);
+    return {};
+#else
+    const uint32_t totalPx  = static_cast<uint32_t>(streamW) * static_cast<uint32_t>(streamH);
+    const uint32_t blobLen  = static_cast<uint32_t>(bp->getBlobLen());
+    const uchar   *blobPtr  = static_cast<const uchar *>(bp->getBlob());
+
+    // Detect the stream format exactly as VideoWG::newFrame() does.
+    QString fmt = QString(bp->getFormat()).toLower();
+    fmt.remove('.');
+    fmt.remove("stream_");
+    const bool fmtSupported = QImageReader::supportedImageFormats().contains(fmt.toLatin1());
+
+    // ── Decode stream blob into a grayscale pixel buffer ────────────────────────────────
+    // Supports 8-bit mono, 16-bit mono (RAW16), and 8-bit RGB formats.
+    // For compressed formats (JPEG, PNG …) we use Qt's image decoders.
+    // For uncompressed raw blobs we operate directly on the pixel data.
+    QByteArray rawGray;
+    bool is16bit = false;
+
+    if (fmtSupported)
+    {
+        // Compressed image (JPEG, PNG, TIFF, …) — Qt decodes, then convert to gray.
+        QImage img;
+        if (!img.loadFromData(blobPtr, static_cast<int>(blobLen)))
+        {
+            qCWarning(KSTARS_INDI) << "buildGuideFrameFromStream: Qt failed to decode format" << fmt;
+            return {};
+        }
+        if (img.format() != QImage::Format_Grayscale8)
+            img = img.convertToFormat(QImage::Format_Grayscale8);
+        rawGray = QByteArray(reinterpret_cast<const char *>(img.constBits()),
+                             static_cast<int>(img.width() * img.height()));
+    }
+    else if (blobLen == totalPx)
+    {
+        // 8-bit raw monochrome — single memcpy, no conversion needed.
+        rawGray = QByteArray(reinterpret_cast<const char *>(blobPtr), static_cast<int>(blobLen));
+    }
+    else if (blobLen == totalPx * 2)
+    {
+        // 16-bit raw monochrome (RAW16) — pass through as-is.
+        rawGray = QByteArray(reinterpret_cast<const char *>(blobPtr), static_cast<int>(blobLen));
+        is16bit = true;
+    }
+    else if (blobLen == totalPx * 3)
+    {
+        // 8-bit raw RGB — extract luminance in a single pass.
+        rawGray.resize(static_cast<int>(totalPx));
+        uint8_t *dst = reinterpret_cast<uint8_t *>(rawGray.data());
+        for (uint32_t i = 0; i < totalPx; ++i)
+        {
+            const uint8_t r = blobPtr[i * 3];
+            const uint8_t g = blobPtr[i * 3 + 1];
+            const uint8_t b = blobPtr[i * 3 + 2];
+            // Fast integer approximation: 0.299R + 0.587G + 0.114B
+            dst[i] = static_cast<uint8_t>((77 * r + 150 * g + 29 * b) >> 8);
+        }
+    }
+    else
+    {
+        qCWarning(KSTARS_INDI) << "buildGuideFrameFromStream: unrecognised format" << fmt
+                               << "blobLen=" << blobLen << "totalPx=" << totalPx;
+        return {};
+    }
+
+    // ── Build a proper in-memory FITS using CFITSIO ───────────────────────────────────────
+    fitsfile *fptr    = nullptr;
+    void     *fitsBuf = nullptr;
+    size_t    fitsSz  = 0;
+    int       status  = 0;
+    char      errStr[FLEN_STATUS] = {};
+
+    if (fits_create_memfile(&fptr, &fitsBuf, &fitsSz, 4096, realloc, &status))
+    {
+        fits_get_errstatus(status, errStr);
+        qCWarning(KSTARS_INDI) << "buildGuideFrameFromStream: fits_create_memfile:" << errStr;
+        return {};
+    }
+
+    long naxes[2] = { streamW, streamH };
+    int imgType = is16bit ? USHORT_IMG : BYTE_IMG;
+    if (fits_create_img(fptr, imgType, 2, naxes, &status))
+    {
+        fits_get_errstatus(status, errStr);
+        qCWarning(KSTARS_INDI) << "buildGuideFrameFromStream: fits_create_img:" << errStr;
+        status = 0;
+        fits_close_file(fptr, &status);
+        free(fitsBuf);
+        return {};
+    }
+
+    int dataType = is16bit ? TUSHORT : TBYTE;
+    if (fits_write_img(fptr, dataType, 1, static_cast<long>(totalPx),
+                       const_cast<char *>(rawGray.constData()), &status))
+    {
+        fits_get_errstatus(status, errStr);
+        qCWarning(KSTARS_INDI) << "buildGuideFrameFromStream: fits_write_img:" << errStr;
+        status = 0;
+        fits_close_file(fptr, &status);
+        free(fitsBuf);
+        return {};
+    }
+
+    fits_flush_file(fptr, &status);
+    fits_close_file(fptr, &status);
+
+    QByteArray fitsBuffer(static_cast<const char *>(fitsBuf), static_cast<int>(fitsSz));
+    free(fitsBuf);
+
+    // ── Load into FITSData ────────────────────────────────────────────────────────────────
+    QSharedPointer<FITSData> imageData(new FITSData(FITS_GUIDE), &QObject::deleteLater);
+    imageData->setProperty("device", getDeviceName());
+    imageData->setProperty("chip",   static_cast<int>(CameraChip::PRIMARY_CCD));
+    imageData->setExtension("fits");
+
+    if (!imageData->loadFromBuffer(fitsBuffer))
+    {
+        qCWarning(KSTARS_INDI) << "buildGuideFrameFromStream: FITSData::loadFromBuffer failed";
+        return {};
+    }
+
+    return imageData;
+#endif // HAVE_CFITSIO
 }
 
 void ISD::Camera::updateFileBuffer(INDI::Property prop, bool is_fits)
@@ -705,7 +905,7 @@ bool Camera::processBLOB(INDI::Property prop)
             || !targetChip->isBatchMode()) &&
             !imageData->loadFromBuffer(buffer))
     {
-        emit error(ERROR_LOAD);
+        Q_EMIT error(ERROR_LOAD);
         return true;
     }
 
@@ -717,8 +917,8 @@ bool Camera::processBLOB(INDI::Property prop)
 
     // Retain a copy
     targetChip->setImageData(imageData);
-    emit propertyUpdated(prop);
-    emit newImage(imageData, QString(bvp[0].getFormat()).toLower());
+    Q_EMIT propertyUpdated(prop);
+    Q_EMIT newImage(imageData, QString(bvp[0].getFormat()).toLower());
 
     return true;
 }
@@ -979,6 +1179,30 @@ bool Camera::setStreamRecording(const QString &value)
     }
 
     m_StreamRecording = value;
+    sendNewProperty(svp);
+    return true;
+}
+
+bool Camera::setStreamDepth(int depth)
+{
+    INDI::PropertySwitch svp = getSwitch("STREAM_FULL_DEPTH");
+
+    if (!svp)
+        return false;
+
+    // depth 0 = 8-bit, 1 = 16-bit
+    auto target = (depth == 1) ? "FULL_DEPTH_16BIT" : "FULL_DEPTH_8BIT";
+
+    svp.reset();
+    for (size_t i = 0; i < svp.count(); i++)
+    {
+        if (svp[i].isNameMatch(target))
+        {
+            svp[i].setState(ISS_ON);
+            break;
+        }
+    }
+
     sendNewProperty(svp);
     return true;
 }
@@ -1460,12 +1684,20 @@ bool Camera::getOffsetMinMaxStep(double *min, double *max, double *step)
 
 bool Camera::isBLOBEnabled()
 {
-    return (m_Parent->getClientManager()->isBLOBEnabled(getDeviceName(), "CCD1"));
+    auto clientManager = m_Parent->getClientManager();
+    if (clientManager == nullptr)
+        return false;
+
+    return clientManager->isBLOBEnabled(getDeviceName(), "CCD1");
 }
 
 bool Camera::setBLOBEnabled(bool enable, const QString &prop)
 {
-    m_Parent->getClientManager()->setBLOBEnabled(enable, getDeviceName(), prop);
+    auto clientManager = m_Parent->getClientManager();
+    if (clientManager == nullptr)
+        return false;
+
+    clientManager->setBLOBEnabled(enable, getDeviceName(), prop);
 
     return true;
 }

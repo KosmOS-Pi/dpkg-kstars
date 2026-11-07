@@ -303,6 +303,12 @@ class Mount : public QWidget, public Ui::Mount
         Q_INVOKABLE Q_SCRIPTABLE bool resetModel();
 
         /** DBUS interface function.
+         * Return the alignment model as a QVariantMap.
+         * @return QVariantMap containing the alignment model, or empty map if no model.
+         */
+        Q_INVOKABLE Q_SCRIPTABLE QVariantMap alignmentModel();
+
+        /** DBUS interface function.
              * Can mount park?
              */
         Q_INVOKABLE Q_SCRIPTABLE bool canPark();
@@ -360,7 +366,7 @@ class Mount : public QWidget, public Ui::Mount
         QVariantMap getAllSettings() const;
         void setAllSettings(const QVariantMap &settings);
 
-    public slots:
+    public Q_SLOTS:
 
         /**
              * @brief syncTelescopeInfo Update telescope information to reflect any property changes
@@ -500,12 +506,12 @@ class Mount : public QWidget, public Ui::Mount
          */
         void syncLocationSource();
 
-    private slots:
+    private Q_SLOTS:
         void startParkTimer();
         void stopParkTimer();
         void startAutoPark();
 
-    signals:
+    Q_SIGNALS:
         void newLog(const QString &text);
         /**
          * @brief Update event with the current telescope position
@@ -620,7 +626,7 @@ class Mount : public QWidget, public Ui::Mount
 
         // Settings
         QVariantMap m_Settings;
-        QVariantMap m_GlobalSettings;        
+        QVariantMap m_GlobalSettings;
 };
 }
 

@@ -158,16 +158,14 @@ void Ekos::Camera::init()
 
 Camera::~Camera()
 {
-    foreach (auto job, state()->allJobs())
-        job->deleteLater();
-
+    state()->setActiveJob(QSharedPointer<SequenceJob>());
     state()->allJobs().clear();
 }
 
 void Camera::updateCameraStatus(CaptureState status)
 {
     // forward a status change
-    emit newStatus(status, opticalTrain(), cameraId());
+    Q_EMIT newStatus(status, opticalTrain(), cameraId());
 }
 
 ISD::Camera *Camera::activeCamera()
@@ -277,18 +275,10 @@ void Camera::initCamera()
     connect(scriptManagerB, &QPushButton::clicked, this, &Camera::handleScriptsManager);
 
     connect(temperatureRegulationB, &QPushButton::clicked, this, &Camera::showTemperatureRegulation);
-    connect(cameraTemperatureS, &QCheckBox::toggled, this, [this](bool toggled)
-    {
-        if (devices()->getActiveCamera())
-        {
-            QVariantMap auxInfo = devices()->getActiveCamera()->getDriverInfo()->getAuxInfo();
-            auxInfo[QString("%1_TC").arg(devices()->getActiveCamera()->getDeviceName())] = toggled;
-            devices()->getActiveCamera()->getDriverInfo()->setAuxInfo(auxInfo);
-        }
-    });
     connect(setTemperatureB, &QPushButton::clicked, this, [&]()
     {
-        if (devices()->getActiveCamera())
+        // Never send the "--" special value (no target temperature) to the device.
+        if (devices()->getActiveCamera() && cameraTemperatureN->value() != TemperatureSpinSpecialValue)
             devices()->getActiveCamera()->setTemperature(cameraTemperatureN->value());
     });
     connect(coolerOnB, &QPushButton::clicked, this, [&]()
@@ -303,6 +293,13 @@ void Camera::initCamera()
     });
     connect(cameraTemperatureN, &QDoubleSpinBox::editingFinished, setTemperatureB,
             static_cast<void (QPushButton::*)()>(&QPushButton::setFocus));
+    // Only allow "Set temperature now" when a real target temperature is entered;
+    // at the "--" special value there is nothing meaningful to send to the device.
+    connect(cameraTemperatureN, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double value)
+    {
+        setTemperatureB->setEnabled(cameraTemperatureN->isEnabled() && !cameraTemperatureN->isReadOnly() &&
+                                    value != TemperatureSpinSpecialValue);
+    });
     connect(resetFormatB, &QPushButton::clicked, this, [this]()
     {
         placeholderFormatT->setText(KSUtils::getDefaultPath("PlaceholderFormat"));
@@ -416,19 +413,19 @@ void Camera::initCamera()
     connect(m_cameraState.data(), &CameraState::runAutoFocus, this,
             [&](AutofocusReason autofocusReason, const QString & reasonInfo)
     {
-        emit runAutoFocus(autofocusReason, reasonInfo, opticalTrain());
+        Q_EMIT runAutoFocus(autofocusReason, reasonInfo, opticalTrain());
     });
     connect(m_cameraState.data(), &CameraState::resetFocusFrame, this, [&]()
     {
-        emit resetFocusFrame(opticalTrain());
+        Q_EMIT resetFocusFrame(opticalTrain());
     });
     connect(m_cameraState.data(), &CameraState::adaptiveFocus, this, [&]()
     {
-        emit adaptiveFocus(opticalTrain());
+        Q_EMIT adaptiveFocus(opticalTrain());
     });
     connect(m_cameraProcess.data(), &CameraProcess::abortFocus, this, [&]()
     {
-        emit abortFocus(opticalTrain());
+        Q_EMIT abortFocus(opticalTrain());
     });
     connect(m_cameraState.data(), &CameraState::newMeridianFlipStage, this, &Camera::updateMeridianFlipStage);
     connect(m_cameraState.data(), &CameraState::guideAfterMeridianFlip, this, &Camera::guideAfterMeridianFlip);
@@ -436,12 +433,12 @@ void Camera::initCamera()
     {
         // only the main camera sends guiding controls
         if (cameraId() == 0)
-            emit resetNonGuidedDither();
+            Q_EMIT resetNonGuidedDither();
     });
     connect(m_cameraState.data(), &CameraState::newStatus, this, &Camera::updateCameraStatus);
     connect(m_cameraState.data(), &CameraState::meridianFlipStarted, this, [&]()
     {
-        emit meridianFlipStarted(opticalTrain());
+        Q_EMIT meridianFlipStarted(opticalTrain());
     });
     // process engine connections
     connect(m_cameraProcess.data(), &CameraProcess::refreshCamera, this, &Camera::updateCamera);
@@ -449,20 +446,20 @@ void Camera::initCamera()
     connect(m_cameraProcess.data(), &CameraProcess::addJob, this, &Camera::addJob);
     connect(m_cameraProcess.data(), &CameraProcess::newExposureProgress, this, [&](const QSharedPointer<SequenceJob> &job)
     {
-        emit newExposureProgress(job, opticalTrain());
+        Q_EMIT newExposureProgress(job, opticalTrain());
     });
     connect(m_cameraProcess.data(), &CameraProcess::newDownloadProgress, this, [&](double downloadTimeLeft)
     {
-        emit updateDownloadProgress(downloadTimeLeft, opticalTrain());
+        Q_EMIT updateDownloadProgress(downloadTimeLeft, opticalTrain());
     });
     connect(m_cameraProcess.data(), &CameraProcess::newImage, this, [&](const QSharedPointer<SequenceJob> &job,
             const QSharedPointer<FITSData> data)
     {
-        emit newImage(job, data, opticalTrain());
+        Q_EMIT newImage(job, data, opticalTrain());
     });
     connect(m_cameraProcess.data(), &CameraProcess::captureComplete, this, [&](const QVariantMap & metadata)
     {
-        emit captureComplete(metadata, opticalTrain());
+        Q_EMIT captureComplete(metadata, opticalTrain());
     });
     connect(m_cameraProcess.data(), &CameraProcess::updateCaptureCountDown, this, &Camera::updateCaptureCountDown);
     connect(m_cameraProcess.data(), &CameraProcess::processingFITSfinished, this, &Camera::processingFITSfinished);
@@ -487,7 +484,10 @@ void Camera::initCamera()
     connect(m_cameraProcess.data(), &CameraProcess::stopCapture, this, &Camera::stop);
     connect(m_cameraProcess.data(), &CameraProcess::jobStarting, this, &Camera::jobStarting);
     connect(m_cameraProcess.data(), &CameraProcess::cameraReady, this, &Camera::ready);
-    connect(m_cameraProcess.data(), &CameraProcess::captureAborted, this, &Camera::captureAborted);
+    connect(m_cameraProcess.data(), &CameraProcess::captureAborted, this, [&](double exposureSeconds)
+    {
+        Q_EMIT captureAborted(exposureSeconds, opticalTrain());
+    });
     connect(m_cameraProcess.data(), &CameraProcess::captureRunning, this, &Camera::captureRunning);
     connect(m_cameraProcess.data(), &CameraProcess::captureImageStarted, this, &Camera::captureImageStarted);
     connect(m_cameraProcess.data(), &CameraProcess::jobExecutionPreparationStarted, this,
@@ -500,7 +500,7 @@ void Camera::initCamera()
     });
     connect(m_cameraProcess.data(), &CameraProcess::requestAction, this, [&](CaptureWorkflowActionType action)
     {
-        emit requestAction(m_cameraId, action);
+        Q_EMIT requestAction(m_cameraId, action);
     });
 
     // connections between state machine and process engine
@@ -510,16 +510,16 @@ void Camera::initCamera()
             &CameraProcess::captureStarted);
     connect(m_cameraState.data(), &CameraState::requestAction, this, [&](CaptureWorkflowActionType action)
     {
-        emit requestAction(m_cameraId, action);
+        Q_EMIT requestAction(m_cameraId, action);
     });
     connect(m_cameraState.data(), &CameraState::checkFocus, this, [&](double hfr)
     {
-        emit checkFocus(hfr, opticalTrain());
+        Q_EMIT checkFocus(hfr, opticalTrain());
     });
     connect(m_cameraState.data(), &CameraState::resetNonGuidedDither, this, [&]()
     {
         if (m_cameraId == 0)
-            emit resetNonGuidedDither();
+            Q_EMIT resetNonGuidedDither();
     });
 
     // device adaptor connections

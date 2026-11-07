@@ -7,6 +7,8 @@
 #include "Options.h"
 #include "ksnotification.h"
 
+#include <ekos_align_debug.h>
+
 #include <KConfigDialog>
 #include <KMessageBox>
 #include <QFileDialog>
@@ -105,7 +107,7 @@ OpsAstrometryIndexFiles::OpsAstrometryIndexFiles(Align *parent) : QDialog(KStars
             removeDirectoryFromList(indexLocations->currentText());
     });
 
-
+    logInstalledIndexFiles();
 }
 
 void OpsAstrometryIndexFiles::showEvent(QShowEvent *)
@@ -466,7 +468,7 @@ void OpsAstrometryIndexFiles::downloadIndexFile(const QString &URL, const QStrin
             indexDownloadProgress->setValue(currentIndex * 100 / maxIndex);
         QString info = "(" + QString::number(currentIndex) + '/' + QString::number(maxIndex + 1) + ") ";
         indexDownloadInfo->setText(info);
-        emit newDownloadProgress(info);
+        Q_EMIT newDownloadProgress(info);
     }
 
     QString indexURL = URL;
@@ -500,7 +502,7 @@ void OpsAstrometryIndexFiles::downloadIndexFile(const QString &URL, const QStrin
             }
             QString info = QString::number(bytesReceived * 100 / bytesTotal) + '%';
             indexDownloadPerc->setText(info);
-            emit newDownloadProgress(info);
+            Q_EMIT newDownloadProgress(info);
         });
 
     }
@@ -527,7 +529,7 @@ void OpsAstrometryIndexFiles::downloadIndexFile(const QString &URL, const QStrin
         qDebug() << Q_FUNC_INFO << "Download Cancelled.";
         timeoutTimer.stop();
         disconnectDownload(cancelConnection, replyConnection, percentConnection);
-        emit newDownloadProgress(i18n("%1 download cancelled.", indexSeriesName));
+        Q_EMIT newDownloadProgress(i18n("%1 download cancelled.", indexSeriesName));
         if(response)
         {
             response->abort();
@@ -547,7 +549,7 @@ void OpsAstrometryIndexFiles::downloadIndexFile(const QString &URL, const QStrin
             response->deleteLater();
             if (response->error() != QNetworkReply::NoError)
             {
-                emit newDownloadProgress(response->errorString());
+                Q_EMIT newDownloadProgress(response->errorString());
                 KSNotification::error(response->errorString(), i18n("Error"), 10);
                 return;
             }
@@ -575,8 +577,8 @@ void OpsAstrometryIndexFiles::downloadIndexFile(const QString &URL, const QStrin
                     actualdownloadSpeed = (actualdownloadSpeed + (downloadedFileSize / dtime)) / 2;
                     qDebug() << Q_FUNC_INFO << "Filesize: " << downloadedFileSize << ", time: " << dtime << ", inst speed: " <<
                              downloadedFileSize / dtime <<
-                             ", averaged speed: " << actualdownloadSpeed;
-                    emit newDownloadProgress(i18n("%1 download complete.", indexSeriesName));
+                    ", averaged speed: " << actualdownloadSpeed;
+                    Q_EMIT newDownloadProgress(i18n("%1 download complete.", indexSeriesName));
 
                 }
             }
@@ -588,6 +590,7 @@ void OpsAstrometryIndexFiles::downloadIndexFile(const QString &URL, const QStrin
             if (currentIndex == maxIndex)
             {
                 slotUpdate();
+                logInstalledIndexFiles();
             }
             else
                 downloadIndexFile(URL, fileN, indexSeriesName, currentIndex + 1, maxIndex, fileSize);
@@ -633,6 +636,11 @@ void OpsAstrometryIndexFiles::downloadOrDeleteIndexFiles(bool checked)
     if (!isVisible() || !checkBox)
         return;
 
+    processIndexFile(checkBox->text().remove('&'), checked);
+}
+
+void OpsAstrometryIndexFiles::processIndexFile(const QString &indexSeriesName, bool install, bool showWarnings)
+{
     if (indexLocations->count() == 0)
         return;
 
@@ -655,98 +663,106 @@ void OpsAstrometryIndexFiles::downloadOrDeleteIndexFiles(bool checked)
         return;
     }
 
-    if (checkBox)
+    QString filePath        = astrometryDataDir + '/' + indexSeriesName;
+    QString fileNumString   = indexSeriesName.mid(8, 2);
+
+    // Find the checkbox for this index series to update its state if needed
+    QString uiIndexName = indexSeriesName;
+    uiIndexName.replace('-', '_');
+    uiIndexName = uiIndexName.left(10);
+    QCheckBox *checkBox = findChild<QCheckBox *>(uiIndexName);
+
+    if (install)
     {
-        QString indexSeriesName = checkBox->text().remove('&');
-        QString filePath        = astrometryDataDir + '/' + indexSeriesName;
-        QString fileNumString   = indexSeriesName.mid(8, 2);
-
-        if (checked)
+        if (showWarnings && checkBox
+                && !checkBox->styleSheet().isEmpty()) //This means that the checkbox has a stylesheet so the index file was installed someplace.
         {
-            if(!checkBox->styleSheet().isEmpty()) //This means that the checkbox has a stylesheet so the index file was installed someplace.
+            if (KMessageBox::Cancel == KMessageBox::warningContinueCancel(
+                        nullptr, i18n("The file %1 already exists in another directory.  Are you sure you want to download it to this directory as well?",
+                                      indexSeriesName),
+                        i18n("Install File(s)"), KStandardGuiItem::cont(),
+                        KStandardGuiItem::cancel(), "install_index_files_warning"))
             {
-                if (KMessageBox::Cancel == KMessageBox::warningContinueCancel(
-                            nullptr, i18n("The file %1 already exists in another directory.  Are you sure you want to download it to this directory as well?",
-                                          indexSeriesName),
-                            i18n("Install File(s)"), KStandardGuiItem::cont(),
-                            KStandardGuiItem::cancel(), "install_index_files_warning"))
-                {
-                    checkBox->blockSignals(true);
-                    checkBox->setChecked(false);
-                    checkBox->blockSignals(false);
-                    slotUpdate();
-                    return;
-                }
+                if (checkBox)
+                    setCheckBoxStateProgrammatically(checkBox, false);
+                slotUpdate();
+                return;
             }
-            if (astrometryIndicesAreAvailable())
+        }
+        if (astrometryIndicesAreAvailable())
+        {
+            QString BASE_URL;
+            QString URL;
+
+            if (this->indexURL->text().endsWith("/"))
             {
-                QString BASE_URL;
-                QString URL;
-
-                if (this->indexURL->text().endsWith("/"))
-                {
-                    BASE_URL = this->indexURL->text();
-                }
-                else
-                {
-                    BASE_URL = this->indexURL->text() + "/";
-                }
-
-                if (indexSeriesName.startsWith(QLatin1String("index-41")))
-                    URL = BASE_URL + "4100/" + indexSeriesName;
-                else if (indexSeriesName.startsWith(QLatin1String("index-42")))
-                    URL = BASE_URL + "4200/" + indexSeriesName;
-                else if (indexSeriesName.startsWith(QLatin1String("index-52")))
-                    URL = "https://portal.nersc.gov/project/cosmo/temp/dstn/index-5200/LITE/" + indexSeriesName;
-
-                int maxIndex = indexFileCount(indexSeriesName) - 1;
-
-                double fileSize = 1E11 * qPow(astrometryIndex.key(fileNumString),
-                                              -1.909); //This estimates the file size based on skymark size obtained from the index number.
-                if(maxIndex != 0)
-                    fileSize /= maxIndex; //FileSize is divided between multiple files for some index series.
-                downloadIndexFile(URL, filePath, indexSeriesName, 0, maxIndex, fileSize);
+                BASE_URL = this->indexURL->text();
             }
             else
             {
-                checkBox->blockSignals(true);
-                checkBox->setChecked(false);
-                checkBox->blockSignals(false);
-                KSNotification::sorry(i18n("Could not contact Astrometry Index Server."), i18n("Error"), 10);
+                BASE_URL = this->indexURL->text() + "/";
+            }
+
+            if (indexSeriesName.startsWith(QLatin1String("index-41")))
+                URL = BASE_URL + "4100/" + indexSeriesName;
+            else if (indexSeriesName.startsWith(QLatin1String("index-42")))
+                URL = BASE_URL + "4200/" + indexSeriesName;
+            else if (indexSeriesName.startsWith(QLatin1String("index-52")))
+                URL = "https://portal.nersc.gov/project/cosmo/temp/dstn/index-5200/LITE/" + indexSeriesName;
+
+            int maxIndex = indexFileCount(indexSeriesName) - 1;
+
+            double fileSize = 1E11 * qPow(astrometryIndex.key(fileNumString),
+                                          -1.909); //This estimates the file size based on skymark size obtained from the index number.
+            if(maxIndex != 0)
+                fileSize /= maxIndex; //FileSize is divided between multiple files for some index series.
+            downloadIndexFile(URL, filePath, indexSeriesName, 0, maxIndex, fileSize);
+        }
+        else
+        {
+            if (checkBox)
+                setCheckBoxStateProgrammatically(checkBox, false);
+            KSNotification::sorry(i18n("Could not contact Astrometry Index Server."), i18n("Error"), 10);
+        }
+    }
+    else
+    {
+        if (!showWarnings || KMessageBox::Continue == KMessageBox::warningContinueCancel(
+                    nullptr, i18n("Are you sure you want to delete these index files? %1", indexSeriesName),
+                    i18n("Delete File(s)"), KStandardGuiItem::cont(),
+                    KStandardGuiItem::cancel(), "delete_index_files_warning"))
+        {
+            if (QFileInfo(astrometryDataDir).isWritable())
+            {
+                QStringList nameFilter("*.fits");
+                QDir directory(astrometryDataDir);
+                QStringList indexList = directory.entryList(nameFilter);
+                for (auto &fileName : indexList)
+                {
+                    if (fileName.contains(indexSeriesName.left(10)))
+                    {
+                        if (!directory.remove(fileName))
+                        {
+                            KSNotification::error(i18n("File Delete Error"), i18n("Error"), 10);
+                            slotUpdate();
+                            return;
+                        }
+                    }
+                }
+                slotUpdate();
+                logInstalledIndexFiles();
+            }
+            else
+            {
+                KSNotification::error(i18n("Astrometry Folder Permissions Error"), i18n("Error"), 10);
+                slotUpdate();
             }
         }
         else
         {
-            if (KMessageBox::Continue == KMessageBox::warningContinueCancel(
-                        nullptr, i18n("Are you sure you want to delete these index files? %1", indexSeriesName),
-                        i18n("Delete File(s)"), KStandardGuiItem::cont(),
-                        KStandardGuiItem::cancel(), "delete_index_files_warning"))
-            {
-                if (QFileInfo(astrometryDataDir).isWritable())
-                {
-                    QStringList nameFilter("*.fits");
-                    QDir directory(astrometryDataDir);
-                    QStringList indexList = directory.entryList(nameFilter);
-                    for (auto &fileName : indexList)
-                    {
-                        if (fileName.contains(indexSeriesName.left(10)))
-                        {
-                            if (!directory.remove(fileName))
-                            {
-                                KSNotification::error(i18n("File Delete Error"), i18n("Error"), 10);
-                                slotUpdate();
-                                return;
-                            }
-                            slotUpdate();
-                        }
-                    }
-                }
-                else
-                {
-                    KSNotification::error(i18n("Astrometry Folder Permissions Error"), i18n("Error"), 10);
-                    slotUpdate();
-                }
-            }
+            // If user cancelled deletion, restore checkbox state if we have one
+            if (checkBox)
+                setCheckBoxStateProgrammatically(checkBox, true);
         }
     }
 }
@@ -771,4 +787,91 @@ QString OpsAstrometryIndexFiles::findFirstWritableDir()
 
     return QString();
 }
+
+void OpsAstrometryIndexFiles::logInstalledIndexFiles()
+{
+    QStringList astrometryDataDirs = KSUtils::getAstrometryDataDirs();
+    if (astrometryDataDirs.isEmpty())
+    {
+        qCInfo(KSTARS_EKOS_ALIGN) << "Astrometry Index Files: No index file directories are configured.";
+        return;
+    }
+
+    const QStringList nameFilter("*.fits");
+    int totalSeriesFound = 0;
+
+    for (const QString &dirPath : astrometryDataDirs)
+    {
+        QDir directory(dirPath);
+        if (!directory.exists())
+        {
+            qCInfo(KSTARS_EKOS_ALIGN) << "Astrometry Index Files: Directory" << dirPath << "does not exist.";
+            continue;
+        }
+
+        QStringList indexList = directory.entryList(nameFilter, QDir::Files, QDir::Name);
+
+        // Group the individual .fits files by their index series (e.g. index-4207).
+        QMap<QString, QStringList> seriesFiles;
+        for (const QString &fileName : indexList)
+            seriesFiles[fileName.left(10)].append(fileName);
+
+        if (seriesFiles.isEmpty())
+        {
+            qCInfo(KSTARS_EKOS_ALIGN) << "Astrometry Index Files: Directory" << dirPath << "contains no index files.";
+            continue;
+        }
+
+        for (auto it = seriesFiles.constBegin(); it != seriesFiles.constEnd(); ++it)
+        {
+            const QString &series = it.key();
+            const QStringList &files = it.value();
+            const QString &sampleFile = files.first();
+
+            int expectedCount = indexFileCount(sampleFile);
+            bool complete = fileCountMatches(directory, sampleFile);
+
+            qint64 totalBytes = 0;
+            for (const QString &fileName : files)
+                totalBytes += QFileInfo(directory, fileName).size();
+
+            QString fovDescription = "Unknown FOV";
+            QString fileNumString = sampleFile.mid(8, 2);
+            if (astrometryIndex.values().contains(fileNumString))
+            {
+                float skymarkSize = astrometryIndex.key(fileNumString);
+                // Per slotUpdate(), an index is usable for FOVs between the skymark size
+                // and 10x the skymark size, and ideal for FOVs between ~1.1x and 2.5x it.
+                fovDescription = QString("Index Scale: %1' - Usable FOV: %2' - %3'")
+                                 .arg(QString::number(skymarkSize, 'f', 1),
+                                      QString::number(skymarkSize, 'f', 1),
+                                      QString::number(skymarkSize * 10.0, 'f', 1));
+            }
+
+            qCInfo(KSTARS_EKOS_ALIGN) << "Astrometry Index Files:" << dirPath << series
+                                      << QString("%1/%2 files").arg(files.count()).arg(expectedCount)
+                                      << QString("%1 MB").arg(QString::number(totalBytes / 1048576.0, 'f', 1))
+                                      << fovDescription
+                                      << (complete ? "Complete" : "Incomplete");
+            totalSeriesFound++;
+        }
+    }
+
+    qCInfo(KSTARS_EKOS_ALIGN) << QString("Astrometry Index Files: Found %1 index series across %2 configured director%3.")
+                              .arg(totalSeriesFound).arg(astrometryDataDirs.count()).arg(astrometryDataDirs.count() == 1 ? "y" : "ies");
+}
+
+void OpsAstrometryIndexFiles::installIndexFile(const QString &name)
+{
+
+    updateIndexDirectoryList();
+    processIndexFile(name, true, false);
+}
+
+void OpsAstrometryIndexFiles::removeIndexFile(const QString &name)
+{
+    updateIndexDirectoryList();
+    processIndexFile(name, false, false);
+}
+
 }

@@ -23,10 +23,13 @@ class KStars;
  */
 class OpsDeveloper : public QFrame, public Ui::OpsDeveloper
 {
-    Q_OBJECT
+        Q_OBJECT
 
-  public:
-    explicit OpsDeveloper();
+    public:
+        explicit OpsDeveloper();
 
-    ~OpsDeveloper() override = default;
+        ~OpsDeveloper() override = default;
+
+    private:
+        void updateAlgoList(QComboBox *engineCombo, QComboBox *algoCombo);
 };

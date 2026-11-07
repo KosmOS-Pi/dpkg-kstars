@@ -478,7 +478,7 @@ void ExposureCalculatorDialog::applyInitialInputs()
 
     // QString aSelectedImagingCameraName = ui->imagingCameraSelector->itemText(ui->imagingCameraSelector->currentIndex());
     QString aSelectedImagingCameraFileName = ui->imagingCameraSelector->itemData(
-                ui->imagingCameraSelector->currentIndex()).toString();
+            ui->imagingCameraSelector->currentIndex()).toString();
 
 
     // qCInfo(KSTARS_EKOS_CAPTURE) << ui->cameraReadModeSelector->currentData();
@@ -698,7 +698,7 @@ void ExposureCalculatorDialog::initializeSubExposureCalculator(double aNoiseTole
     }
 
     ui->cameraReadModeSelector->clear();
-    foreach(OptimalExposure::CameraGainReadMode aReadMode, anImagingCameraData->getCameraGainReadModeVector())
+    for (auto aReadMode : anImagingCameraData->getCameraGainReadModeVector())
     {
         QString readModeText = QString::number(aReadMode.getCameraGainReadModeNumber()) + " : " +
                                aReadMode.getCameraGainReadModeName();
@@ -734,7 +734,7 @@ void ExposureCalculatorDialog::initializeSubExposureCalculator(double aNoiseTole
 
             ui->gainISODiscreteSelector->clear();
             // Load the ISO Combo from the camera data
-            foreach(int isoSetting, anImagingCameraData->getGainSelectionRange())
+            for (auto isoSetting : anImagingCameraData->getGainSelectionRange())
             {
                 ui->gainISODiscreteSelector->addItem(QString::number(isoSetting));
             }
@@ -759,7 +759,7 @@ void ExposureCalculatorDialog::initializeSubExposureCalculator(double aNoiseTole
     }
 
     anOptimalSubExposureCalculator = new OptimalExposure::OptimalSubExposureCalculator(aNoiseTolerance, aSkyQualityValue,
-            aFocalRatioValue, aFilterCompensationValue, *anImagingCameraData);
+        aFocalRatioValue, aFilterCompensationValue, *anImagingCameraData);
 
     // qCInfo(KSTARS_EKOS_CAPTURE) << "Calculating... ";
     // qCInfo(KSTARS_EKOS_CAPTURE) << "A Noise Tolerance " << anOptimalSubExposureCalculator->getANoiseTolerance();
@@ -941,7 +941,7 @@ void ExposureCalculatorDialog::refreshCameraSelector(Ui::ExposureCalculatorDialo
     */
     availableCameraFileNames.sort();
 
-    foreach(QString filename, availableCameraFileNames)
+    for (auto filename : availableCameraFileNames)
     {
         QString aCameraId = OptimalExposure::FileUtilityCameraData::cameraDataFileNameToCameraId(filename);
 

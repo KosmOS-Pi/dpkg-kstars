@@ -23,7 +23,7 @@ double dms::seconds_in_trig                      = 0;
 
 void dms::setD(const int &d, const int &m, const int &s, const int &ms)
 {
-    D = (double)abs(d) + ((double)m + ((double)s + (double)ms / 1000.) / 60.) / 60.;
+    D = (double)std::abs(d) + ((double)m + ((double)s + (double)ms / 1000.) / 60.) / 60.;
     if (d < 0)
     {
         D = -1.0 * D;
@@ -35,7 +35,7 @@ void dms::setD(const int &d, const int &m, const int &s, const int &ms)
 
 void dms::setH(const int &h, const int &m, const int &s, const int &ms)
 {
-    D = 15.0 * ((double)abs(h) + ((double)m + ((double)s + (double)ms / 1000.) / 60.) / 60.);
+    D = 15.0 * ((double)std::abs(h) + ((double)m + ((double)s + (double)ms / 1000.) / 60.) / 60.);
     if (h < 0)
     {
         D = -1.0 * D;
@@ -152,7 +152,7 @@ bool dms::setFromString(const QString &str, bool isDeg)
 
     if (!badEntry)
     {
-        double D = (double)abs(d) + (double)abs(m) / 60. + (double)fabs(s) / 3600.;
+        double D = (double)std::abs(d) + (double)std::abs(m) / 60. + (double)std::abs(s) / 3600.;
 
         if (negative || d < 0 || m < 0 || s < 0)
         {
@@ -182,7 +182,7 @@ int dms::arcmin(void) const
     if (std::isnan(D))
         return 0;
 
-    int am = int(60.0 * (fabs(D) - abs(degree())));
+    int am = int(60.0 * (std::abs(D) - std::abs(degree())));
     if (D < 0.0 && D > -1.0) //angle less than zero, but greater than -1.0
     {
         am = -1 * am; //make minute negative
@@ -195,7 +195,7 @@ int dms::arcsec(void) const
     if (std::isnan(D))
         return 0;
 
-    int as = int(60.0 * (60.0 * (fabs(D) - abs(degree())) - abs(arcmin())));
+    int as = int(60.0 * (60.0 * (std::abs(D) - std::abs(degree())) - std::abs(arcmin())));
     //If the angle is slightly less than 0.0, give ArcSec a neg. sgn.
     if (degree() == 0 && arcmin() == 0 && D < 0.0)
     {
@@ -209,7 +209,7 @@ int dms::marcsec(void) const
     if (std::isnan(D))
         return 0;
 
-    int as = int(1000.0 * (60.0 * (60.0 * (fabs(D) - abs(degree())) - abs(arcmin())) - abs(arcsec())));
+    int as = int(1000.0 * (60.0 * (60.0 * (std::abs(D) - std::abs(degree())) - std::abs(arcmin())) - std::abs(arcsec())));
     //If the angle is slightly less than 0.0, give ArcSec a neg. sgn.
     if (degree() == 0 && arcmin() == 0 && arcsec() == 0 && D < 0.0)
     {
@@ -220,7 +220,7 @@ int dms::marcsec(void) const
 
 int dms::minute(void) const
 {
-    int hm = int(60.0 * (fabs(Hours()) - abs(hour())));
+    int hm = int(60.0 * (std::abs(Hours()) - std::abs(hour())));
     if (Hours() < 0.0 && Hours() > -1.0) //angle less than zero, but greater than -1.0
     {
         hm = -1 * hm; //make minute negative
@@ -230,7 +230,7 @@ int dms::minute(void) const
 
 int dms::second(void) const
 {
-    int hs = int(60.0 * (60.0 * (fabs(Hours()) - abs(hour())) - abs(minute())));
+    int hs = int(60.0 * (60.0 * (std::abs(Hours()) - std::abs(hour())) - std::abs(minute())));
     if (hour() == 0 && minute() == 0 && Hours() < 0.0)
     {
         hs = -1 * hs;
@@ -240,7 +240,7 @@ int dms::second(void) const
 
 int dms::msecond(void) const
 {
-    int hs = int(1000.0 * (60.0 * (60.0 * (fabs(Hours()) - abs(hour())) - abs(minute())) - abs(second())));
+    int hs = int(1000.0 * (60.0 * (60.0 * (std::abs(Hours()) - std::abs(hour())) - std::abs(minute())) - std::abs(second())));
     if (hour() == 0 && minute() == 0 && second() == 0 && Hours() < 0.0)
     {
         hs = -1 * hs;
@@ -284,7 +284,8 @@ const dms dms::deltaAngle(dms angle) const
         return dms(angleDiff);
 }
 
-const QString dms::toDMSString(const bool forceSign, const bool machineReadable, const bool highPrecision, char machineReadableSeparator) const
+const QString dms::toDMSString(const bool forceSign, const bool machineReadable, const bool highPrecision,
+                               char machineReadableSeparator) const
 {
     QString dummy;
     char pm(' ');
@@ -292,22 +293,22 @@ const QString dms::toDMSString(const bool forceSign, const bool machineReadable,
     int dd, dm, ds;
 
     if (machineReadable || !highPrecision)
-    // minimize the mean angle representation error of DMS format
-    // set LSD transition in the middle of +- half precision range
+        // minimize the mean angle representation error of DMS format
+        // set LSD transition in the middle of +- half precision range
     {
         double half_precision = 1.0 / 7200.0;
-	if (Degrees() < 0.0)
+        if (Degrees() < 0.0)
             half_precision = -half_precision;
-	dms angle(Degrees() + half_precision);
-        dd = abs(angle.degree());
-        dm = abs(angle.arcmin());
-        ds = abs(angle.arcsec());
+        dms angle(Degrees() + half_precision);
+        dd = std::abs(angle.degree());
+        dm = std::abs(angle.arcmin());
+        ds = std::abs(angle.arcsec());
     }
     else
     {
-        dd = abs(degree());
-        dm = abs(arcmin());
-        ds = abs(arcsec());
+        dd = std::abs(degree());
+        dm = std::abs(arcmin());
+        ds = std::abs(arcsec());
     }
 
     if (Degrees() < 0.0)
@@ -317,25 +318,25 @@ const QString dms::toDMSString(const bool forceSign, const bool machineReadable,
 
     if (machineReadable)
         return QString("%1%2%3%4%5%6").arg(pm)
-                .arg(dd, 2, 10, QChar('0'))
-                .arg(machineReadableSeparator)
-                .arg(dm, 2, 10, QChar('0'))
-                .arg(machineReadableSeparator)
-                .arg(ds, 2, 10, QChar('0'));
+               .arg(dd, 2, 10, QChar('0'))
+               .arg(machineReadableSeparator)
+               .arg(dm, 2, 10, QChar('0'))
+               .arg(machineReadableSeparator)
+               .arg(ds, 2, 10, QChar('0'));
 
     if (highPrecision)
     {
         double sec = arcsec() + marcsec() / 1000.;
         return QString("%1%2° %3\' %L4\"").arg(pm)
-                                         .arg(dd, 2, 10, zero)
-                                         .arg(dm, 2, 10, zero)
-                                         .arg(sec, 2,'f', 2, zero);
+               .arg(dd, 2, 10, zero)
+               .arg(dm, 2, 10, zero)
+               .arg(sec, 2, 'f', 2, zero);
     }
 
     return QString("%1%2° %3\' %4\"").arg(pm)
-                                     .arg(dd, 2, 10, zero)
-                                     .arg(dm, 2, 10, zero)
-                                     .arg(ds, 2, 10, zero);
+           .arg(dd, 2, 10, zero)
+           .arg(dm, 2, 10, zero)
+           .arg(ds, 2, 10, zero);
 
 #if 0
     if (!machineReadable && dd < 10)
@@ -384,11 +385,11 @@ const QString dms::toHMSString(const bool machineReadable, const bool highPrecis
     int hh, hm, hs;
 
     if (machineReadable || !highPrecision)
-    // minimize the mean angle representation error of HMS format
-    // set LSD transition in the middle of +- half precision range
+        // minimize the mean angle representation error of HMS format
+        // set LSD transition in the middle of +- half precision range
     {
         double half_precision = 15.0 / 7200.0;
-	angle.setD(Degrees() + half_precision);
+        angle.setD(Degrees() + half_precision);
         hh = angle.hour();
         hm = angle.minute();
         hs = angle.second();
@@ -396,22 +397,22 @@ const QString dms::toHMSString(const bool machineReadable, const bool highPrecis
 
     if (machineReadable)
         return QString("%1%2%3%4%5").arg(hh, 2, 10, zero)
-                                    .arg(machineReadableSeparator)
-                                    .arg(hm, 2, 10, zero)
-                                    .arg(machineReadableSeparator)
-                                    .arg(hs, 2, 10, zero);
+               .arg(machineReadableSeparator)
+               .arg(hm, 2, 10, zero)
+               .arg(machineReadableSeparator)
+               .arg(hs, 2, 10, zero);
 
     if (highPrecision)
     {
         double sec = second() + msecond() / 1000.;
         return QString("%1h %2m %L3s").arg(hour(), 2, 10, zero)
-                                     .arg(minute(), 2, 10, zero)
-                                     .arg(sec, 2, 'f', 2, zero);
+               .arg(minute(), 2, 10, zero)
+               .arg(sec, 2, 'f', 2, zero);
     }
 
     return QString("%1h %2m %3s").arg(hh, 2, 10, zero)
-                                 .arg(hm, 2, 10, zero)
-                                 .arg(hs, 2, 10, zero);
+           .arg(hm, 2, 10, zero)
+           .arg(hs, 2, 10, zero);
 
 #if 0
     QString dummy;
@@ -468,9 +469,10 @@ QDataStream &operator<<(QDataStream &out, const dms &d)
     return out;
 }
 
-QDataStream &operator>>(QDataStream &in, dms &d){
-   double D;
-   in >> D;
-   d = dms(D);
-   return in;
+QDataStream &operator>>(QDataStream &in, dms &d)
+{
+    double D;
+    in >> D;
+    d = dms(D);
+    return in;
 }

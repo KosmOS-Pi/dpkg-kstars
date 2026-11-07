@@ -27,11 +27,14 @@ class OpsAstrometryIndexFiles : public QDialog, public Ui::OpsAstrometryIndexFil
         virtual ~OpsAstrometryIndexFiles() override = default;
 
         Q_SCRIPTABLE void downloadSingleIndexFile(const QString &indexFileName);
+        Q_SCRIPTABLE void processIndexFile(const QString &indexSeriesName, bool install, bool showWarnings = true);
+        Q_SCRIPTABLE void installIndexFile(const QString &name);
+        Q_SCRIPTABLE void removeIndexFile(const QString &name);
 
     protected:
         void showEvent(QShowEvent *) override;
 
-    public slots:
+    public Q_SLOTS:
         void slotUpdate();
         void slotOpenIndexFileDirectory();
         void downloadOrDeleteIndexFiles(bool checked);
@@ -40,7 +43,7 @@ class OpsAstrometryIndexFiles : public QDialog, public Ui::OpsAstrometryIndexFil
         void updateIndexDirectoryList();
         void setCheckBoxStateProgrammatically(QCheckBox* checkbox, bool checked);
 
-    signals:
+    Q_SIGNALS:
         void newDownloadProgress(QString info);
 
     private:
@@ -53,6 +56,7 @@ class OpsAstrometryIndexFiles : public QDialog, public Ui::OpsAstrometryIndexFil
         void disconnectDownload(QMetaObject::Connection *cancelConnection, QMetaObject::Connection *replyConnection,
                                 QMetaObject::Connection *percentConnection);
         QString findFirstWritableDir();
+        void logInstalledIndexFiles();
 
         KConfigDialog *m_ConfigDialog { nullptr };
         Align *alignModule { nullptr };

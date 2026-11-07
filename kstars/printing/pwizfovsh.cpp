@@ -54,8 +54,8 @@ void PWizFovShUI::slotDetails()
     if (m_ParentWizard->getShBeginObject())
     {
         QPointer<DetailDialog> detailDlg(new DetailDialog(m_ParentWizard->getShBeginObject(),
-                                                          KStars::Instance()->data()->ut(),
-                                                          KStars::Instance()->data()->geo(), this));
+                                         KStars::Instance()->data()->ut(),
+                                         KStars::Instance()->data()->geo(), this));
         detailDlg->exec();
         delete detailDlg;
     }
@@ -69,7 +69,7 @@ void PWizFovShUI::slotBeginCapture()
 void PWizFovShUI::setupWidgets()
 {
     QStringList fovNames;
-    foreach (FOV *fov, KStarsData::Instance()->getAvailableFOVs())
+    for (auto fov : KStarsData::Instance()->getAvailableFOVs())
     {
         fovNames.append(fov->name());
     }

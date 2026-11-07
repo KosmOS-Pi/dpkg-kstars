@@ -76,7 +76,7 @@ Capture::Capture()
 
     QDBusConnection::sessionBus().registerObject("/KStars/Ekos/Capture", this);
     QPointer<QDBusInterface> ekosInterface = new QDBusInterface("org.kde.kstars", "/KStars/Ekos", "org.kde.kstars.Ekos",
-            QDBusConnection::sessionBus(), this);
+        QDBusConnection::sessionBus(), this);
 
     // Connecting DBus signals
     QDBusConnection::sessionBus().connect("org.kde.kstars", "/KStars/Ekos", "org.kde.kstars.Ekos", "newModule", this,
@@ -140,6 +140,21 @@ QSharedPointer<Camera> Capture::addCamera()
     connect(newCamera.get(), &Camera::newLocalPreview, this, &Capture::newLocalPreview);
     connect(newCamera.get(), &Camera::dslrInfoRequested, this, &Capture::dslrInfoRequested);
     connect(newCamera.get(), &Camera::trainChanged, this, &Capture::trainChanged);
+    connect(newCamera.get(), &Camera::trainChanged, this, [this]()
+    {
+        // Deliberately not capturing the QSharedPointer<Camera> here: doing
+        // so made this connection -- stored inside the Camera object's own
+        // connection list -- hold a strong reference back to itself, a cycle
+        // that outlives Qt's parent-child teardown of the tab widget and
+        // crashed in ~Camera()/~Focus() on shutdown. sender() is valid for
+        // the duration of this call regardless.
+        auto *cam = qobject_cast<Camera *>(sender());
+        if (!cam)
+            return;
+        const QString device = resolveCameraDevice(cam->opticalTrain());
+        if (!device.isEmpty())
+            emit cameraDeviceActive(device);
+    });
     connect(newCamera.get(), &Camera::settingsUpdated, this, &Capture::settingsUpdated);
     connect(newCamera.get(), &Camera::filterManagerUpdated, this, &Capture::filterManagerUpdated);
     connect(newCamera.get(), &Camera::newFilterStatus, this, &Capture::newFilterStatus);
@@ -169,17 +184,43 @@ QSharedPointer<Camera> Capture::addCamera()
     if (train != "")
         newCamera->opticalTrainCombo->setCurrentText(train);
 
+    //ensure that the rotator control panels are using the correct devices of the optical train
+    for (auto cam : cameras())
+    {
+        if (cam->devices()->rotator() && cam->m_RotatorControlPanel)
+        {
+            cam->m_RotatorControlPanel->initRotator( cam->opticalTrain(), cam->devices(), cam->devices()->rotator() );
+        }
+    }
+
     moduleState()->addCamera(newCamera);
     // update the tab text
     updateCamera(tabIndex, true);
+    {
+        const QString device = resolveCameraDevice(newCamera->opticalTrain());
+        if (!device.isEmpty())
+            emit cameraDeviceActive(device);
+    }
 
     return newCamera;
+}
+
+QString Capture::resolveCameraDevice(const QString &train) const
+{
+    if (train.isEmpty() || train == "--")
+        return QString();
+    auto camera = OpticalTrainManager::Instance()->getCamera(train);
+    // No train-name fallback here (unlike Analyze's own resolveCameraDevice(),
+    // used once real data already exists for the device): this is called as
+    // soon as a tab appears, often before its camera has connected, and the
+    // train name is not a device name.
+    return camera ? camera->getDeviceName() : QString();
 }
 
 const QString Capture::findUnusedOpticalTrain()
 {
     QList<QString> names = OpticalTrainManager::Instance()->getTrainNames();
-    foreach(auto cam, cameras())
+    for (auto cam : cameras())
         names.removeAll(cam->opticalTrain());
 
     if (names.isEmpty())
@@ -311,13 +352,13 @@ void Capture::appendLogText(const QString &text)
 
     qCInfo(KSTARS_EKOS_CAPTURE) << text;
 
-    emit newLog(text);
+    Q_EMIT newLog(text);
 }
 
 void Capture::clearLog()
 {
     m_LogText.clear();
-    emit newLog(QString());
+    Q_EMIT newLog(QString());
 }
 
 void Capture::setFocusTemperatureDelta(double focusTemperatureDelta, double absTemperture, const QString &trainname)
@@ -358,6 +399,23 @@ void Capture::setCapturedFramesMap(const QString &signature, int count, QString 
     }
     // camera found, set the captured frames map
     cam->state()->setCapturedFramesCount(signature, count);
+}
+
+bool Capture::setPicturesDirectory(const QString &path)
+{
+    QFileInfo info(path);
+    if (info.exists() && info.isDir())
+    {
+        Options::setCaptureDirectory(path);
+        mainCamera()->fileDirectoryT->setText(path);
+        return true;
+    }
+    return false;
+}
+
+QString Capture::getPicturesDirectory()
+{
+    return mainCamera()->fileDirectoryT->text();
 }
 
 void Capture::setAlignStatus(AlignState newstate)
@@ -444,6 +502,9 @@ void Ekos::Capture::closeCameraTab(int tabIndex)
     moduleState()->removeCamera(tabIndex);
     // select the next one on the left
     cameraTabs->setCurrentIndex(std::max(0, tabIndex - 1));
+    // Deliberately no cameraDeviceActive() update here: closing a tab
+    // shouldn't make its earlier events disappear from listeners like
+    // Analyze that only ever add devices, never remove them.
 }
 
 void Capture::checkCloseCameraTab(int tabIndex)
@@ -549,7 +610,10 @@ void Capture::setMountStatus(ISD::Mount::Status newState)
         default:
             if (mainCameraState()->isBusy() == false)
             {
-                mainCamera()->previewB->setEnabled(true);
+                // Preview capture is not meaningful for the Video frame type
+                const bool isVideo = mainCamera()->captureTypeS->currentText() == CAPTURE_TYPE_VIDEO;
+                mainCamera()->previewB->setEnabled(!isVideo);
+                mainCamera()->loopB->setEnabled(!isVideo);
                 if (mainCameraDevices()->getActiveCamera())
                     mainCamera()->liveVideoB->setEnabled(mainCameraDevices()->getActiveCamera()->hasVideoStream());
                 mainCamera()->startB->setEnabled(true);
@@ -564,8 +628,24 @@ void Capture::setAlignResults(double solverPA, double ra, double de, double pixs
     Q_UNUSED(ra)
     Q_UNUSED(de)
     Q_UNUSED(pixscale)
-    if (mainCameraDevices()->rotator() && mainCamera()->m_RotatorControlPanel)
-        mainCamera()->m_RotatorControlPanel->refresh(solverPA);
+
+    // Informational only — update the UI (gauges, spinboxes) without commanding the rotator.
+    // Actual rotation commands come through commandRotator().
+    for (auto cam : cameras())
+    {
+        if (cam->devices()->rotator() && cam->m_RotatorControlPanel)
+            cam->m_RotatorControlPanel->refresh(solverPA);
+    }
+}
+
+void Capture::commandRotator(double targetPA)
+{
+    // Explicit rotation command from the Align module's checkIfRotationRequired.
+    for (auto cam : cameras())
+    {
+        if (cam->devices()->rotator() && cam->m_RotatorControlPanel)
+            cam->m_RotatorControlPanel->commandRotator(targetPA);
+    }
 }
 
 void Capture::setMeridianFlipState(QSharedPointer<MeridianFlipState> newstate)
@@ -597,7 +677,9 @@ bool Capture::setCoolerControl(bool enable)
 
 void Capture::removeDevice(const QSharedPointer<ISD::GenericDevice> &device)
 {
-    process()->removeDevice(device);
+    // Each camera tab holds its own devices
+    for (auto &cam : cameras())
+        cam->process()->removeDevice(device);
 }
 
 QString Capture::getTargetName()

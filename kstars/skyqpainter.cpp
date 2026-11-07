@@ -849,6 +849,9 @@ bool SkyQPainter::drawHips(bool useCache)
     else
     {
         m_HiPSImage.reset(new QImage(w, h, QImage::Format_ARGB32_Premultiplied));
+        // QImage does not initialize its pixel buffer. Tiles that are missing or still loading leave
+        // their area untouched, so clear it to avoid drawing uninitialized memory as noise.
+        m_HiPSImage->fill(Qt::transparent);
         bool rendered     = m_hipsRender->render(w, h, m_HiPSImage.data(), m_proj);
         if (rendered)
             drawImage(viewport(), *m_HiPSImage.data());
@@ -918,7 +921,7 @@ bool SkyQPainter::drawImageOverlay(const QList<ImageOverlay> *imageOverlays, boo
 
         bool visible;
         QPointF pos  = m_proj->toScreen(&coord, true, &visible);
-        if (!visible || isnan(pos.x()) || isnan(pos.y()))
+        if (!visible || std::isnan(pos.x()) || std::isnan(pos.y()))
             continue;
 
         const auto PA = (orientation < 0) ? orientation + 360 : orientation;
@@ -1238,7 +1241,7 @@ void SkyQPainter::drawDeepSkySymbol(const QPointF &pos, int type, float size, fl
 
 void SkyQPainter::drawObservingList(const QList<SkyObject *> &obs)
 {
-    foreach (SkyObject *obj, obs)
+    for (auto obj : obs)
     {
         bool visible = false;
         QPointF o    = m_proj->toScreen(obj, true, &visible);

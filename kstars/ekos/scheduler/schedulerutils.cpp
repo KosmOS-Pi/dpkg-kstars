@@ -4,14 +4,19 @@
     SPDX-License-Identifier: GPL-2.0-or-later
 */
 
+#include "scheduler.h"
 #include "schedulerutils.h"
 #include "schedulerjob.h"
 #include "schedulermodulestate.h"
 #include "ekos/capture/sequencejob.h"
+#include "ekos/auxiliary/opticaltrainmanager.h"
+#include "ekos/manager.h"
 #include "Options.h"
 #include "skypoint.h"
 #include "kstarsdata.h"
 #include <ekos_scheduler_debug.h>
+
+#include "schedulerprocess.h"
 
 namespace Ekos
 {
@@ -346,6 +351,9 @@ void SchedulerUtils::updateLightFramesRequired(SchedulerJob * oneJob, const QLis
 
 QSharedPointer<SequenceJob> SchedulerUtils::processSequenceJobInfo(XMLEle * root, SchedulerJob * schedJob)
 {
+    QString opticalTrain;
+    QString cameraname;
+
     QSharedPointer<SequenceJob> job = QSharedPointer<SequenceJob>(new SequenceJob(root, schedJob->getName()));
     if (schedJob)
     {
@@ -353,35 +361,101 @@ QSharedPointer<SequenceJob> SchedulerUtils::processSequenceJobInfo(XMLEle * root
             schedJob->setLightFramesRequired(true);
         if (job->getCalibrationPreAction() & CAPTURE_PREACTION_PARK_MOUNT)
             schedJob->setCalibrationMountPark(true);
+
+        // Retrieve the optical train name from the scheduler job or from the Capture module via DBus
+        opticalTrain = schedJob->getOpticalTrain(); // Get the optical train name from the scheduler job
+        // If the optical train is not set in the scheduler job, try to retrieve it from the SchedulerProcess.
+        // Only ask an existing Ekos Manager: creating it here, e.g. while evaluating jobs before Ekos was
+        // opened, builds the whole Ekos window, and without Ekos there is no capture module to ask anyway.
+        if (opticalTrain.isEmpty() && Ekos::Manager::hasInstance())
+        {
+            auto process = Ekos::Manager::Instance()->schedulerModule()->process();
+
+            opticalTrain = process->getOpticalTranName();
+        }
+
+        // Retrieve the camera name from the optical train
+        if (opticalTrain.isEmpty() == false)
+        {
+            ISD::Camera *camera = OpticalTrainManager::Instance()->getCamera(opticalTrain);
+            if (camera)
+            {
+                cameraname = camera->getDeviceName();
+            }
+        }
     }
 
     auto placeholderPath = Ekos::PlaceholderPath();
-    placeholderPath.processJobInfo(job.get());
+    placeholderPath.processJobInfo(job.get(), opticalTrain, cameraname);
 
     return job;
+}
+
+// Cache structure for sequence queue file content to avoid repeated disk I/O.
+// Key: file path, Value: { modification time, raw file content }
+struct SequenceQueueCacheEntry
+{
+    QDateTime lastModified;
+    QByteArray content;
+};
+static QMap<QString, SequenceQueueCacheEntry> s_sequenceQueueCache;
+
+void SchedulerUtils::clearSequenceQueueCache()
+{
+    s_sequenceQueueCache.clear();
 }
 
 bool SchedulerUtils::loadSequenceQueue(const QString &fileURL, SchedulerJob *schedJob,
                                        QList<QSharedPointer<SequenceJob>> &jobs, bool &hasAutoFocus, ModuleLogger * logger)
 {
-    QFile sFile;
-    sFile.setFileName(fileURL);
+    // Read file content from cache or disk.
+    // On resource-constrained systems (e.g. Raspberry Pi / StellarMate), repeatedly reading
+    // the same .esq file from disk for each of N scheduler jobs creates O(N) disk I/O overhead
+    // per scheduler evaluation cycle. With 80 jobs this adds 9-10 minutes of pure overhead
+    // between each capture frame. Caching the file content in memory eliminates the disk I/O.
+    QByteArray fileContent;
+    QFileInfo fileInfo(fileURL);
 
-    if (!sFile.open(QIODevice::ReadOnly))
+    if (!fileInfo.exists())
     {
         if (logger != nullptr) logger->appendLogText(i18n("Unable to open sequence queue file '%1'", fileURL));
         return false;
     }
 
+    auto it = s_sequenceQueueCache.find(fileURL);
+    if (it != s_sequenceQueueCache.end() && it->lastModified == fileInfo.lastModified())
+    {
+        // Cache hit - use in-memory content
+        fileContent = it->content;
+    }
+    else
+    {
+        // Cache miss or file modified - read from disk and update cache
+        QFile sFile(fileURL);
+        if (!sFile.open(QIODevice::ReadOnly))
+        {
+            if (logger != nullptr) logger->appendLogText(i18n("Unable to open sequence queue file '%1'", fileURL));
+            return false;
+        }
+        fileContent = sFile.readAll();
+        sFile.close();
+
+        SequenceQueueCacheEntry entry;
+        entry.lastModified = fileInfo.lastModified();
+        entry.content = fileContent;
+        s_sequenceQueueCache[fileURL] = entry;
+    }
+
+    // Parse the XML from the in-memory buffer
     LilXML *xmlParser = newLilXML();
     char errmsg[MAXRBUF];
     XMLEle *root = nullptr;
     XMLEle *ep   = nullptr;
-    char c;
 
-    while (sFile.getChar(&c))
+    hasAutoFocus = false;
+    for (int i = 0; i < fileContent.size(); ++i)
     {
-        root = readXMLEle(xmlParser, c, errmsg);
+        root = readXMLEle(xmlParser, fileContent[i], errmsg);
 
         if (root)
         {
@@ -400,7 +474,6 @@ bool SchedulerUtils::loadSequenceQueue(const QString &fileURL, SchedulerJob *sch
                         {
                             schedJob->setInitialFilter(firstJob->getCoreProperty(SequenceJob::SJ_Filter).toString());
                         }
-
                     }
                 }
             }
@@ -414,6 +487,7 @@ bool SchedulerUtils::loadSequenceQueue(const QString &fileURL, SchedulerJob *sch
         }
     }
 
+    delLilXML(xmlParser);
     return true;
 }
 
@@ -466,7 +540,7 @@ bool SchedulerUtils::estimateJobTime(SchedulerJob * schedJob, const CapturedFram
                                    completedIterations);
     schedJob->setCompletedIterations(completedIterations);
     // Loop through sequence jobs to calculate the number of required frames and estimate duration.
-    foreach (auto seqJob, seqJobs)
+    for (auto seqJob : seqJobs)
     {
         // FIXME: find a way to actually display the filter name.
         QString seqName = i18n("Job '%1' %2x%3\" %4", schedJob->getName(), seqJob->getCoreProperty(SequenceJob::SJ_Count).toInt(),
@@ -530,7 +604,7 @@ bool SchedulerUtils::estimateJobTime(SchedulerJob * schedJob, const CapturedFram
                                               captures_completed).arg(QFileInfo(signature).path());
 
             // Enumerate sequence jobs to check how many captures are completed overall in the same storage as the current one
-            foreach (auto prevSeqJob, seqJobs)
+            for (auto prevSeqJob : seqJobs)
             {
                 // Enumerate seqJobs up to the current one
                 if (seqJob == prevSeqJob)
@@ -586,9 +660,9 @@ bool SchedulerUtils::estimateJobTime(SchedulerJob * schedJob, const CapturedFram
             unsigned int const captures_to_go = captures_required - captures_completed;
             const double secsPerCapture = (seqJob->getCoreProperty(SequenceJob::SJ_Exposure).toDouble() +
                                            (seqJob->getCoreProperty(SequenceJob::SJ_Delay).toInt() / 1000.0));
-            totalImagingTime += fabs(secsPerCapture * captures_to_go);
-            imagingTimePerRepeat += fabs(secsPerCapture * seqJob->getCoreProperty(SequenceJob::SJ_Count).toInt());
-            imagingTimeLeftThisRepeat += fabs(secsPerCapture * capturesLeftThisRepeat);
+            totalImagingTime += std::abs(secsPerCapture * captures_to_go);
+            imagingTimePerRepeat += std::abs(secsPerCapture * seqJob->getCoreProperty(SequenceJob::SJ_Count).toInt());
+            imagingTimeLeftThisRepeat += std::abs(secsPerCapture * capturesLeftThisRepeat);
             /* If we have light frames to process, add focus/dithering delay */
             if (seqJob->getFrameType() == FRAME_LIGHT)
             {

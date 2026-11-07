@@ -91,7 +91,7 @@ void Camera::startFraming()
 void Camera::updateDownloadProgress(double downloadTimeLeft, const QString &devicename)
 {
     frameRemainingTime->setText(state()->imageCountDown().toString("hh:mm:ss"));
-    emit newDownloadProgress(downloadTimeLeft, devicename);
+    Q_EMIT newDownloadProgress(downloadTimeLeft, devicename);
 }
 
 void Camera::updateCaptureCountDown(int deltaMillis)
@@ -166,8 +166,8 @@ void Camera::processingFITSfinished(bool success)
 
 void Camera::captureRunning()
 {
-    emit captureStarting(activeJob()->getCoreProperty(SequenceJob::SJ_Exposure).toDouble(),
-                         activeJob()->getCoreProperty(SequenceJob::SJ_Filter).toString());
+    Q_EMIT captureStarting(activeJob()->getCoreProperty(SequenceJob::SJ_Exposure).toDouble(),
+                           activeJob()->getCoreProperty(SequenceJob::SJ_Filter).toString(), opticalTrain());
     if (isActiveJobPreview())
         frameInfoLabel->setText("Expose (-/-):");
     else if (activeJob()->getFrameType() != FRAME_VIDEO)
@@ -260,7 +260,7 @@ void Camera::setTargetName(const QString &newTargetName)
                 state()->allJobs().at(pos)->setCoreProperty(SequenceJob::SJ_TargetName, newTargetName);
         }
 
-        emit captureTarget(newTargetName);
+        Q_EMIT captureTarget(newTargetName);
     }
 }
 
@@ -293,12 +293,15 @@ void Camera::updateStartButtons(bool start, bool pause)
 
 void Camera::setBusy(bool enable)
 {
-    previewB->setEnabled(!enable);
-    loopB->setEnabled(!enable);
+    // Preview and loop capture stay disabled for the Video frame type even once busy
+    // (e.g. slewing) clears, since they are not meaningful for video recording.
+    const bool isVideo = captureTypeS->currentText() == CAPTURE_TYPE_VIDEO;
+    previewB->setEnabled(!enable && !isVideo);
+    loopB->setEnabled(!enable && !isVideo);
     opticalTrainCombo->setEnabled(!enable);
     trainB->setEnabled(!enable);
 
-    foreach (QAbstractButton * button, queueEditButtonGroup->buttons())
+    for (auto button : queueEditButtonGroup->buttons())
         button->setEnabled(!enable);
 }
 
