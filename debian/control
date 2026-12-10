@@ -1,7 +1,8 @@
 Source: kstars
 Section: misc
 Priority: optional
-Maintainer: Matteo Piscitelli <matteo@matteopiscitelli.it>
+Maintainer: KosmOS Packaging Team <packages@kosmos-pi.org>
+Uploaders: Matteo Piscitelli <matteo@kosmos-pi.org>
 Build-Depends:
  cmake,
  debhelper-compat (= 13),
