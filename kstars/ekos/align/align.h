@@ -10,6 +10,7 @@
 #pragma once
 
 #include "ui_align.h"
+#include "aligndiagnosis.h"
 #include "ekos/ekos.h"
 #include "indi/indicamera.h"
 #include "indi/indistd.h"
@@ -50,6 +51,7 @@ namespace Ekos
 {
 class AstrometryParser;
 class DarkProcessor;
+class DiagnosisManager;
 class FilterManager;
 class RemoteAstrometryParser;
 class OpsAstrometry;
@@ -170,6 +172,15 @@ class Align : public QWidget, public Ui::Align
         Q_SCRIPTABLE Ekos::AlignState status()
         {
             return state;
+        }
+
+        /** DBUS interface function.
+             * Returns why the last alignment failed or was aborted.
+             * @return Returns an Ekos::AlignFailReason value, 0 (None) if the last alignment did not fail.
+             */
+        Q_SCRIPTABLE int lastFailReason() const
+        {
+            return static_cast<int>(m_FailReason);
         }
 
         /** DBUS interface function.
@@ -419,15 +430,17 @@ class Align : public QWidget, public Ui::Align
         /**
          * @brief Stop aligning
          * @param mode stop mode (abort or suspend)
+         * @param reason why Align stops, recorded when mode is ALIGN_ABORTED or ALIGN_FAILED. A user or a client
+         * stopping Align is AlignFailReason::UserAbort, which gets no diagnosis.
          */
-        void stop(Ekos::AlignState mode);
+        void stop(Ekos::AlignState mode, Ekos::AlignFailReason reason = Ekos::AlignFailReason::UserAbort);
 
         /** DBUS interface function.
              * Aborts the solving operation, handle outside of the align module.
              */
         Q_SCRIPTABLE Q_NOREPLY void abort()
         {
-            stop(ALIGN_ABORTED);
+            stop(ALIGN_ABORTED, AlignFailReason::UserAbort);
         }
 
         /**
@@ -605,6 +618,27 @@ class Align : public QWidget, public Ui::Align
             return opsAlign;
         }
 
+        ////////////////////////////////////////////////////////////////////
+        /// Diagnosis
+        ////////////////////////////////////////////////////////////////////
+
+        /**
+         * @brief collectDiagnosisFacts What Align knows now, for the failure diagnosis.
+         */
+        AlignFacts collectDiagnosisFacts() const;
+
+        /**
+         * @brief registerDiagnosis Register Align and the actions behind its auto items with the diagnosis manager.
+         * Align submits a report to it whenever it fails for a reason other than a user abort.
+         */
+        void registerDiagnosis(DiagnosisManager *manager);
+
+        /** Solver runs of the current alignment, cleared when a new alignment starts. */
+        const QList<AlignAttempt> &solverAttempts() const
+        {
+            return m_Attempts;
+        }
+
     private Q_SLOTS:
         // Solver timeout
         void checkRemoteAlignmentTimeout();
@@ -688,6 +722,14 @@ class Align : public QWidget, public Ui::Align
 
         // Astrometry index files progress
         void newDownloadProgress(QString info);
+
+        /**
+         * @brief indexDownloadFinished An index file install request ended.
+         * @param series name passed to the install request, e.g. "index-5205-*.fits"
+         * @param ok true if the whole series was written
+         * @param error an IndexFiles::DownloadError value
+         */
+        void indexDownloadFinished(const QString &series, bool ok, int error);
 
         // Mount model progress update
         void mountModelProgressUpdated(const QVariantMap &settings);
@@ -776,6 +818,18 @@ class Align : public QWidget, public Ui::Align
         uint8_t getSolverDownsample(uint16_t binnedW);
 
         /**
+         * @brief resetBlindSolving Forget the solver retries without constraints, so the next solve
+         * starts with all constraints and may retry without them again.
+         */
+        void resetBlindSolving();
+
+        /**
+         * @brief selectedSolverProfile The StellarSolver profile selected in the options, or the default profile
+         * if the selected index is out of range.
+         */
+        SSolver::Parameters selectedSolverProfile() const;
+
+        /**
              * @brief setWCSEnabled enables/disables World Coordinate System settings in the CCD driver.
              * @param enable true to enable WCS, false to disable.
              */
@@ -784,7 +838,6 @@ class Align : public QWidget, public Ui::Align
         void resizeEvent(QResizeEvent *event) override;
 
         KPageWidgetItem *m_IndexFilesPage;
-        QString savedOptionsProfiles;
 
         /**
          * @brief React when a mount motion has been detected
@@ -861,6 +914,8 @@ class Align : public QWidget, public Ui::Align
         BlindState useBlindScale {BLIND_IDLE};
         /// Was solving with position off used?
         BlindState useBlindPosition {BLIND_IDLE};
+        /// Was solving with both scale and position off used?
+        BlindState useBlindScaleAndPosition {BLIND_IDLE};
         /// Was solving with dynamic threshold off used?
         BlindState useBlindDynamicThreshold {BLIND_IDLE};
         // FOV
@@ -915,6 +970,11 @@ class Align : public QWidget, public Ui::Align
         // Only wait this many milliseconds for slew to start.
         // Otherwise assume it has begun.
         static constexpr int MAX_WAIT_FOR_SLEW_START_MSEC = 10000;
+        // A slew that ends with the mount idle instead of tracking (e.g. stopped at a limit) gets this long to
+        // start tracking. Then the alignment fails instead of waiting for tracking forever.
+        static constexpr int MAX_WAIT_FOR_TRACKING_MSEC = 10000;
+        QTimer m_SlewEndedIdleTimer;
+        void checkSlewEndedIdle();
         // Mount's reported RA/DE (raw property values) right before the last Slew() was
         // commanded. Lets the ALIGN_SLEWING/IPS_OK handler recognize a fresh completion even
         // when no IPS_BUSY was ever observed for that slew.
@@ -952,7 +1012,12 @@ class Align : public QWidget, public Ui::Align
         uint8_t m_CaptureErrorCounter { 0 };
         uint8_t m_DeviceRestartCounter { 0 };
         uint8_t m_SlewErrorCounter { 0 };
-        bool m_resetCaptureTimeoutCounter = false;
+        /// m_CaptureTimer runs a delay before the next captureAndSolve(), not an exposure timeout
+        bool m_CaptureRetryPending { false };
+        /// Time waited for busy devices (dome, focuser, rotator) before the current capture
+        QElapsedTimer m_DeviceBusyTimer;
+        /// Waits for a busy rotator before the current capture, to space out the retries
+        uint8_t m_RotatorWaitCounter { 0 };
 
         QTimer m_CaptureTimer;
 
@@ -1062,5 +1127,64 @@ class Align : public QWidget, public Ui::Align
 
         void resetDynamicThreshold();
         static constexpr double DYNAMIC_THRESHOLD_STARS {100};
+
+        ////////////////////////////////////////////////////////////////////
+        /// Diagnosis
+        ////////////////////////////////////////////////////////////////////
+
+        /**
+         * @brief failCaptureAndSolve End a captureAndSolve() call that cannot start: set ALIGN_FAILED with the reason
+         * and diagnose it.
+         * @return false, the value captureAndSolve() returns
+         */
+        bool failCaptureAndSolve(AlignFailReason reason);
+
+        /**
+         * @brief scheduleCaptureAndSolve Run captureAndSolve(false) after a delay, e.g. to let the mount settle or to
+         * wait for a busy device. The delay is not an exposure timeout, so it never leads to a camera driver restart.
+         * @param delayMs delay in milliseconds
+         */
+        void scheduleCaptureAndSolve(int delayMs);
+
+        /**
+         * @brief waitForBusyDevice Retry captureAndSolve() after a delay because another device (dome, focuser,
+         * rotator) is busy. Align gives up once it has waited maxWaitSeconds in total before this capture.
+         * @param delayMs delay before the retry, in milliseconds
+         * @param maxWaitSeconds total wait before Align gives up
+         * @param reason failure reason when Align gives up
+         * @param error message to log when Align gives up
+         * @return the value captureAndSolve() returns: true while waiting, false once Align gave up
+         */
+        bool waitForBusyDevice(int delayMs, int maxWaitSeconds, AlignFailReason reason, const QString &error);
+
+        /**
+         * @brief resetBusyWait Forget the waits for busy devices, when a capture starts or Align stops.
+         */
+        void resetBusyWait();
+
+        /**
+         * @brief recordFailure Remember why Align failed and submit a diagnosis unless it was a user abort.
+         * Solver failures first measure the failed frame, in a background thread.
+         */
+        void recordFailure(AlignFailReason reason, const std::optional<AlignFacts> &facts = std::nullopt);
+
+        /** Build the report from the facts and submit it. */
+        void submitDiagnosis(const AlignFacts &facts);
+
+        /** Measure the stars of the frame that failed to solve in the background, then submit the diagnosis. */
+        void measureFailedFrame(AlignFailReason reason);
+
+        /** The manager set by registerDiagnosis(), or nullptr. */
+        DiagnosisManager *diagnosisManager() const;
+
+        AlignFailReason m_FailReason { AlignFailReason::None };
+        QList<AlignAttempt> m_Attempts;
+        std::optional<ImageStats> m_FailedImageStats;
+        AlignFacts m_LastDiagnosisFacts;
+        /// Blind pass of the solve that is running: "", "scale", "position", "scale_position" or "dynamic_threshold"
+        QString m_CurrentBlindPass;
+        /// Set by solverDone() when the polar alignment assistant gave up on a failed solve
+        bool m_PahSolveFailed { false };
+        QPointer<DiagnosisManager> m_DiagnosisManager;
 };
 }

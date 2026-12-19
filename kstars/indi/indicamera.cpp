@@ -1024,12 +1024,12 @@ void Camera::updateUploadSettings(const QString &uploadDirectory, const QString 
             auto posixDirectory = uploadDirectory;
             // N.B. Need to convert any Windows directory separators / to Posix separators /
             posixDirectory.replace(QDir::separator(), "/");
-            dirT->setText(posixDirectory.toLatin1().constData());
+            dirT->setText(posixDirectory.toUtf8().constData());
         }
 
         auto prefixT = uploadSettingsTP.findWidgetByName("UPLOAD_PREFIX");
         if (prefixT)
-            prefixT->setText(uploadFile.toLatin1().constData());
+            prefixT->setText(uploadFile.toUtf8().constData());
 
         sendNewProperty(uploadSettingsTP);
     }
@@ -1455,6 +1455,17 @@ bool Camera::startFramesRecording(uint32_t frames)
     sendNewProperty(svp);
 
     return true;
+}
+
+bool Camera::isRecording()
+{
+    INDI::PropertySwitch svp = getSwitch("RECORD_STREAM");
+
+    if (!svp || svp.getState() != IPS_BUSY)
+        return false;
+
+    auto recordSwitch = svp.findOnSwitch();
+    return recordSwitch != nullptr && !recordSwitch->isNameMatch("RECORD_OFF");
 }
 
 bool Camera::stopRecording()

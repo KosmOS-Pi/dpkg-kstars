@@ -37,6 +37,7 @@
 #include "skycomponents/constellationboundarylines.h"
 #include "auxiliary/ksnotification.h"
 #include "auxiliary/robuststatistics.h"
+#include "auxiliary/cdsmirrors.h"
 
 #include <KFormat>
 #include <QApplication>
@@ -460,7 +461,22 @@ bool FITSData::loadStack(const QStringList &inDir, const StackData &params)
     m_LiveStackData.batchMode = m_StackBatchMode;
     m_StackNumInMemAuto = params.numInMem <= 0;
     m_StackBatchCount = m_StackFirstBatchSize = 0;
-    m_StackSavedFrameCount = 0;  // Reset frame counter for new stacking session
+    // Number saved stacked frames after any already in the output directory: a stack that
+    // is stopped and started again the same night writes to the same directory, and starting
+    // at 0 again would overwrite the frames the client has already received.
+    m_StackSavedFrameCount = 0;
+    if (!params.outputDirectory.isEmpty())
+    {
+        static const QRegularExpression savedFrame(QStringLiteral("^stacked_frame_(\\d+)\\.fits$"));
+        const QStringList saved = QDir(params.outputDirectory).entryList({QStringLiteral("stacked_frame_*.fits")},
+                                  QDir::Files);
+        for (const QString &name : saved)
+        {
+            const auto match = savedFrame.match(name);
+            if (match.hasMatch())
+                m_StackSavedFrameCount = std::max(m_StackSavedFrameCount, match.captured(1).toInt() + 1);
+        }
+    }
     if (!initStackChannels(inDir, params.masterDark, params.masterFlat))
         return true;
 
@@ -493,6 +509,7 @@ bool FITSData::loadStack(const QStringList &inDir, const StackData &params)
     m_StackDirWatcher.reset(new FITSDirWatcher(nullptr));
     connect(m_StackDirWatcher.get(), &FITSDirWatcher::newFilesDetected, this, &FITSData::newStackSubs);
 
+    m_StackDirWatcher->setIgnoreFilesBefore(m_LiveStackData.ignoreFilesBefore);
     m_StackDirWatcher->watchDirs(getUniqueStackDirs());
     QVector<LiveStackFile> subs = m_StackDirWatcher->getCurrentFiles();
     // A batch stacks what is there now. The watcher stays (its file list is the progress
@@ -3203,7 +3220,29 @@ bool FITSData::loadFITSImage(const QByteArray &buffer, const bool isCompressed)
 
     // Only check for debayed IF the original naxes[2] is 1
     // which is for single channels.
-    if (naxes[2] == 1 && m_Statistics.channels == 1 && Options::autoDebayer() && checkDebayerFITS())
+    const bool mosaic = naxes[2] == 1 && m_Statistics.channels == 1 && Options::autoDebayer();
+
+    // A frame just captured into memory is only debayered for display: the camera saves the raw data.
+    // Keep that from costing more memory than it is worth, see BayerUtils::previewDebayerMode().
+    PreviewDebayer previewMode = PreviewDebayer::Full;
+    m_SuperpixelPreview = false;
+    if (mosaic && !buffer.isEmpty() && (m_Mode == FITS_NORMAL || m_Mode == FITS_CALIBRATE))
+    {
+        QVariant frameType;
+        if (!getRecordValue("FRAME", frameType))
+            getRecordValue("IMAGETYP", frameType);
+        const double fullDebayerBytes = 2.0 * m_Statistics.samples_per_channel * 3 * m_Statistics.bytesPerPixel;
+        const double availableBytes = KSUtils::getAvailableRAM();
+        previewMode = BayerUtils::previewDebayerMode(frameType.toString(), fullDebayerBytes, availableBytes);
+
+        if (previewMode == PreviewDebayer::None && !frameType.toString().contains("dark", Qt::CaseInsensitive)
+                && !frameType.toString().contains("bias", Qt::CaseInsensitive))
+            qCWarning(KSTARS_FITS) << "Not enough memory to debayer the preview, showing the raw frame. Required:"
+                                   << KFormat().formatByteSize(fullDebayerBytes) << "Available:"
+                                   << KFormat().formatByteSize(availableBytes);
+    }
+
+    if (mosaic && previewMode != PreviewDebayer::None && checkDebayerFITS())
     {
         // Save bayer image on disk in case we need to save it later since debayer destorys this data
         if (m_isTemporary && m_TemporaryDataFile.open())
@@ -3213,13 +3252,14 @@ bool FITSData::loadFITSImage(const QByteArray &buffer, const bool isCompressed)
             m_Filename = m_TemporaryDataFile.fileName();
         }
 
-        if (debayer())
+        if (previewMode == PreviewDebayer::Superpixel ? debayerSuperpixel() : debayer())
             calculateStats(false, false);
     }
     else
         calculateStats(false, false);
 
-    if (m_Mode == FITS_NORMAL || m_Mode == FITS_ALIGN)
+    // A superpixel preview is half the size of the frame described by its WCS header
+    if ((m_Mode == FITS_NORMAL || m_Mode == FITS_ALIGN) && !m_SuperpixelPreview)
         loadWCS();
 #if !defined (KSTARS_LITE)
     else if (m_Mode == FITS_LIVESTACKING &&
@@ -4976,28 +5016,37 @@ template <typename T>
 void FITSData::calculateMedian(bool roi)
 {
     auto * buffer = reinterpret_cast<T *>(roi ? m_ImageRoiBuffer : m_ImageBuffer);
+    const uint32_t samplesPerChannel = roi ? m_ROIStatistics.samples_per_channel : m_Statistics.samples_per_channel;
+    if (buffer == nullptr || samplesPerChannel == 0)
+        return;
+
+    // Each channel's median is estimated from at most about maxMedianSize evenly spaced pixels. The step is odd:
+    // with an even step across an even width, every sample of a raw colour mosaic would fall on the same column
+    // parity, i.e. on only two of the four photosites of its 2x2 pattern.
     const uint32_t maxMedianSize = 500000;
-    uint32_t medianSize = roi ? m_ROIStatistics.samples_per_channel : m_Statistics.samples_per_channel;
-    uint8_t downsample = 1;
-    if (medianSize > maxMedianSize)
-    {
-        downsample = (static_cast<double>(medianSize) / maxMedianSize) + 0.999;
-        medianSize /= downsample;
-    }
-    // Ideally samples would be declared like this...
-    // std::vector<T> samples;
-    // Unfortunately this doesn't compile on Mac - see the comments in robuststatistics.cpp for more details
-    // So for now declare samples like this...
-    std::vector<int32_t> samples;
-    samples.reserve(medianSize);
+    uint32_t step = static_cast<uint32_t>((static_cast<uint64_t>(samplesPerChannel) + maxMedianSize - 1) / maxMedianSize);
+    if (step % 2 == 0)
+        step++;
+
+    // Samples are kept as double: exact for every integer pixel type, and not truncating float data.
+    std::vector<double> samples;
+    samples.reserve(samplesPerChannel / step + 1);
 
     for (uint8_t n = 0; n < m_Statistics.channels; n++)
     {
-        auto *oneChannel = buffer + n * (roi ? m_ROIStatistics.samples_per_channel : m_Statistics.samples_per_channel);
-        for (uint32_t upto = 0; upto < (roi ? m_ROIStatistics.samples_per_channel : m_Statistics.samples_per_channel);
-                upto += downsample)
+        samples.clear();
+        const T *oneChannel = buffer + static_cast<size_t>(n) * samplesPerChannel;
+        for (uint64_t upto = 0; upto < samplesPerChannel; upto += step)
             samples.push_back(oneChannel[upto]);
-        auto median = Mathematics::RobustStatistics::ComputeLocation(Mathematics::RobustStatistics::LOCATION_MEDIAN, samples);
+
+        // Median by selection rather than a full sort; for an even count it is the mean of the two middle values,
+        // as in RobustStatistics/GSL's median of sorted data.
+        const size_t middle = samples.size() / 2;
+        std::nth_element(samples.begin(), samples.begin() + middle, samples.end());
+        double median = samples[middle];
+        if (samples.size() % 2 == 0)
+            median = (median + *std::max_element(samples.begin(), samples.begin() + middle)) / 2.0;
+
         roi ? m_ROIStatistics.median[n] = median : m_Statistics.median[n] = median;
     }
 }
@@ -5286,52 +5335,69 @@ bool FITSData::parseHeader(const bool stack)
     }
 
     stack ? m_StackHeaderRecords.clear() : m_HeaderRecords.clear();
-    QString recordList = QString(header);
-
     for (int i = 0; i < nkeys; i++)
     {
+        char card[FLEN_CARD];
+        memcpy(card, header + i * 80, 80);
+        card[80] = '\0';
+
+        char keyname[FLEN_KEYWORD] = {0};
+        char value[FLEN_VALUE] = {0};
+        char comment[FLEN_COMMENT] = {0};
+        int length = 0;
+        int statusKey = 0;
+        int statusVal = 0;
+
+        fits_get_keyname(card, keyname, &length, &statusKey);
+        fits_parse_value(card, value, comment, &statusVal);
+
         Record oneRecord;
-        // Quotes cause issues for simplified below so we're removing them.
-        QString record = recordList.mid(i * 80, 80).remove("'");
-        QStringList properties = record.split(QRegularExpression("[=/]"));
-        // If it is only a comment
-        if (properties.size() == 1)
+        oneRecord.key = QString::fromLatin1(keyname).trimmed();
+        oneRecord.comment = QString::fromLatin1(comment).trimmed();
+
+        if (statusVal != 0)
         {
-            oneRecord.key = properties[0].mid(0, 7);
-            oneRecord.comment = properties[0].mid(8).simplified();
+            // Fallback for non-standard commentary cards
+            QString rawCard = QString::fromLatin1(card, 80);
+            if (rawCard.length() > 8)
+                oneRecord.comment = rawCard.mid(8).trimmed();
         }
         else
         {
-            oneRecord.key = properties[0].simplified();
-            oneRecord.value = properties[1].simplified();
-            if (properties.size() > 2)
-                oneRecord.comment = properties[2].simplified();
-
-            // Try to guess the value.
-            // Test for integer & double. If neither, then leave it as "string".
-            bool ok = false;
-
-            // Is it Integer?
-            oneRecord.value.toInt(&ok);
-            if (ok)
+            QString valStr = QString::fromLatin1(value).trimmed();
+            if (valStr.startsWith('\'') && valStr.endsWith('\'') && valStr.length() >= 2)
             {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-                oneRecord.value.convert(QMetaType(QMetaType::Int));
-#else
-                oneRecord.value.convert(QMetaType::Int);
-#endif
+                valStr = valStr.mid(1, valStr.length() - 2).trimmed();
+                valStr.replace("''", "'");
+                oneRecord.value = valStr;
             }
-            else
+            else if (!valStr.isEmpty())
             {
-                // Is it double?
-                oneRecord.value.toDouble(&ok);
+                oneRecord.value = valStr;
+                bool ok = false;
+
+                // Is it Integer?
+                oneRecord.value.toInt(&ok);
                 if (ok)
                 {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-                    oneRecord.value.convert(QMetaType(QMetaType::Double));
+                    oneRecord.value.convert(QMetaType(QMetaType::Int));
 #else
-                    oneRecord.value.convert(QMetaType::Double);
+                    oneRecord.value.convert(QMetaType::Int);
 #endif
+                }
+                else
+                {
+                    // Is it double?
+                    oneRecord.value.toDouble(&ok);
+                    if (ok)
+                    {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+                        oneRecord.value.convert(QMetaType(QMetaType::Double));
+#else
+                        oneRecord.value.convert(QMetaType::Double);
+#endif
+                    }
                 }
             }
         }
@@ -6574,8 +6640,9 @@ bool FITSData::findWCSBounds(double &minRA, double &maxRA, double &minDec, doubl
 
     auto updateMinMax = [&](int x, int y)
     {
-        int stat[2];
-        double imgcrd[2], phi, pixcrd[2], theta, world[2];
+        // One coordinate per WCS axis: a color image has a third axis
+        int stat[NWCSFIX];
+        double imgcrd[NWCSFIX], phi, pixcrd[NWCSFIX] = {0}, theta, world[NWCSFIX];
 
         pixcrd[0] = x;
         pixcrd[1] = y;
@@ -6705,8 +6772,9 @@ bool FITSData::findObjectsInImage(SkyPoint startPoint, SkyPoint endPoint)
         }
     }
 
-    double world[2], phi, theta, imgcrd[2], pixcrd[2];
-    int stat[2];
+    // wcslib reads and writes one coordinate per WCS axis, and a color image has a third axis.
+    double world[NWCSFIX] = {0}, phi, theta, imgcrd[NWCSFIX], pixcrd[NWCSFIX];
+    int stat[NWCSFIX];
     for (auto &object : list)
     {
         world[0] = object->ra0().Degrees();
@@ -6735,7 +6803,7 @@ bool FITSData::findObjectsInImage(SkyPoint startPoint, SkyPoint endPoint)
                     const double halfMajorDeg = dso->a() / 2.0 / 60.0;
                     const double halfMinorDeg = (dso->b() > 0 ? dso->b() : dso->a()) / 2.0 / 60.0;
 
-                    double majorWorld[2], minorWorld[2], majorPix[2], minorPix[2];
+                    double majorWorld[NWCSFIX] = {0}, minorWorld[NWCSFIX] = {0}, majorPix[NWCSFIX], minorPix[NWCSFIX];
                     majorWorld[0] = world[0] + halfMajorDeg * std::sin(paRad) / cosDec;
                     majorWorld[1] = world[1] + halfMajorDeg * std::cos(paRad);
                     minorWorld[0] = world[0] + halfMinorDeg * std::sin(paRad + M_PI_2) / cosDec;
@@ -6773,7 +6841,9 @@ bool FITSData::findSimbadObjectsInImage(SkyPoint searchCenter, double radius)
     m_CatUpdateTable = false;
 
     // Query Simbad
-    QUrl simbadURL = QUrl("https://simbad.cds.unistra.fr/simbad/sim-coo");
+    m_SimbadMirrors = CDSMirrors::baseUrls(CDSMirrors::Service::Simbad);
+    m_SimbadMirrorIndex = 0;
+    QUrl simbadURL = CDSMirrors::simbadUrl(m_SimbadMirrors.value(0), "/simbad/sim-coo");
     QUrlQuery simbadQuery(simbadURL.query());
 
     QString coord = QString("%1 %2").arg(searchCenter.ra0().toHMSString(true, true))
@@ -6804,11 +6874,11 @@ bool FITSData::findSimbadObjectsInImage(SkyPoint searchCenter, double radius)
     simbadQuery.addQueryItem("list.bibsel", "off"); // Bibliography
 
     simbadURL.setQuery(simbadQuery);
-    qCDebug(KSTARS_FITS) << "Simbad query:" << simbadURL;
+    m_SimbadQueryURL = simbadURL;
 
     m_NetworkAccessManager.reset(new QNetworkAccessManager(nullptr));
     connect(m_NetworkAccessManager.get(), &QNetworkAccessManager::finished, this, &FITSData::simbadResponseReady);
-    QNetworkReply *response = m_NetworkAccessManager->get(QNetworkRequest(simbadURL));
+    QNetworkReply *response = sendSimbadQuery();
     if (response->error() != QNetworkReply::NoError)
     {
         qCDebug(KSTARS_FITS) << "Error:" << response->errorString() << " occured querying SIMBAD with" << simbadURL;
@@ -6823,6 +6893,24 @@ bool FITSData::findSimbadObjectsInImage(SkyPoint searchCenter, double radius)
     m_CatQueryTimer.start(60 * 1000);
     Q_EMIT loadingCatalogData();
     return true;
+}
+
+QNetworkReply * FITSData::sendSimbadQuery()
+{
+    // Send the same query to the current mirror
+    QUrl url = m_SimbadQueryURL;
+    const QUrl mirror(m_SimbadMirrors.value(m_SimbadMirrorIndex));
+    if (mirror.isValid() && !mirror.host().isEmpty())
+    {
+        url.setScheme(mirror.scheme());
+        url.setHost(mirror.host());
+        url.setPort(mirror.port());
+    }
+    qCDebug(KSTARS_FITS) << "Simbad query:" << url;
+
+    QNetworkReply *response = m_NetworkAccessManager->get(QNetworkRequest(url));
+    CDSMirrors::abortAfter(response, CDSMirrors::requestTimeoutMs());
+    return response;
 }
 
 void FITSData::catTimeout()
@@ -6913,15 +7001,30 @@ void FITSData::catTimeout()
 #if !defined(KSTARS_LITE)
 void FITSData::simbadResponseReady(QNetworkReply * simbadReply)
 {
+    // False if the query already timed out
+    const bool queryActive = m_CatQueryInProgress;
     m_CatQueryTimer.stop();
     m_CatQueryInProgress = false;
     if (simbadReply->error() != QNetworkReply::NoError)
     {
         qCDebug(KSTARS_FITS) << "Error:" << simbadReply->errorString() << " occured in SIMBAD query reply";
+        simbadReply->deleteLater();
+
+        // SIMBAD is sometimes down, try its mirror
+        if (queryActive && ++m_SimbadMirrorIndex < m_SimbadMirrors.count())
+        {
+            m_CatQueryInProgress = true;
+            m_CatQueryTimer.start(60 * 1000);
+            sendSimbadQuery();
+            return;
+        }
+
         m_CatQueryInProgress = false;
         Q_EMIT catalogQueryFailed(i18n("Error querying Simbad"));
         return;
     }
+
+    CDSMirrors::reportSuccess(CDSMirrors::Service::Simbad, m_SimbadMirrors.value(m_SimbadMirrorIndex));
 
     auto data = simbadReply->readAll();
     QString dataStr = QString(data);
@@ -7089,8 +7192,9 @@ bool FITSData::addCatObject(const int num, const QString name, const QString typ
     catObject.highlight = false;
     catObject.show = getCatObjectFilter(type);
 
-    double world[2], phi, theta, imgcrd[2], pixcrd[2];
-    int stat[2];
+    // One coordinate per WCS axis: a color image has a third axis
+    double world[NWCSFIX] = {0}, phi, theta, imgcrd[NWCSFIX], pixcrd[NWCSFIX];
+    int stat[NWCSFIX];
 
     world[0] = r.Degrees();
     world[1] = d.Degrees();
@@ -8200,6 +8304,73 @@ bool FITSData::debayer(bool reload)
                 return false;
         }
     }
+}
+
+bool FITSData::debayerSuperpixel()
+{
+    BayerPattern pattern = BayerPattern::RGGB;
+    int offsetY = 0;
+    if (debayerParams.engine == DebayerEngine::OpenCV && debayerParams.params.canConvert < OpenCVParams > ())
+    {
+        const OpenCVParams cvParams = debayerParams.params.value < OpenCVParams > ();
+        pattern = cvParams.pattern;
+        offsetY = cvParams.offsetY;
+    }
+    else if (debayerParams.engine == DebayerEngine::DC1394 && debayerParams.params.canConvert < DC1394Params > ())
+    {
+        const DC1394Params dc1394Params = debayerParams.params.value < DC1394Params > ();
+        pattern = BayerUtils::convertDC1394Filter_t(dc1394Params.params.filter);
+        offsetY = dc1394Params.params.offsetY;
+    }
+    else
+        return false;
+
+    int outWidth = 0, outHeight = 0;
+    BayerUtils::superpixelSize(m_Statistics.width, m_Statistics.height, offsetY, outWidth, outHeight);
+    if (outWidth == 0 || outHeight == 0)
+        return false;
+
+    const uint32_t plane = static_cast < uint32_t > (outWidth) * outHeight;
+    const uint32_t rgbSize = plane * 3 * m_Statistics.bytesPerPixel;
+    uint8_t *rgbBuffer = new (std::nothrow) uint8_t[rgbSize];
+    if (rgbBuffer == nullptr)
+    {
+        logOOMError(rgbSize);
+        return false;
+    }
+
+    auto start = std::chrono::high_resolution_clock::now();
+    switch (m_Statistics.dataType)
+    {
+        case TBYTE:
+            BayerUtils::superpixelDebayer(m_ImageBuffer, m_Statistics.width, m_Statistics.height, pattern, offsetY, rgbBuffer);
+            break;
+        case TUSHORT:
+            BayerUtils::superpixelDebayer(reinterpret_cast < const uint16_t * > (m_ImageBuffer), m_Statistics.width,
+                                          m_Statistics.height, pattern, offsetY, reinterpret_cast < uint16_t * > (rgbBuffer));
+            break;
+        default:
+            delete[] rgbBuffer;
+            return false;
+    }
+
+    qCDebug(KSTARS_FITS) << "Superpixel debayer" << BayerUtils::bayerPatternToString(pattern)
+                         << m_Statistics.width << "x" << m_Statistics.height << "->" << outWidth << "x" << outHeight
+                         << "took:" << std::chrono::duration < double, std::milli > (std::chrono::high_resolution_clock::now() - start).count()
+                         << "ms";
+
+    delete[] m_ImageBuffer;
+    m_ImageBuffer = rgbBuffer;
+    m_ImageBufferSize = rgbSize;
+    m_Statistics.width = outWidth;
+    m_Statistics.height = outHeight;
+    m_Statistics.samples_per_channel = plane;
+    m_Statistics.channels = 3;
+    m_SuperpixelPreview = true;
+    // The data no longer has the geometry of the frame in the file, so debayer(true) cannot read the raw
+    // mosaic back into it. The FITS Viewer's Debayer action is offered for the saved file instead.
+    HasDebayer = false;
+    return true;
 }
 
 bool FITSData::debayer_8bit()

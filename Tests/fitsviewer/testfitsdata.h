@@ -35,6 +35,7 @@ class TestFitsData : public QObject
         void testLoadFits();
         void testLoadCompressedFits_data();
         void testLoadCompressedFits();
+        void testHeaderWithSlashes();
 
         void testCentroidAlgorithmBenchmark_data();
         void testCentroidAlgorithmBenchmark();
@@ -70,7 +71,23 @@ class TestFitsData : public QObject
         void testSaturationOperation();
         void testContrastOperation();
         void testChannelBlendOperation();
+        void testChannelBlendRegistration_data();
+        void testChannelBlendRegistration();
         void testDetectStarTrailing();
+
+        // How captured raw colour frames are debayered for display
+        void testPreviewDebayerMode_data();
+        void testPreviewDebayerMode();
+        void testSuperpixelDebayer_data();
+        void testSuperpixelDebayer();
+        void testSuperpixelDebayer8bit();
+        void testCapturedFramePreview_data();
+        void testCapturedFramePreview();
+        void testSuperpixelFlatKeepsADU();
+
+        // FITSData's per-channel median estimate
+        void testMedian_data();
+        void testMedian();
     private:
         void runParallelSolvers(int multiAlgoOverride);
         void startGuideDetect(const QString &filename);

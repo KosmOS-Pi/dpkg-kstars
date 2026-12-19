@@ -59,6 +59,14 @@ class Message : public QObject
         void updateCapStatus(const QJsonObject &status);
         void updateAlignStatus(const QJsonObject &status);
 
+        /**
+         * @brief sendDiagnosis Send a failure diagnosis report (ekos_diagnosis). Delivered even when no client is
+         * attached, like notifications; clients that connect later get it from get_states or diagnosis_get.
+         */
+        void sendDiagnosis(const QJsonObject &report);
+        /** @brief sendDiagnosisUpdate Send the progress of a diagnosis item (ekos_diagnosis_update). */
+        void sendDiagnosisUpdate(const QJsonObject &update);
+
         // Send devices as they come
         void sendEvent(const QString &message, KSNotification::EventSource source, KSNotification::EventType event);
         void sendScopes();
@@ -83,6 +91,9 @@ class Message : public QObject
         void liveStackingActiveChanged(bool active);
         // Emitted whenever a postprocess_* command has a fresh preview to send
         void postProcessPreviewReady(const QByteArray &jpeg, const QString &uuid, const QJsonObject &metadata);
+        // Emitted when the native livestacker saved a stacked frame. Media sends it on to the online server
+        // only when a client is watching there; see Media::sendLiveStackImage().
+        void liveStackImageReady(const QImage &image, const QJsonObject &metadata);
 
     public Q_SLOTS:
         // Connection
@@ -115,6 +126,8 @@ class Message : public QObject
 
         // Dark Library
         void sendDarkLibrarySettings(const QVariantMap &settings);
+        void sendDarkLibraryMasters();
+        void sendDarkLibraryDefectSettings();
 
         //Scheduler
         void sendSchedulerSettings(const QVariantMap &settings);
@@ -264,6 +277,8 @@ class Message : public QObject
         // Ha + OIII for a narrowband blend) — see postprocess_stack's "channels" and
         // postprocess_blend_channels.
         void processPostProcessCommands(const QString &command, const QJsonObject &payload);
+        // Failure diagnosis: diagnosis_get, diagnosis_apply and diagnosis_mark. Handled before Ekos is started.
+        void processDiagnosisCommands(const QString &command, const QJsonObject &payload);
         // Parses control points from a payload array of {"x":.., "y":..} objects.
         QVector<QPointF> parseCurvePoints(const QJsonArray &points) const;
         // Resolves payload["sessionId"] (defaulting to the single-session key used when
@@ -381,6 +396,8 @@ class Message : public QObject
 
         void sendLiveStackerProgress(bool ok, int sub, int total, double meanSNR, double minSNR, double maxSNR);
         void sendLiveStackerComplete();
+        // Connected to FITSView::stackFrameSaved: emits liveStackImageReady for the saved stacked frame.
+        void sendLiveStackerImage(int frameNumber, const QString &path);
         // Slot called for each captured frame when livestacking in looping mode.
         // Saves the full-resolution FITSData to stackingDirectory so the native LiveStacker can pick it up.
         void saveLiveStackerFrame(const QSharedPointer<Ekos::SequenceJob> &job, const QSharedPointer<FITSData> &data);

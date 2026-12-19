@@ -11,12 +11,14 @@
 #endif
 
 #include <memory>
+#include <random>
 #include <QDir>
 #include <QFileInfo>
 #include <QTemporaryDir>
 #include "testfitsdata.h"
 #include "kstars_test_macros.h"
 #include "Options.h"
+#include "auxiliary/robuststatistics.h"
 #include "ekos/auxiliary/solverutils.h"
 #include "ekos/auxiliary/stellarsolverprofile.h"
 #include "fitsviewer/fpack.h"
@@ -75,6 +77,70 @@ static bool writeSyntheticFrame(const QString &path, int width, int height, uint
     fits_write_img(fptr, TUSHORT, 1, pixels.size(), pixels.data(), &status);
     fits_close_file(fptr, &status);
     return status == 0;
+}
+
+// Writes a 16-bit raw colour (Bayer) frame: every photosite of a colour reads `red`, `green` or `blue`,
+// laid out as `pattern`, with FRAME (or IMAGETYP) set to `frameType` when it is not empty.
+static bool writeBayerFrame(const QString &path, int width, int height, const QString &pattern, uint16_t red,
+                            uint16_t green, uint16_t blue, const QString &frameType, const char *frameKey = "FRAME")
+{
+    fitsfile *fptr = nullptr;
+    int status = 0;
+    long naxes[2] = { width, height };
+    QFile::remove(path);
+    QByteArray pathBytes = path.toLocal8Bit();
+    if (fits_create_diskfile(&fptr, pathBytes.constData(), &status))
+        return false;
+    fits_create_img(fptr, USHORT_IMG, 2, naxes, &status);
+
+    std::vector<uint16_t> pixels(static_cast<size_t>(width) * height);
+    for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+        {
+            const QChar colour = pattern.at((y % 2) * 2 + (x % 2));
+            pixels[static_cast<size_t>(y) * width + x] = colour == 'R' ? red : (colour == 'G' ? green : blue);
+        }
+    fits_write_img(fptr, TUSHORT, 1, pixels.size(), pixels.data(), &status);
+
+    QByteArray patternBytes = pattern.toLatin1();
+    fits_update_key(fptr, TSTRING, "BAYERPAT", patternBytes.data(), "Bayer pattern", &status);
+    int zero = 0;
+    fits_update_key(fptr, TINT, "XBAYROFF", &zero, "X offset of Bayer array", &status);
+    fits_update_key(fptr, TINT, "YBAYROFF", &zero, "Y offset of Bayer array", &status);
+    if (!frameType.isEmpty())
+    {
+        QByteArray typeBytes = frameType.toLatin1();
+        fits_update_key(fptr, TSTRING, frameKey, typeBytes.data(), "Frame Type", &status);
+    }
+    fits_close_file(fptr, &status);
+    return status == 0;
+}
+
+// Writes `channels` planes of width x height pixels as a FITS image of type `bitpix` (USHORT_IMG or FLOAT_IMG)
+// from `pixels` (planar, converted with cfitsio's `datatype`).
+template <typename T>
+static bool writeImage(const QString &path, int bitpix, int datatype, int width, int height, int channels,
+                       std::vector<T> &pixels)
+{
+    fitsfile *fptr = nullptr;
+    int status = 0;
+    long naxes[3] = { width, height, channels };
+    QFile::remove(path);
+    QByteArray pathBytes = path.toLocal8Bit();
+    if (fits_create_diskfile(&fptr, pathBytes.constData(), &status))
+        return false;
+    fits_create_img(fptr, bitpix, channels > 1 ? 3 : 2, naxes, &status);
+    fits_write_img(fptr, datatype, 1, pixels.size(), pixels.data(), &status);
+    fits_close_file(fptr, &status);
+    return status == 0;
+}
+
+// The exact median of a sample (mean of the two middle values for an even count)
+static double exactMedian(std::vector<double> values)
+{
+    std::sort(values.begin(), values.end());
+    const size_t n = values.size();
+    return n % 2 ? values[n / 2] : (values[n / 2 - 1] + values[n / 2]) / 2.0;
 }
 
 TestFitsData::TestFitsData(QObject *parent) : QObject(parent)
@@ -419,6 +485,56 @@ void TestFitsData::testLoadCompressedFits()
     QVERIFY(std::abs(compressed->getMean() - uncompressed->getMean()) < 0.01);
     QVERIFY(std::abs(compressed->getStdDev() - uncompressed->getStdDev()) < 0.01);
 #endif
+}
+
+void TestFitsData::testHeaderWithSlashes()
+{
+    const QString fitsFile = "header_with_slashes.fits";
+    if (!QFile::exists(fitsFile))
+        QSKIP("Skipping test because of missing fixture header_with_slashes.fits");
+
+    std::unique_ptr<FITSData> fd(new FITSData());
+    QVERIFY(fd != nullptr);
+
+    QFuture<bool> worker = fd->loadFromFile(fitsFile);
+    QTRY_VERIFY_WITH_TIMEOUT(worker.isFinished(), 5000);
+    QVERIFY2(worker.result(), qPrintable(fd->getLastError()));
+
+    QVariant slashVal;
+    QVERIFY(fd->getRecordValue("SLASHVAL", slashVal));
+    QCOMPARE(slashVal.toString(), QString("string w/ a slash"));
+
+    QVariant slashCom;
+    QVERIFY(fd->getRecordValue("SLASHCOM", slashCom));
+    QCOMPARE(slashCom.toString(), QString("no slash here"));
+
+    bool foundSlashVal = false;
+    bool foundSlashCom = false;
+    bool foundBothSlsh = false;
+    for (const auto &rec : fd->getRecords())
+    {
+        if (rec.key == "SLASHVAL")
+        {
+            foundSlashVal = true;
+            QCOMPARE(rec.value.toString(), QString("string w/ a slash"));
+            QCOMPARE(rec.comment, QString("no slash here"));
+        }
+        else if (rec.key == "SLASHCOM")
+        {
+            foundSlashCom = true;
+            QCOMPARE(rec.value.toString(), QString("no slash here"));
+            QCOMPARE(rec.comment, QString("comment w/ a slash"));
+        }
+        else if (rec.key == "BOTHSLSH")
+        {
+            foundBothSlsh = true;
+            QCOMPARE(rec.value.toString(), QString("val / with / slash"));
+            QCOMPARE(rec.comment, QString("comm / with / slash"));
+        }
+    }
+    QVERIFY(foundSlashVal);
+    QVERIFY(foundSlashCom);
+    QVERIFY(foundBothSlsh);
 }
 
 void TestFitsData::testCentroidAlgorithmBenchmark_data()
@@ -1501,6 +1617,79 @@ void TestFitsData::testChannelBlendOperation()
     }
 }
 
+void TestFitsData::testChannelBlendRegistration_data()
+{
+    QTest::addColumn<int>("naxis");
+
+    QTest::newRow("mono WCS") << 2;
+    // A WCS solved on a color image has a third axis
+    QTest::newRow("color WCS") << 3;
+}
+
+// Verifies that blendRGB() registers a channel onto the reference grid through both WCS,
+// whatever number of axes they have.
+void TestFitsData::testChannelBlendRegistration()
+{
+    QFETCH(int, naxis);
+
+    constexpr int width = 64, height = 48, shift = 5;
+    struct WcsDeleter
+    {
+        void operator()(wcsprm *wcs) const
+        {
+            wcsfree(wcs);
+            delete wcs;
+        }
+    };
+    auto makeWcs = [naxis](double crpix1)
+    {
+        std::unique_ptr<wcsprm, WcsDeleter> wcs(new wcsprm);
+        wcs->flag = -1;
+        if (wcsini(1, naxis, wcs.get()) != 0)
+            return decltype(wcs)();
+        strncpy(wcs->ctype[0], "RA---TAN", 72);
+        strncpy(wcs->ctype[1], "DEC--TAN", 72);
+        wcs->crval[0] = 83.633083;
+        wcs->crval[1] = -5.391111;
+        wcs->crpix[0] = crpix1;
+        wcs->crpix[1] = (height + 1) / 2.0;
+        wcs->cdelt[0] = -0.001;
+        wcs->cdelt[1] = 0.001;
+        if (wcsset(wcs.get()) != 0)
+            return decltype(wcs)();
+        return wcs;
+    };
+
+    // The green channel was solved with the same sky shift pixels further right
+    auto refWcs = makeWcs((width + 1) / 2.0);
+    auto greenWcs = makeWcs((width + 1) / 2.0 + shift);
+    QVERIFY(refWcs && greenWcs);
+
+    cv::Mat red(height, width, CV_32FC1, cv::Scalar(0.0f));
+    cv::Mat green(height, width, CV_32FC1, cv::Scalar(0.0f));
+    red.at<float>(20, 20) = 1000.0f;
+    green.at<float>(20, 20 + shift) = 1000.0f;
+
+    ChannelBlendOperation::WeightedInput redInput{red, 1.0};
+    redInput.wcs = refWcs.get();
+    ChannelBlendOperation::WeightedInput greenInput{green, 1.0};
+    greenInput.wcs = greenWcs.get();
+
+    cv::Mat rgb;
+    const struct wcsprm *outRefWcs = nullptr;
+    QString error;
+    QVERIFY2(ChannelBlendOperation::blendRGB({ redInput }, { greenInput }, { {red, 1.0} }, rgb, outRefWcs, error,
+    false),
+    qPrintable(error));
+    QCOMPARE(outRefWcs, refWcs.get());
+
+    // The green star now sits on the red one
+    const cv::Vec3f star = rgb.at<cv::Vec3f>(20, 20);
+    QVERIFY2(star[1] > 990.0f, qPrintable(QString("green %1").arg(star[1])));
+    QVERIFY2(rgb.at<cv::Vec3f>(20, 20 + shift)[1] < 10.0f,
+             qPrintable(QString("green %1").arg(rgb.at<cv::Vec3f>(20, 20 + shift)[1])));
+}
+
 void TestFitsData::testDetectStarTrailing()
 {
     const int size = 200;
@@ -1555,6 +1744,321 @@ void TestFitsData::testDetectStarTrailing()
         int numSources = 0;
         QVERIFY(!FITSData::detectStarTrailing(empty, medianElongation, numSources));
     }
+}
+
+void TestFitsData::testPreviewDebayerMode_data()
+{
+    QTest::addColumn<QString>("frameType");
+    QTest::addColumn<double>("fullBytes");
+    QTest::addColumn<double>("availableBytes");
+    QTest::addColumn<int>("expected");
+
+    const double GB = 1024.0 * 1024 * 1024;
+    const double full = 0.7 * GB; // a 61 MP colour frame
+    const int Full = static_cast<int>(PreviewDebayer::Full);
+    const int Superpixel = static_cast<int>(PreviewDebayer::Superpixel);
+    const int None = static_cast<int>(PreviewDebayer::None);
+
+    QTest::newRow("INDI light, plenty of memory") << "Light" << full << 4 * GB << Full;
+    QTest::newRow("INDI light, just enough") << "Light" << full << full + BayerUtils::PreviewDebayerReserveBytes << Full;
+    QTest::newRow("INDI light, too little") << "Light" << full << full + BayerUtils::PreviewDebayerReserveBytes - 1 << None;
+    QTest::newRow("INDI light, memory unknown") << "Light" << full << 0.0 << Full;
+    QTest::newRow("unknown type, plenty") << "" << full << 4 * GB << Full;
+    QTest::newRow("unknown type, too little") << "" << full << 0.5 * GB << None;
+    QTest::newRow("INDI flat") << "Flat" << full << 4 * GB << Superpixel;
+    QTest::newRow("INDI flat, little memory") << "Flat" << full << 0.5 * GB << Superpixel;
+    QTest::newRow("INDI dark") << "Dark" << full << 4 * GB << None;
+    QTest::newRow("INDI bias") << "Bias" << full << 4 * GB << None;
+    QTest::newRow("IMAGETYP Flat Frame") << "Flat Frame" << full << 4 * GB << Superpixel;
+    QTest::newRow("IMAGETYP Dark Flat") << "Dark Flat" << full << 4 * GB << None;
+    QTest::newRow("IMAGETYP DARKFLAT") << "DARKFLAT" << full << 4 * GB << None;
+    QTest::newRow("IMAGETYP Bias Frame, padded") << "  Bias Frame " << full << 4 * GB << None;
+    QTest::newRow("IMAGETYP Light Frame") << "Light Frame" << full << 4 * GB << Full;
+}
+
+void TestFitsData::testPreviewDebayerMode()
+{
+    QFETCH(QString, frameType);
+    QFETCH(double, fullBytes);
+    QFETCH(double, availableBytes);
+    QFETCH(int, expected);
+    QCOMPARE(static_cast<int>(BayerUtils::previewDebayerMode(frameType, fullBytes, availableBytes)), expected);
+}
+
+void TestFitsData::testSuperpixelDebayer_data()
+{
+    QTest::addColumn<QString>("pattern");
+    QTest::addColumn<int>("offsetY");
+    for (const char *pattern :
+            { "RGGB", "BGGR", "GRBG", "GBRG"
+            })
+        for (int offsetY :
+                {
+                    0, 1
+                })
+            QTest::newRow(qPrintable(QString("%1 offsetY %2").arg(pattern).arg(offsetY))) << QString(pattern) << offsetY;
+}
+
+void TestFitsData::testSuperpixelDebayer()
+{
+    QFETCH(QString, pattern);
+    QFETCH(int, offsetY);
+
+    // 7 x 9 mosaic (odd sizes: the trailing row and column are dropped), pattern starting at row offsetY.
+    // Each photosite encodes its colour and its cell: red 10000 + cell, greens 20000 + cell and
+    // 20002 + cell (mean 20001 + cell), blue 30000 + cell. Rows before offsetY hold 5.
+    const int width = 7, height = 9;
+    std::vector<uint16_t> mosaic(width * height, 5);
+    for (int y = offsetY; y < height; y++)
+        for (int x = 0; x < width; x++)
+        {
+            const int cell = ((y - offsetY) / 2) * (width / 2) + x / 2;
+            const int index = ((y - offsetY) % 2) * 2 + (x % 2);
+            const QChar colour = pattern.at(index);
+            // the first green of the cell in reading order gets +0, the second +2
+            const int greenRank = pattern.left(index).count('G');
+            mosaic[y * width + x] = colour == 'R' ? 10000 + cell : (colour == 'B' ? 30000 + cell : 20000 + 2 * greenRank + cell);
+        }
+
+    int outWidth = 0, outHeight = 0;
+    BayerUtils::superpixelSize(width, height, offsetY, outWidth, outHeight);
+    QCOMPARE(outWidth, 3);
+    QCOMPARE(outHeight, (height - offsetY) / 2);
+
+    const int plane = outWidth * outHeight;
+    std::vector<uint16_t> rgb(3 * plane, 0);
+    BayerUtils::superpixelDebayer(mosaic.data(), width, height, BayerUtils::bayerPatternFromStr(pattern), offsetY, rgb.data());
+
+    for (int cell = 0; cell < plane; cell++)
+    {
+        QCOMPARE(rgb[cell], static_cast<uint16_t>(10000 + cell));
+        QCOMPARE(rgb[plane + cell], static_cast<uint16_t>(20001 + cell));
+        QCOMPARE(rgb[2 * plane + cell], static_cast<uint16_t>(30000 + cell));
+    }
+}
+
+void TestFitsData::testSuperpixelDebayer8bit()
+{
+    // 8-bit RGGB, greens 200 and 255 average to 228 (rounded), without overflowing
+    const uint8_t mosaic[] = { 10, 200, 20, 200,
+                               255, 60, 255, 70
+                             };
+    uint8_t rgb[6] = { 0 };
+    BayerUtils::superpixelDebayer(mosaic, 4, 2, BayerPattern::RGGB, 0, rgb);
+    QCOMPARE(rgb[0], uint8_t(10));
+    QCOMPARE(rgb[1], uint8_t(20));
+    QCOMPARE(rgb[2], uint8_t(228));
+    QCOMPARE(rgb[3], uint8_t(228));
+    QCOMPARE(rgb[4], uint8_t(60));
+    QCOMPARE(rgb[5], uint8_t(70));
+}
+
+void TestFitsData::testCapturedFramePreview_data()
+{
+    QTest::addColumn<QString>("frameKey");
+    QTest::addColumn<QString>("frameType");
+    QTest::addColumn<bool>("fromBuffer");
+    QTest::addColumn<int>("mode");
+    QTest::addColumn<int>("channels");
+    QTest::addColumn<int>("width");
+    QTest::addColumn<bool>("superpixel");
+
+    const int normal = FITS_NORMAL, calibrate = FITS_CALIBRATE, focus = FITS_FOCUS;
+    // Captured frames (loaded from the camera's buffer)
+    QTest::newRow("captured light") << "FRAME" << "Light" << true << normal << 3 << 64 << false;
+    QTest::newRow("captured flat") << "FRAME" << "Flat" << true << normal << 3 << 32 << true;
+    QTest::newRow("captured flat, calibrating") << "FRAME" << "Flat" << true << calibrate << 3 << 32 << true;
+    QTest::newRow("captured dark") << "FRAME" << "Dark" << true << normal << 1 << 64 << false;
+    QTest::newRow("captured bias") << "FRAME" << "Bias" << true << normal << 1 << 64 << false;
+    QTest::newRow("captured, IMAGETYP Dark Flat") << "IMAGETYP" << "Dark Flat" << true << normal << 1 << 64 << false;
+    QTest::newRow("captured, no frame type") << "FRAME" << "" << true << normal << 3 << 64 << false;
+    // Unchanged: files opened from disk, and frames for other modules
+    QTest::newRow("flat file") << "FRAME" << "Flat" << false << normal << 3 << 64 << false;
+    QTest::newRow("dark file") << "FRAME" << "Dark" << false << normal << 3 << 64 << false;
+    QTest::newRow("captured flat for focus") << "FRAME" << "Flat" << true << focus << 3 << 64 << false;
+}
+
+void TestFitsData::testCapturedFramePreview()
+{
+    QFETCH(QString, frameKey);
+    QFETCH(QString, frameType);
+    QFETCH(bool, fromBuffer);
+    QFETCH(int, mode);
+    QFETCH(int, channels);
+    QFETCH(int, width);
+    QFETCH(bool, superpixel);
+
+    const bool autoDebayer = Options::autoDebayer();
+    Options::setAutoDebayer(true);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath("bayer.fits");
+    QVERIFY(writeBayerFrame(path, 64, 48, "RGGB", 19000, 31000, 20000, frameType, frameKey.toLatin1().constData()));
+
+    QSharedPointer<FITSData> data(new FITSData(static_cast<FITSMode>(mode)));
+    if (fromBuffer)
+    {
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray buffer = file.readAll();
+        data->setExtension("fits");
+        QVERIFY(data->loadFromBuffer(buffer));
+    }
+    else
+    {
+        QFuture<bool> future = data->loadFromFile(path);
+        future.waitForFinished();
+        QVERIFY(future.result());
+    }
+    Options::setAutoDebayer(autoDebayer);
+
+    QCOMPARE(static_cast<int>(data->channels()), channels);
+    QCOMPARE(static_cast<int>(data->width()), width);
+    QCOMPARE(static_cast<int>(data->height()), width == 32 ? 24 : 48);
+    QCOMPARE(data->isSuperpixelPreview(), superpixel);
+    if (channels == 3)
+    {
+        // Whichever debayer ran, the colours are where they belong
+        QVERIFY(std::abs(data->getMean(0) - 19000) < 1);
+        QVERIFY(std::abs(data->getMean(1) - 31000) < 1);
+        QVERIFY(std::abs(data->getMean(2) - 20000) < 1);
+    }
+}
+
+void TestFitsData::testSuperpixelFlatKeepsADU()
+{
+    // Flat calibration compares getADU() against the target level: the superpixel preview of a captured
+    // flat must give the same value as the full debayer it replaces.
+    const bool autoDebayer = Options::autoDebayer();
+    Options::setAutoDebayer(true);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath("flat.fits");
+    QVERIFY(writeBayerFrame(path, 64, 48, "GBRG", 18000, 30000, 22000, "Flat"));
+
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QByteArray buffer = file.readAll();
+    QSharedPointer<FITSData> captured(new FITSData(FITS_CALIBRATE));
+    captured->setExtension("fits");
+    QVERIFY(captured->loadFromBuffer(buffer));
+
+    QSharedPointer<FITSData> opened(new FITSData(FITS_NORMAL));
+    QFuture<bool> future = opened->loadFromFile(path);
+    future.waitForFinished();
+    QVERIFY(future.result());
+    Options::setAutoDebayer(autoDebayer);
+
+    QVERIFY(captured->isSuperpixelPreview());
+    QVERIFY(!opened->isSuperpixelPreview());
+    QCOMPARE(static_cast<int>(opened->channels()), 3);
+    QVERIFY2(std::abs(captured->getADU() - opened->getADU()) < 1.0,
+             qPrintable(QString("superpixel ADU %1, full debayer ADU %2").arg(captured->getADU()).arg(opened->getADU())));
+    QVERIFY(std::abs(captured->getADU() - (18000 + 30000 + 22000) / 3.0) < 1.0);
+}
+
+void TestFitsData::testMedian_data()
+{
+    QTest::addColumn<QString>("kind");
+    QTest::addColumn<int>("width");
+    QTest::addColumn<int>("height");
+    QTest::addColumn<double>("tolerance");
+
+    // Up to 500000 pixels per channel every pixel is used, so the median must be exact
+    QTest::newRow("RGB 16 bit, each channel its own range") << "rgb" << 600 << 400 << 0.0;
+    QTest::newRow("RGB 16 bit, odd pixel count") << "rgb" << 601 << 399 << 0.0;
+    QTest::newRow("float 0..1") << "float" << 600 << 400 << 0.0;
+    // Above it the median is estimated from evenly spaced samples
+    QTest::newRow("RGB 16 bit, sampled") << "rgb" << 1500 << 1000 << 0.005;
+    // Raw colour mosaic: half its photosites are green (2000), a quarter red (1000), a quarter blue (3000),
+    // so its median is 2000. At this size (ASI294MC) the sample step was even, and only red and one green
+    // photosite of each cell were sampled.
+    QTest::newRow("raw RGGB mosaic 4144x2822") << "mosaic" << 4144 << 2822 << 0.0;
+}
+
+void TestFitsData::testMedian()
+{
+    QFETCH(QString, kind);
+    QFETCH(int, width);
+    QFETCH(int, height);
+    QFETCH(double, tolerance);
+
+    const bool auto3DCube = Options::auto3DCube();
+    const bool autoDebayer = Options::autoDebayer();
+    Options::setAuto3DCube(true);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath("median.fits");
+    const size_t plane = static_cast<size_t>(width) * height;
+    std::mt19937 random(42);
+    QVector<double> expected;
+    double range = 1;
+
+    if (kind == "rgb")
+    {
+        // Channel ranges do not overlap, so a median mixing channels is far off
+        const int low[3] = { 100, 5000, 20000 }, high[3] = { 1100, 9000, 21000 };
+        std::vector<uint16_t> pixels(3 * plane);
+        for (int c = 0; c < 3; c++)
+        {
+            std::uniform_int_distribution<int> value(low[c], high[c] - 1);
+            std::vector<double> channel(plane);
+            for (size_t i = 0; i < plane; i++)
+                channel[i] = pixels[c * plane + i] = value(random);
+            expected << exactMedian(channel);
+        }
+        range = 1000;
+        QVERIFY(writeImage(path, USHORT_IMG, TUSHORT, width, height, 3, pixels));
+    }
+    else if (kind == "float")
+    {
+        std::uniform_real_distribution<float> value(0.0f, 1.0f);
+        std::vector<float> pixels(plane);
+        std::vector<double> channel(plane);
+        for (size_t i = 0; i < plane; i++)
+            channel[i] = pixels[i] = value(random);
+        expected << exactMedian(channel);
+        QVERIFY(writeImage(path, FLOAT_IMG, TFLOAT, width, height, 1, pixels));
+    }
+    else
+    {
+        // No BAYERPAT, so it is loaded as the raw mono mosaic
+        std::vector<uint16_t> pixels(plane);
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+                pixels[static_cast<size_t>(y) * width + x] = (x % 2 == 0 && y % 2 == 0) ? 1000 : ((x % 2 && y % 2) ? 3000 : 2000);
+        expected << 2000;
+        QVERIFY(writeImage(path, USHORT_IMG, TUSHORT, width, height, 1, pixels));
+    }
+
+    QSharedPointer<FITSData> data(new FITSData(FITS_NORMAL));
+    QFuture<bool> future = data->loadFromFile(path);
+    future.waitForFinished();
+    Options::setAuto3DCube(auto3DCube);
+    Options::setAutoDebayer(autoDebayer);
+    QVERIFY(future.result());
+    QCOMPARE(static_cast<int>(data->channels()), expected.size());
+
+    // The reference uses the same definition as the robust statistics library (GSL median of sorted data)
+    if (kind == "rgb" && tolerance == 0)
+    {
+        std::vector<double> check(plane);
+        std::mt19937 again(7);
+        std::uniform_int_distribution<int> value(0, 65535);
+        for (auto &v : check)
+            v = value(again);
+        check.resize(plane % 2 ? plane : plane - 1); // odd and even counts
+        QCOMPARE(exactMedian(check), Mathematics::RobustStatistics::ComputeLocation(
+                     Mathematics::RobustStatistics::LOCATION_MEDIAN, check));
+        check.pop_back();
+        QCOMPARE(exactMedian(check), Mathematics::RobustStatistics::ComputeLocation(
+                     Mathematics::RobustStatistics::LOCATION_MEDIAN, check));
+    }
+
+    for (int c = 0; c < expected.size(); c++)
+        QVERIFY2(std::abs(data->getMedian(c) - expected[c]) <= tolerance * range,
+                 qPrintable(QString("channel %1: median %2, expected %3").arg(c).arg(data->getMedian(c), 0, 'f', 6)
+                            .arg(expected[c], 0, 'f', 6)));
 }
 
 QTEST_GUILESS_MAIN(TestFitsData)

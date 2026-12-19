@@ -400,7 +400,15 @@ void SequenceJobState::prepareTemperatureCheck(bool enforceCCDTemp)
     if (m_enforceTemperature)
     {
         prepareActions[CAPTURE_ACTION_TEMPERATURE] = false;
-        if (isInitialized(CAPTURE_ACTION_TEMPERATURE))
+        if (isInitialized(CAPTURE_ACTION_TEMPERATURE) && m_isPreview)
+        {
+            // previews (single or looping) set the target temperature but do not wait for it,
+            // so that framing is possible while the camera is still cooling
+            Q_EMIT setCCDTemperature(targetTemperature);
+            Q_EMIT newLog(i18n("Setting temperature to %1 °C. Previews do not wait for it.", targetTemperature));
+            prepareActions[CAPTURE_ACTION_TEMPERATURE] = true;
+        }
+        else if (isInitialized(CAPTURE_ACTION_TEMPERATURE))
         {
             // ignore the next value since after setting temperature the next received value will be
             // exactly this value no matter what the CCD temperature
@@ -851,22 +859,21 @@ void SequenceJobState::setCurrentFilterID(int value)
         // mark filter preparation action
         prepareActions[CAPTURE_ACTION_FILTER] = false;
 
-        // Pre-register AUTOFOCUS as not-ready whenever AUTOFOCUS_POLICY is set in the filter policy.
-        // FilterManager will always call setFilterStatus(FILTER_AUTOFOCUS) when AUTOFOCUS_POLICY is
-        // present — regardless of whether the filter physically needs to move or is already at target.
-        // Without this pre-registration, checkAllActionsReady() can fire the moment the filter
-        // position is confirmed (FILTER=true, AUTOFOCUS not yet in map → areActionsReady() = true),
-        // causing prepareComplete()/initCaptureComplete() to fire prematurely before autofocus runs.
-        // This guard is intentionally NOT conditioned on (value != targetFilterID): the race exists
-        // equally when the filter is already at target, because FilterManager still queues
-        // FILTER_AUTOFOCUS asynchronously based solely on the policy flags.
-        // Safety: if AUTOFOCUS_POLICY is absent (e.g. stripped because autoFocusReady==false),
-        // FilterManager emits FILTER_IDLE without ever calling setFilterStatus(FILTER_AUTOFOCUS),
-        // so AUTOFOCUS never enters the map and areActionsReady() will naturally return true. ✓
-        if (m_filterPolicy & FilterManager::AUTOFOCUS_POLICY)
+        // Pre-register AUTOFOCUS as not-ready whenever the filter policy includes AUTOFOCUS_POLICY or
+        // OFFSET_POLICY: both mean a focuser move (autofocus or the filter focus offset) that must finish
+        // before the exposure starts. Without this, checkAllActionsReady() fires the moment the filter
+        // position is confirmed (FILTER=true, AUTOFOCUS not yet in map → areActionsReady() = true), so
+        // the exposure starts before autofocus runs, or while the offset is still being applied (e.g. an
+        // offset-only change where AUTOFOCUS_POLICY was stripped because autoFocusReady == false).
+        // This guard is intentionally NOT conditioned on (value != targetFilterID): FilterManager can still
+        // queue FILTER_AUTOFOCUS when the filter is already at target (retrying a failed autofocus).
+        // The pending state is cleared by FOCUS_COMPLETE when autofocus runs (setFocusStatus), otherwise
+        // by FILTER_IDLE (setFilterStatus). FilterManager always emits FILTER_IDLE once its operation
+        // queue is empty, including when the offset is zero or not applied, so this cannot hang.
+        if (m_filterPolicy & (FilterManager::AUTOFOCUS_POLICY | FilterManager::OFFSET_POLICY))
         {
             qCDebug(KSTARS_EKOS_CAPTURE) << "Pre-registering AUTOFOCUS action as not ready "
-                                            "(AUTOFOCUS_POLICY is set).";
+                                            "(AUTOFOCUS_POLICY or OFFSET_POLICY is set).";
             prepareActions[CAPTURE_ACTION_AUTOFOCUS] = false;
         }
 
@@ -1031,6 +1038,8 @@ void SequenceJobState::lightBoxLight(bool on)
 {
     // ALWAYS update the state to reflect what Ekos commanded
     m_CameraState->setLightBoxLightState(on ? ISD::LightBox::LIGHT_ON : ISD::LightBox::LIGHT_OFF);
+    // remember that Capture turned the light on, so that it is turned off when capturing ends
+    m_CameraState->setLightBoxLightEnabled(on);
 
     // Only re-run checks if preparation is not completed
     if (!preparationCompleted())

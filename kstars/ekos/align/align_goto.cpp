@@ -37,9 +37,22 @@ namespace Ekos
 
 using PAA = PolarAlignmentAssistant;
 
-void Align::stop(Ekos::AlignState mode)
+void Align::stop(Ekos::AlignState mode, Ekos::AlignFailReason reason)
 {
+    const bool failure = mode == ALIGN_ABORTED || mode == ALIGN_FAILED;
+    // Read the facts before the counters below are reset
+    std::optional<AlignFacts> facts;
+    if (failure && AlignDiagnosis::isDiagnosable(reason))
+    {
+        facts = collectDiagnosisFacts();
+        facts->state = mode;
+        facts->reason = reason;
+    }
+
     m_CaptureTimer.stop();
+    m_CaptureRetryPending = false;
+    resetBusyWait();
+    m_SlewEndedIdleTimer.stop();
     m_RotatorTimer.invalidate();
     if (solverModeButtonGroup->checkedId() == SOLVER_LOCAL)
     {
@@ -96,7 +109,8 @@ void Align::stop(Ekos::AlignState mode)
             targetChip->abortExposure();
             appendLogText(i18n("Capture aborted."));
         }
-        else
+        // Nothing was solving when the slew ended idle, the failure is already logged
+        else if (reason != AlignFailReason::SlewEndedIdle)
             appendLogText(i18n("Solver aborted."));
     }
 
@@ -104,6 +118,9 @@ void Align::stop(Ekos::AlignState mode)
     Q_EMIT newStatus(state);
 
     setAlignTableResult(ALIGN_RESULT_FAILED);
+
+    if (failure)
+        recordFailure(reason, facts);
 }
 
 void Align::updateProperty(INDI::Property prop)
@@ -122,6 +139,12 @@ void Align::updateProperty(INDI::Property prop)
         {
             // Idle --> Mount not tracking or slewing
             case IPS_IDLE:
+                // The slew is only complete when the mount tracks. A mount that stopped without tracking
+                // (e.g. at a limit) never gets there: give it some time, then fail the alignment.
+                // The polar alignment handles its own mount rotations.
+                if (state == ALIGN_SLEWING && !m_SlewEndedIdleTimer.isActive() &&
+                        (!m_PolarAlignmentAssistant || matchPAHStage(PAA::PAH_IDLE)) && didSlewStart())
+                    m_SlewEndedIdleTimer.start();
                 m_wasSlewStarted = false;
                 break;
 
@@ -129,6 +152,7 @@ void Align::updateProperty(INDI::Property prop)
             // then it just finished slewing
             case IPS_OK:
             {
+                m_SlewEndedIdleTimer.stop();
                 // Update the boxes as the mount just finished slewing
                 if (m_wasSlewStarted && Options::astrometryAutoUpdatePosition())
                 {
@@ -250,8 +274,7 @@ void Align::updateProperty(INDI::Property prop)
 
                             if (alignSettlingTime->value() >= DELAY_THRESHOLD_NOTIFY)
                                 appendLogText(i18n("Settling..."));
-                            m_resetCaptureTimeoutCounter = true;
-                            m_CaptureTimer.start(alignSettlingTime->value());
+                            scheduleCaptureAndSolve(alignSettlingTime->value());
                             return;
                         }
                         else if (m_CurrentGotoMode == GOTO_SLEW || (m_MountModel && m_MountModel->isRunning()))
@@ -268,8 +291,7 @@ void Align::updateProperty(INDI::Property prop)
 
                             if (alignSettlingTime->value() >= DELAY_THRESHOLD_NOTIFY)
                                 appendLogText(i18n("Settling..."));
-                            m_resetCaptureTimeoutCounter = true;
-                            m_CaptureTimer.start(alignSettlingTime->value());
+                            scheduleCaptureAndSolve(alignSettlingTime->value());
                         }
                         break;
 
@@ -285,6 +307,7 @@ void Align::updateProperty(INDI::Property prop)
             // Busy --> Mount Slewing or Moving (NSWE buttons)
             case IPS_BUSY:
             {
+                m_SlewEndedIdleTimer.stop();
                 m_wasSlewStarted = true;
                 // Mount is slewing — the camera PA will change relative to the sky,
                 // so any previously stored PA error is no longer valid for comparing
@@ -305,6 +328,7 @@ void Align::updateProperty(INDI::Property prop)
             // Alert --> Mount has problem moving or communicating.
             case IPS_ALERT:
             {
+                m_SlewEndedIdleTimer.stop();
                 m_wasSlewStarted = false;
 
                 if (state == ALIGN_SYNCING || state == ALIGN_SLEWING)
@@ -316,7 +340,7 @@ void Align::updateProperty(INDI::Property prop)
 
                     if (++m_SlewErrorCounter == 3)
                     {
-                        abort();
+                        stop(ALIGN_ABORTED, state == ALIGN_SYNCING ? AlignFailReason::SyncAlert : AlignFailReason::SlewAlert);
                         return;
                     }
                     else
@@ -351,6 +375,7 @@ void Align::updateProperty(INDI::Property prop)
             Q_EMIT newStatus(state);
             solveB->setEnabled(true);
             loadSlewB->setEnabled(true);
+            recordFailure(AlignFailReason::RotatorAlert);
             return;
         }
 
@@ -383,8 +408,7 @@ void Align::updateProperty(INDI::Property prop)
                     Q_EMIT newStatus(state);
                     if (alignSettlingTime->value() >= DELAY_THRESHOLD_NOTIFY)
                         appendLogText(i18n("Settling..."));
-                    m_resetCaptureTimeoutCounter = true;
-                    m_CaptureTimer.start(alignSettlingTime->value());
+                    scheduleCaptureAndSolve(alignSettlingTime->value());
                 }
                 else
                 {
@@ -406,6 +430,7 @@ void Align::updateProperty(INDI::Property prop)
                         Q_EMIT newStatus(state);
                         solveB->setEnabled(true);
                         loadSlewB->setEnabled(true);
+                        recordFailure(AlignFailReason::RotatorNotReached);
                     }
                 });
             }
@@ -494,6 +519,7 @@ void Align::Sync()
 
 void Align::Slew()
 {
+    m_SlewEndedIdleTimer.stop();
     setState(ALIGN_SLEWING);
     Q_EMIT newStatus(state);
 
@@ -524,6 +550,7 @@ void Align::Slew()
         Q_EMIT newStatus(state);
         solveB->setEnabled(true);
         loadSlewB->setEnabled(true);
+        recordFailure(AlignFailReason::SlewRejected);
     }
 }
 
@@ -757,12 +784,28 @@ void Align::checkRotatorTimeout()
         Q_EMIT newStatus(state);
         solveB->setEnabled(true);
         loadSlewB->setEnabled(true);
+        recordFailure(AlignFailReason::RotatorTimeout);
     }
     else
     {
         // Check again in 1 second
         QTimer::singleShot(1000, this, &Align::checkRotatorTimeout);
     }
+}
+
+// The slew ended with the mount idle and it didn't start tracking since: fail the alignment.
+void Align::checkSlewEndedIdle()
+{
+    if (state != ALIGN_SLEWING || m_Mount == nullptr)
+        return;
+    auto nvp = m_Mount->getNumber(m_Mount->isJ2000() ? "EQUATORIAL_COORD" : "EQUATORIAL_EOD_COORD");
+    if (!nvp || nvp.getState() != IPS_IDLE)
+        return;
+
+    appendLogText(i18n("Slewing failed: the mount stopped without tracking."));
+    KSNotification::event(QLatin1String("AlignFailed"), i18n("Astrometry alignment failed"),
+                          KSNotification::Align, KSNotification::Alert);
+    stop(ALIGN_FAILED, AlignFailReason::SlewEndedIdle);
 }
 
 // m_wasSlewStarted can't be false for more than 10s after a slew starts.

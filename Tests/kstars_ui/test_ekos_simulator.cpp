@@ -18,8 +18,18 @@
 
 #include "test_ekos.h"
 #include "ksmessagebox.h"
+#include "ekos/capture/camera.h"
+#include "ekos/capture/capture.h"
+#include "indi/driverinfo.h"
+#include "indi/indilistener.h"
+#include "indi/indistd.h"
+#include "indi/servermanager.h"
 
+#include <QDoubleSpinBox>
 #include <QLabel>
+#include <QPointer>
+#include <QPushButton>
+#include <QSignalSpy>
 
 TestEkosSimulator::TestEkosSimulator(QObject *parent) : QObject(parent)
 {
@@ -29,6 +39,17 @@ void TestEkosSimulator::initTestCase()
 {
     KTRY_OPEN_EKOS();
     KVERIFY_EKOS_IS_OPENED();
+
+    // Regression test: the built-in Simulators profile cannot be edited or deleted. When it was the profile
+    // selected at startup, the Edit and Delete buttons were enabled nevertheless. This has to be checked before
+    // any test selects a profile, which updates the buttons.
+    KTRY_EKOS_GADGET(QComboBox, profileCombo);
+    KTRY_EKOS_GADGET(QPushButton, editProfileB);
+    KTRY_EKOS_GADGET(QPushButton, deleteProfileB);
+    // the fresh test configuration starts with the Simulators profile
+    QCOMPARE(profileCombo->currentText(), QString("Simulators"));
+    QVERIFY(!editProfileB->isEnabled());
+    QVERIFY(!deleteProfileB->isEnabled());
 }
 
 void TestEkosSimulator::cleanupTestCase()
@@ -51,7 +72,9 @@ void TestEkosSimulator::cleanup()
         if (d->isVisible())
             d->hide();
 
-    KTRY_EKOS_STOP_SIMULATORS();
+    // a test may have stopped the INDI server already, starting/stopping Ekos would start it again
+    if (Ekos::Manager::Instance()->indiStatus() != Ekos::Idle)
+        KTRY_EKOS_STOP_SIMULATORS();
 }
 
 
@@ -434,3 +457,66 @@ void TestEkosSimulator::testRapidProfileStartStop()
 QTEST_KSTARS_MAIN(TestEkosSimulator)
 
 #endif // HAVE_INDI
+
+void TestEkosSimulator::testServerDropDuringCapture()
+{
+    Ekos::Manager * const ekos = Ekos::Manager::Instance();
+    QTRY_VERIFY_WITH_TIMEOUT(ekos->captureModule() != nullptr, 5000);
+    QPointer<Ekos::Capture> capture = ekos->captureModule();
+    QTRY_VERIFY_WITH_TIMEOUT(capture->mainCamera() != nullptr, 5000);
+
+    // Start a long preview exposure, capturing starts the countdown in the Ekos Manager
+    QSignalSpy statusSpy(capture.data(), &Ekos::Capture::newStatus);
+    auto exposure = capture->mainCamera()->findChild<QDoubleSpinBox *>("captureExposureN");
+    QVERIFY(exposure != nullptr);
+    exposure->setValue(30);
+    auto previewB = capture->mainCamera()->findChild<QPushButton *>("previewB");
+    QVERIFY(previewB != nullptr);
+    QTRY_VERIFY_WITH_TIMEOUT(previewB->isEnabled(), 10000);
+    previewB->click();
+    QTRY_VERIFY_WITH_TIMEOUT(std::any_of(statusSpy.cbegin(), statusSpy.cend(), [](const QList<QVariant> &args)
+    {
+        return args.at(0).value<Ekos::CaptureState>() == Ekos::CAPTURE_CAPTURING;
+    }), 10000);
+    // let the countdown tick while capturing
+    QTest::qWait(2000);
+
+    // Drop the INDI server that Ekos started, as if it crashed. Only this server is stopped, no other one.
+    ServerManager *server = nullptr;
+    for (const auto &device : INDIListener::devices())
+        if (device->getDriverInfo() != nullptr && device->getDriverInfo()->getServerManager() != nullptr)
+        {
+            server = device->getDriverInfo()->getServerManager();
+            break;
+        }
+    QVERIFY(server != nullptr);
+    server->stop();
+
+    // Ekos removes the devices and with them the Capture module
+    QTRY_VERIFY_WITH_TIMEOUT(capture.isNull(), 30000);
+    QTRY_VERIFY_WITH_TIMEOUT(ekos->captureModule() == nullptr, 5000);
+    // the countdown would tick into the deleted Capture module every second
+    QTest::qWait(5000);
+    QVERIFY(ekos->indiStatus() == Ekos::Idle);
+}
+
+void TestEkosSimulator::testRestartDriver()
+{
+    // Restarting the driver removes its device, and freed the device while the driver was still used through a
+    // reference into it. To make that use after free crash reliably, run with freed memory overwritten:
+    // MALLOC_PERTURB_=165 GLIBC_TUNABLES=glibc.malloc.tcache_count=0
+    Ekos::Manager * const ekos = Ekos::Manager::Instance();
+    const QString deviceName("CCD Simulator");
+
+    QSharedPointer<ISD::GenericDevice> device;
+    QTRY_VERIFY_WITH_TIMEOUT(INDIListener::findDevice(deviceName, device) && device->isConnected(), 10000);
+    QPointer<ISD::GenericDevice> oldDevice(device.data());
+    device.clear();
+
+    // What Capture does when the camera times out
+    ekos->restartDriver(deviceName); // Must NOT crash
+
+    // The old device is gone and the driver comes back with a new one
+    QTRY_VERIFY_WITH_TIMEOUT(oldDevice.isNull(), 10000);
+    QTRY_VERIFY_WITH_TIMEOUT(INDIListener::findDevice(deviceName, device) && device->isConnected(), 30000);
+}

@@ -63,6 +63,9 @@ GuiderUtils::Vector cgmath::findLocalStarPosition(QSharedPointer<FITSData> &imag
                        imageData, m_StarDetectionAlgorithm, video_width, video_height,
                        guideView->getTrackingBox());
 
+    // Guide view: blue guide star boxes only when the local star search found this frame's guide star.
+    guideView->setLocalSearchUsed(usingSEPMultiStar() && guideStars.lastSearchWasLocal());
+
     if (position.x == -1 || position.y == -1)
         setLostStar(true);
     return position;
@@ -935,7 +938,11 @@ void cgmath::performProcessing(Ekos::GuideState state, QSharedPointer<FITSData> 
     GuiderUtils::Vector starPositionArcSec, targetPositionArcSec;
 
     // find guiding star location in the image
+    // Only normal guiding frames may use the SEP MultiStar local search. Calibration, dithering
+    // and settling frames always search the full frame.
+    guideStars.setLocalSearchAllowed(state == Ekos::GUIDE_GUIDING);
     starPosition = findLocalStarPosition(imageData, guideView, false);
+    guideStars.setLocalSearchAllowed(false);
 
     // If no star found, mark as lost star.
     if (starPosition.x == -1 || std::isnan(starPosition.x))

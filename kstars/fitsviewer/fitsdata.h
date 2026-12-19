@@ -501,6 +501,15 @@ class FITSData : public QObject
         bool debayer(bool reload = false);
         bool debayer_8bit();
         bool debayer_16bit();
+
+        /**
+         * @brief isSuperpixelPreview is true when a captured flat was shown through a 2x2 superpixel debayer,
+         * so the data is half the width and height of the frame on disk (see BayerUtils::previewDebayerMode).
+         */
+        bool isSuperpixelPreview() const
+        {
+            return m_SuperpixelPreview;
+        }
         void getBayerParams(BayerParameters *param);
         void setBayerParams(BayerParameters *param);
 
@@ -1429,6 +1438,9 @@ class FITSData : public QObject
         bool parseHeader(const bool stack = false);
         //int getFITSRecord(QString &recordList, int &nkeys);
 
+        // 2x2 superpixel debayer of the raw mosaic in m_ImageBuffer, using the pattern from checkDebayerFITS()
+        bool debayerSuperpixel();
+
         // Templated functions
         template <typename T>
         bool debayer();
@@ -1503,6 +1515,11 @@ class FITSData : public QObject
          * @param reply
          */
         void simbadResponseReady(QNetworkReply *reply);
+        /**
+         * @brief send the current Simbad query to the current Simbad mirror
+         * @return the network reply
+         */
+        QNetworkReply *sendSimbadQuery();
         /**
          * @brief called when a Simbad query times out
          */
@@ -1712,6 +1729,7 @@ class FITSData : public QObject
         bool HasWCS { false };        /// Do we have WCS keywords in this FITS data?
         /// Is the image debayarable?
         bool HasDebayer { false };
+        bool m_SuperpixelPreview { false };
         /// Buffer to hold fpack uncompressed data
         uint8_t *m_PackBuffer {nullptr};
         size_t m_PackBufferSize {0};
@@ -1809,6 +1827,10 @@ class FITSData : public QObject
 
         // Catalog Objects
         QSharedPointer < QNetworkAccessManager > m_NetworkAccessManager;
+        // Current Simbad query, Simbad base URLs and the one being tried
+        QUrl m_SimbadQueryURL;
+        QStringList m_SimbadMirrors;
+        int m_SimbadMirrorIndex { 0 };
         QTimer m_CatQueryTimer;
         bool m_CatQueryInProgress { false };
         bool m_CatUpdateTable { false };

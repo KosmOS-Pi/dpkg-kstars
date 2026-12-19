@@ -359,7 +359,8 @@ shouldSchedulerSleep() decision tree
 │     → stop() called → timerState = RUN_WAKEUP  (wakeup timer set)
 │
 ├── gap > leadTime (5 min)  AND  can park  (preemptive OFF or gap < threshold):
-│     → mount park task queued (via QueueManager) or direct D-Bus park
+│     → mount park task queued (via QueueManager), or direct D-Bus park when
+│       the startup queue is off or the park task can't be started
 │     → Ekos/INDI remain running
 │     → timerState = RUN_WAKEUP
 │
@@ -367,6 +368,11 @@ shouldSchedulerSleep() decision tree
       → scheduler sleeps, nothing parked
       → timerState = RUN_WAKEUP
 ```
+
+The task templates for the park and unpark tasks load on first use (`testqueuemanager`). A job that starts with the
+mount parked unparks it the same way: unpark task, or a direct D-Bus unpark when the task can't be started.
+`testParkedSlewWithoutTemplates` and `testParkUntilNextJobWithoutTemplates` in `test_ekos_scheduler_ops` cover both
+in a session that never loaded the templates.
 
 ---
 
@@ -388,3 +394,32 @@ was never processed.
 **Test:** `testPreemptiveShutdownTimerSwitchOnQueueComplete` (state injection,
 verifies `timerState` switches from `RUN_WAKEUP` → `RUN_SHUTDOWN` and that one
 `runSchedulerIteration()` call then reaches `stop()`).
+
+
+## Task queue cancellation regression
+
+`testqueueexecutor` runs without a KStars window or an INDI server. It creates
+in-memory queues and tests Stop during running/paused actions, late progress,
+restart isolation, synchronous Stop from action signals, and ordinary completion.
+Script cancellation uses the local `cat` executable with an open input pipe; it
+must remain aborted without consuming retries or launching after a synchronous Stop.
+The test redirects HOME/XDG paths into a temporary directory.
+
+Build `testqueueexecutor`, then run the executable from its build directory:
+
+```bash
+QT_QPA_PLATFORM=offscreen KSTARS_TEST_NO_NETWORK=1 ./testqueueexecutor -v1
+```
+
+Run the complete registered suite through the normal test runner:
+
+```bash
+ctest --test-dir build-testing -V -R '^QueueExecutorTest$'
+```
+
+Current master already disconnects and aborts the running action (d75ac33578),
+so `testLateProgressAfterStop` passes there. With only the test added, master
+still fails script abort/relaunch, stop-before-launch and running/paused item
+status checks, and crashes when Stop is called from actionStarted/actionCompleted.
+Apply the cancellation fix, rebuild, and run the entire test executable. No
+observing installation or running INDI server is needed or modified by this test.

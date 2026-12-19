@@ -27,6 +27,9 @@
 #include "profileeditor.h"
 #include "profilewizard.h"
 #include "auxiliary/darklibrary.h"
+#include "auxiliary/diagnosismanager.h"
+
+#include <QJsonDocument>
 #include "auxiliary/ksmessagebox.h"
 #include "auxiliary/profilesettings.h"
 #include "capture/sequencejob.h"
@@ -76,6 +79,7 @@
 #include <QFutureWatcher>
 #include <QComboBox>
 #include <QDesktopServices>
+#include <QKeyEvent>
 
 #include <ekos_debug.h>
 
@@ -168,6 +172,20 @@ Manager::Manager(QWidget * parent) : QDialog(parent), m_networkManager(this)
     // Init EkosLive client
     ekosLiveB->setAttribute(Qt::WA_LayoutUsesWidgetRect);
     ekosLiveClient.reset(new EkosLive::Client(this));
+
+    // Failure diagnoses: published on EkosLive, which delivers them even with no client attached, and on D-Bus
+    m_DiagnosisManager.reset(new DiagnosisManager());
+    connect(m_DiagnosisManager.get(), &DiagnosisManager::newDiagnosis, this, [this](const QString & module,
+            const QJsonObject & report)
+    {
+        ekosLiveClient.get()->message()->sendDiagnosis(report);
+        Q_EMIT newDiagnosis(module, QString::fromUtf8(QJsonDocument(report).toJson(QJsonDocument::Compact)));
+    });
+    connect(m_DiagnosisManager.get(), &DiagnosisManager::diagnosisUpdated, this, [this](const QJsonObject & update)
+    {
+        ekosLiveClient.get()->message()->sendDiagnosisUpdate(update);
+        Q_EMIT diagnosisUpdated(QString::fromUtf8(QJsonDocument(update).toJson(QJsonDocument::Compact)));
+    });
     connect(ekosLiveClient.get(), &EkosLive::Client::connected, this, [this]()
     {
         Q_EMIT ekosLiveStatusChanged(true);
@@ -314,16 +332,7 @@ Manager::Manager(QWidget * parent) : QDialog(parent), m_networkManager(this)
             [ = ](const QString & text)
     {
         Options::setProfile(text);
-        if (text == "Simulators")
-        {
-            editProfileB->setEnabled(false);
-            deleteProfileB->setEnabled(false);
-        }
-        else
-        {
-            editProfileB->setEnabled(true);
-            deleteProfileB->setEnabled(true);
-        }
+        updateProfileButtons();
     });
 
     // Settle timer
@@ -806,6 +815,16 @@ void Manager::loadProfiles()
     if (index == -1)
         index = 0;
     profileCombo->setCurrentIndex(index);
+    // setCurrentIndex() does not emit currentTextChanged when the index is already selected, e.g. the first
+    // profile after setting the model with blocked signals
+    updateProfileButtons();
+}
+
+void Manager::updateProfileButtons()
+{
+    const bool editable = profileCombo->currentText() != "Simulators";
+    editProfileB->setEnabled(editable);
+    deleteProfileB->setEnabled(editable);
 }
 
 void Manager::syncProfilesFromWebManager(const QSharedPointer<ProfileInfo> &pi)
@@ -1081,9 +1100,16 @@ void Manager::reset()
 
     removeTabs();
 
+    // The countdown refreshes the capture preview from the Capture module, which is deleted below. It keeps
+    // running when the INDI server drops during a capture, since then no capture state change stops it.
+    m_CountdownTimer.stop();
+
     captureProcess.reset();
+    m_DiagnosisManager->unregisterModule(QStringLiteral("focus"));
     focusProcess.reset();
+    m_DiagnosisManager->unregisterModule(QStringLiteral("guide"));
     guideProcess.reset();
+    m_DiagnosisManager->unregisterModule(QStringLiteral("align"));
     alignProcess.reset();
     mountProcess.reset();
     observatoryProcess.reset();
@@ -2585,6 +2611,17 @@ void Manager::initCapture()
 
         ekosLiveClient.get()->message()->updateCaptureStatus(cStatus);
     });
+    connect(captureModule(), &Ekos::Capture::newStreamTrackingState, this, [this](const QString & state,
+            const QString & trainname)
+    {
+        QJsonObject cStatus =
+        {
+            {"streamTracking", state},
+            {"train", trainname}
+        };
+
+        ekosLiveClient.get()->message()->updateCaptureStatus(cStatus);
+    });
     connect(captureModule(), &Ekos::Capture::newStatus, this, &Ekos::Manager::updateCaptureStatus);
     connect(captureModule(), &Ekos::Capture::newImage, this, &Ekos::Manager::updateCaptureProgress);
     connect(captureModule(), &Ekos::Capture::driverTimedout, this, &Ekos::Manager::restartDriver);
@@ -2638,6 +2675,14 @@ void Manager::initAlign()
         ekosLiveClient.get()->message()->updateAlignStatus(cStatus);
     });
     connect(alignModule(), &Ekos::Align::driverTimedout, this, &Ekos::Manager::restartDriver);
+
+    alignModule()->registerDiagnosis(m_DiagnosisManager.get());
+    connect(alignModule(), &Ekos::Align::newStatus, this, [this](Ekos::AlignState state)
+    {
+        // A success closes the failure chain and reports the item that fixed it
+        if (state == ALIGN_COMPLETE && alignModule())
+            m_DiagnosisManager->moduleSucceeded(QStringLiteral("align"), alignModule()->opticalTrain());
+    });
     if (Options::ekosLeftIcons())
     {
         QTransform trans;
@@ -2671,6 +2716,15 @@ void Manager::initFocus()
     connect(focusModule()->mainFocuser().get(), &Ekos::Focus::newHFR, this, &Ekos::Manager::updateCurrentHFR);
     connect(focusModule()->mainFocuser().get(), &Ekos::Focus::focuserTimedout, this, &Ekos::Manager::restartDriver);
     connect(focusModule()->mainFocuser().get(), &Ekos::Focus::driverTimedout, this, &Ekos::Manager::restartDriver);
+
+    // Every focuser tab reports its autofocus failures. A success closes the failure chain of its train.
+    focusModule()->registerDiagnosis(m_DiagnosisManager.get());
+    connect(focusModule(), &Ekos::FocusModule::autofocusComplete, this, [this](double, const QString &, const QString &,
+            bool, const QString &, const QString &, const QString & trainname)
+    {
+        m_DiagnosisManager->moduleSucceeded(QStringLiteral("focus"), trainname);
+    });
+
     connect(focusModule(), &Ekos::FocusModule::newLog, this, [this]()
     {
         // update the logging in the client
@@ -2892,6 +2946,15 @@ void Manager::initGuide()
     {
         guideProcess.reset(new Ekos::Guide());
 
+        // Calibration, guiding and dither failures are diagnosed. A calibration or guiding that works again closes the
+        // failure chain.
+        guideModule()->registerDiagnosis(m_DiagnosisManager.get());
+        connect(guideModule(), &Ekos::Guide::newStatus, this, [this](Ekos::GuideState state)
+        {
+            if ((state == GUIDE_CALIBRATION_SUCCESS || state == GUIDE_GUIDING) && guideModule())
+                m_DiagnosisManager->moduleSucceeded(QStringLiteral("guide"), guideModule()->opticalTrain());
+        });
+
         Q_EMIT newModule("Guide");
     }
 
@@ -2994,9 +3057,12 @@ void Manager::removeTabs()
     for (int i = numPermanentTabs; i < toolsWidget->count(); i++)
         toolsWidget->removeTab(i);
 
+    m_DiagnosisManager->unregisterModule(QStringLiteral("align"));
     alignProcess.reset();
     captureProcess.reset();
+    m_DiagnosisManager->unregisterModule(QStringLiteral("focus"));
     focusProcess.reset();
+    m_DiagnosisManager->unregisterModule(QStringLiteral("guide"));
     guideProcess.reset();
     mountProcess.reset();
     observatoryProcess.reset();
@@ -3643,7 +3709,11 @@ void Manager::connectModules()
     connect(DarkLibrary::Instance(), &DarkLibrary::newFrame, ekosLiveClient.get()->media(), &EkosLive::Media::sendModuleFrame,
             Qt::UniqueConnection);
     connect(DarkLibrary::Instance(), &DarkLibrary::settingsUpdated, ekosLiveClient.get()->message(),
-            &EkosLive::Message::sendGuideSettings, Qt::UniqueConnection);
+            &EkosLive::Message::sendDarkLibrarySettings, Qt::UniqueConnection);
+    connect(DarkLibrary::Instance(), &DarkLibrary::mastersUpdated, ekosLiveClient.get()->message(),
+            &EkosLive::Message::sendDarkLibraryMasters, Qt::UniqueConnection);
+    connect(DarkLibrary::Instance(), &DarkLibrary::defectSettingsUpdated, ekosLiveClient.get()->message(),
+            &EkosLive::Message::sendDarkLibraryDefectSettings, Qt::UniqueConnection);
 
     // Guide <---> Capture connections
     if (captureProcess && guideProcess)
@@ -4081,7 +4151,9 @@ void Manager::restartDriver(const QString &deviceName)
         {
             if (oneDevice->getDeviceName() == deviceName)
             {
-                DriverManager::Instance()->restartDriver(oneDevice->getDriverInfo());
+                // Hold the driver here: restarting removes this device, and getDriverInfo() is a reference into it.
+                const auto driver = oneDevice->getDriverInfo();
+                DriverManager::Instance()->restartDriver(driver);
                 break;
             }
         }
@@ -4174,6 +4246,27 @@ void Manager::acceptPortSelection()
 {
     if (m_PortSelector)
         m_PortSelector->accept();
+}
+
+QString Manager::diagnosis(const QString &module)
+{
+    return QString::fromUtf8(QJsonDocument(m_DiagnosisManager->reportsJson(module)).toJson(QJsonDocument::Compact));
+}
+
+QString Manager::diagnosisCheckup(const QString &module)
+{
+    return QString::fromUtf8(QJsonDocument(m_DiagnosisManager->checkup(module)).toJson(QJsonDocument::Compact));
+}
+
+bool Manager::applyDiagnosisItem(const QString &diagnosisId, const QString &itemId)
+{
+    const QString state = m_DiagnosisManager->apply(diagnosisId, itemId, true)["state"].toString();
+    return state != QLatin1String("refused") && state != QLatin1String("failed");
+}
+
+bool Manager::markDiagnosisItem(const QString &diagnosisId, const QString &itemId, const QString &action)
+{
+    return m_DiagnosisManager->mark(diagnosisId, itemId, action)["state"].toString() != QLatin1String("refused");
 }
 
 void Manager::setPortSelectionComplete()
@@ -4476,4 +4569,16 @@ void Manager::previewFile(QString filePath)
     capturePreview->updateJobPreview(filePath);
     appendLogText(i18n("Received external preview file"));
 }
+
+void Manager::keyPressEvent(QKeyEvent *event)
+{
+    if (event->key() == Qt::Key_Escape)
+    {
+        event->accept();
+        return;
+    }
+
+    QDialog::keyPressEvent(event);
+}
+
 }

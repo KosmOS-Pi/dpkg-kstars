@@ -18,6 +18,10 @@
 
 #include "schedulerprocess.h"
 
+#include <QScopeGuard>
+
+#include <fitsio.h>
+
 namespace Ekos
 {
 
@@ -405,6 +409,120 @@ void SchedulerUtils::clearSequenceQueueCache()
     s_sequenceQueueCache.clear();
 }
 
+bool SchedulerUtils::readFITSTarget(const QString &filename, dms &ra, dms &dec, QString &objectName, QString &error)
+{
+    int status = 0;
+    char comment[128], error_status[512];
+    fitsfile *fptr = nullptr;
+
+    objectName.clear();
+    error.clear();
+
+    if (fits_open_diskfile(&fptr, QFile::encodeName(filename).constData(), READONLY, &status))
+    {
+        fits_get_errstatus(status, error_status);
+        error = i18n("Unable to open FITS file %1: %2", filename, QString::fromUtf8(error_status));
+        return false;
+    }
+
+    const auto closeFile = qScopeGuard([fptr]
+    {
+        int closeStatus = 0;
+        fits_close_file(fptr, &closeStatus);
+    });
+
+    status = 0;
+    if (fits_movabs_hdu(fptr, 1, IMAGE_HDU, &status))
+    {
+        fits_get_errstatus(status, error_status);
+        error = i18n("Unable to open FITS file %1: %2", filename, QString::fromUtf8(error_status));
+        return false;
+    }
+
+    status = 0;
+    char objectra_str[32] = {0};
+    if (fits_read_key(fptr, TSTRING, "OBJCTRA", objectra_str, comment, &status))
+    {
+        // CFITSIO calls do nothing while status reports an error, so clear the failed OBJCTRA lookup.
+        status = 0;
+        double raDegrees = 0;
+        if (fits_read_key(fptr, TDOUBLE, "RA", &raDegrees, comment, &status))
+        {
+            fits_get_errstatus(status, error_status);
+            error = i18n("FITS header: cannot find OBJCTRA (%1).", QString(error_status));
+            return false;
+        }
+
+        ra.setD(raDegrees);
+    }
+    else
+    {
+        ra = dms::fromString(objectra_str, false);
+    }
+
+    status = 0;
+    char objectde_str[32] = {0};
+    if (fits_read_key(fptr, TSTRING, "OBJCTDEC", objectde_str, comment, &status))
+    {
+        status = 0;
+        double decDegrees = 0;
+        if (fits_read_key(fptr, TDOUBLE, "DEC", &decDegrees, comment, &status))
+        {
+            fits_get_errstatus(status, error_status);
+            error = i18n("FITS header: cannot find OBJCTDEC (%1).", QString(error_status));
+            return false;
+        }
+
+        dec.setD(decDegrees);
+    }
+    else
+    {
+        dec = dms::fromString(objectde_str, true);
+    }
+
+    status = 0;
+    char object_str[256] = {0};
+    if (fits_read_key(fptr, TSTRING, "OBJECT", object_str, comment, &status) == 0)
+        objectName = QString::fromUtf8(object_str);
+
+    return true;
+}
+
+QString SchedulerUtils::writeJobSequence(XMLEle *root, const QString &prefix, const QString &outputDir)
+{
+    for (XMLEle *ep = nextXMLEle(root, 1); ep != nullptr; ep = nextXMLEle(root, 0))
+    {
+        if (!strcmp(tagXMLEle(ep), "Job"))
+        {
+            for (XMLEle *subEP = nextXMLEle(ep, 1); subEP != nullptr; subEP = nextXMLEle(ep, 0))
+            {
+                // Set the target name in sequence file, though scheduler will overwrite this later
+                if (!strcmp(tagXMLEle(subEP), "TargetName"))
+                    editXMLEle(subEP, prefix.toUtf8().constData());
+                else if (!strcmp(tagXMLEle(subEP), "FITSDirectory"))
+                    editXMLEle(subEP, outputDir.toUtf8().constData());
+            }
+        }
+    }
+
+    QDir().mkpath(outputDir);
+
+    // Let QFile map the name to the file system encoding, as every reader of the file does.
+    const QString filename = QString("%1/%2.esq").arg(outputDir, prefix);
+    QFile outputFile(filename);
+    if (!outputFile.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return QString();
+
+    QByteArray content(static_cast<int>(sprlXMLEle(root, 0)) + 1, '\0');
+    content.truncate(static_cast<int>(sprXMLEle(content.data(), root, 0)));
+    content.prepend("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+
+    if (outputFile.write(content) != content.size() || !outputFile.flush())
+        return QString();
+
+    return filename;
+}
+
 bool SchedulerUtils::loadSequenceQueue(const QString &fileURL, SchedulerJob *schedJob,
                                        QList<QSharedPointer<SequenceJob>> &jobs, bool &hasAutoFocus, ModuleLogger * logger)
 {
@@ -717,7 +835,9 @@ bool SchedulerUtils::estimateJobTime(SchedulerJob * schedJob, const CapturedFram
              schedJob->getCompletionCondition() == FINISH_AT)
     {
         // FIXME: SchedulerJob is probably doing this already
-        qint64 const diff = schedJob->getStartupTime().secsTo(schedJob->getFinishAtTime());
+        // The startup time is cleared during the scheduler's simulation, use the configured start time then.
+        QDateTime const start = schedJob->getStartupTime().isValid() ? schedJob->getStartupTime() : schedJob->getStartAtTime();
+        qint64 const diff = start.secsTo(schedJob->getFinishAtTime());
         schedJob->setEstimatedTime(diff);
 
         qCDebug(KSTARS_EKOS_SCHEDULER) << QString("Job '%1' has a startup time and fixed completion time, will run for %2.")

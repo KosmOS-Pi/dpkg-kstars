@@ -139,6 +139,10 @@ class SchedulerModuleState : public QObject
         }
         void setCurrentPosition(int newCurrentPosition);
         void emitCurrentPosition();
+        /**
+         * @brief flushCurrentPosition Emit a pending (debounced) position change immediately, if any.
+         */
+        void flushCurrentPosition();
 
         void setStartupState(StartupState state);
 
@@ -432,6 +436,19 @@ class SchedulerModuleState : public QObject
         }
         bool increaseCaptureFailureCount();
 
+        /**
+         * @brief Set when an interrupted capture has to resume its sequence instead of loading it again,
+         * e.g. while guiding is restarted after it aborted the capture. Cleared when a job run ends.
+         */
+        bool captureRestartPending() const
+        {
+            return m_captureRestartPending;
+        }
+        void setCaptureRestartPending(bool value)
+        {
+            m_captureRestartPending = value;
+        }
+
         uint8_t focusFailureCount(const QString &trainname) const
         {
             return m_focusFailureCount[trainname];
@@ -476,6 +493,20 @@ class SchedulerModuleState : public QObject
             m_alignFailureCount = 0;
         }
         bool increaseAlignFailureCount();
+
+        uint8_t slewFailureCount() const
+        {
+            return m_slewFailureCount;
+        }
+        void resetSlewFailureCount()
+        {
+            m_slewFailureCount = 0;
+        }
+        /**
+         * @brief increaseSlewFailureCount Count a slew that was restarted because the mount was found not slewing
+         * @return true if the slew may be restarted again
+         */
+        bool increaseSlewFailureCount();
 
         int restartGuidingInterval() const
         {
@@ -820,12 +851,16 @@ class SchedulerModuleState : public QObject
         uint16_t m_captureBatch { 0 };
         // Keep track of Ekos capture module failures
         uint8_t m_captureFailureCount { 0 };
+        // An interrupted capture resumes its sequence when it is started again
+        bool m_captureRestartPending { false };
         // Keep track of Ekos focus module failures
         QMap <QString, uint8_t> m_focusFailureCount;
         // Keep track of Ekos guide module failures
         uint8_t m_guideFailureCount { 0 };
         // Keep track of Ekos align module failures
         uint8_t m_alignFailureCount { 0 };
+        // Keep track of slews restarted because the mount was found not slewing
+        uint8_t m_slewFailureCount { 0 };
         // frames count for all signatures
         CapturedFramesMap m_CapturedFramesCount;
 

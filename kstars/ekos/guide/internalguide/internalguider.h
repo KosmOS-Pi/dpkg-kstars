@@ -71,6 +71,28 @@ class InternalGuider : public GuideInterface
         bool setGuiderParams(double ccdPixelSizeX, double ccdPixelSizeY, double mountAperture,
                              double mountFocalLength) override;
 
+        /**
+         * @brief setGuideCamera The guide camera and its full chip size (unbinned). Recorded with a new
+         *        calibration; a saved calibration made with another camera, chip size, pixel size or focal
+         *        length is not reused.
+         */
+        void setGuideCamera(const QString &name, int chipWidth, int chipHeight);
+
+        /** @return the camera and optics the guider uses now, as compared with a calibration. */
+        Calibration::Optics currentOptics() const;
+
+        /**
+         * @return an empty string if the calibration in use fits the current camera and optics, otherwise what
+         *         differs (see Calibration::opticsMismatch()).
+         */
+        QString calibrationOpticsMismatch() const;
+
+        /**
+         * @return an empty string if there is no saved calibration to reuse (or it can't be read) or it fits the
+         *         current camera and optics, otherwise what differs. restoreCalibration() won't reuse it then.
+         */
+        QString savedCalibrationOpticsMismatch() const;
+
         // Set Star Position
         void setStarPosition(QVector3D &starCenter) override;
 
@@ -129,6 +151,13 @@ class InternalGuider : public GuideInterface
         }
 
         bool useSubFrame();
+
+        /**
+         * @brief setMultiStarLocalSearch With SEP MultiStar, search for the reference stars only
+         * around their expected positions while guiding (the Subframe option in the Guide module).
+         * Calibration, dithering, reacquiring and any failed search still use the full frame.
+         */
+        void setMultiStarLocalSearch(bool enable);
 
         const Calibration &getCalibration() const;
 
@@ -212,6 +241,11 @@ class InternalGuider : public GuideInterface
         // In this mode processGuiding() must NOT emit frameCaptureRequested after sending pulses,
         // because the next frame will arrive on its own from the stream pipeline.
         bool m_StreamingMode { false };
+
+        // The guide camera and its full chip size, see setGuideCamera()
+        QString m_GuideCameraName;
+        int m_GuideChipWidth { 0 };
+        int m_GuideChipHeight { 0 };
 
         QFile logFile;
         uint32_t guideBoxSize { 32 };

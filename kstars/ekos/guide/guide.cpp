@@ -685,7 +685,9 @@ void Guide::updateGuideParams()
             {
                 int minX, maxX, minY, maxY, minW, maxW, minH, maxH;
                 targetChip->getFrameMinMax(&minX, &maxX, &minY, &maxY, &minW, &maxW, &minH, &maxH);
-                auto subframed = guideSubframe->isChecked();
+                // SEP MultiStar always uses the full frame (Subframe means local star search there).
+                auto subframed = guideSubframe->isChecked() &&
+                                 !(guiderType == GUIDE_INTERNAL && internalGuider->SEPMultiStarEnabled());
 
                 QVariantMap settings;
 
@@ -695,6 +697,9 @@ void Guide::updateGuideParams()
                 settings["h"]    = subframed ? h : maxH;
                 settings["binx"] = subBinX;
                 settings["biny"] = subBinY;
+                // The chip size these settings belong to, see checkGuideChipFrameLimits()
+                settings["maxw"] = maxW;
+                settings["maxh"] = maxH;
 
                 frameSettings[targetChip] = settings;
             }
@@ -713,6 +718,15 @@ void Guide::updateGuideParams()
     {
         auto effectiveFocaLength = m_Reducer * m_FocalLength;
         m_GuiderInstance->setGuiderParams(ccdPixelSizeX, ccdPixelSizeY, m_Aperture, effectiveFocaLength);
+        if (internalGuider)
+        {
+            // The guide camera a calibration belongs to: device, chip and its full (unbinned) size
+            int minX, maxX, minY, maxY, minW, maxW = 0, minH, maxH = 0;
+            targetChip->getFrameMinMax(&minX, &maxX, &minY, &maxY, &minW, &maxW, &minH, &maxH);
+            internalGuider->setGuideCamera(m_Camera->getDeviceName() + (useGuideHead ? QString(" (guide head)") : QString()),
+                                           maxW, maxH);
+        }
+        checkCalibrationOptics();
         Q_EMIT guideChipUpdated(targetChip);
 
         int x, y, w, h;
@@ -1114,7 +1128,8 @@ void Guide::setBusy(bool enable)
         captureB->setEnabled(false);
         loopB->setEnabled(false);
         guideDarkFrame->setEnabled(false);
-        guideSubframe->setEnabled(false);
+        // With SEP MultiStar, Subframe only switches the local star search, which may change while busy.
+        guideSubframe->setEnabled(guiderType == GUIDE_INTERNAL && internalGuider->SEPMultiStarEnabled());
         guideAutoStar->setEnabled(false);
         // Stream mode (depth) cannot be changed mid-session; the stream must be
         // (re)started to apply a new depth. Lock it while busy.
@@ -1147,7 +1162,7 @@ void Guide::setBusy(bool enable)
                 guideDarkFrame->setEnabled(true);
                 guideAutoStar->setEnabled(!internalGuider->SEPMultiStarEnabled()); // cf. configSEPMultistarOptions()
                 if(m_Camera)
-                    guideSubframe->setEnabled(!internalGuider->SEPMultiStarEnabled()); // cf. configSEPMultistarOptions()
+                    guideSubframe->setEnabled(true); // cf. configSEPMultistarOptions()
                 break;
             case GUIDE_PHD2:
                 guideSubframe->setEnabled(!phd2Guider->isCurrentCameraNotInEkos());
@@ -1220,6 +1235,8 @@ void Guide::processCaptureTimeout()
             appendLogText(i18n("Exposure timeout. Aborting Calibration."));
 
         captureTimeout.stop();
+        m_PendingFailInfo = GuideInterface::FailInfo();
+        m_PendingFailInfo.reason = GuideFailReason::CaptureTimeout;
         abort();
         return;
     }
@@ -1273,6 +1290,8 @@ void Guide::reconnectDriver(const QString &camera, QVariantMap settings)
     if (m_DeviceRestartCounter >= 3)
     {
         appendLogText(i18n("Failed to reconnect camera after driver restart."));
+        m_PendingFailInfo = GuideInterface::FailInfo();
+        m_PendingFailInfo.reason = GuideFailReason::CameraLost;
         abort();
         return;
     }
@@ -1344,8 +1363,10 @@ void Guide::processData(const QSharedPointer<FITSData> &data)
         return;
     }
 
+    // The camera works again, so earlier driver restarts no longer count toward giving up
     captureTimeout.stop();
     m_CaptureTimeoutCounter = 0;
+    m_DeviceRestartCounter = 0;
 
     // Streaming guide has no single-capture lifecycle, so the GUIDE_DARK operation step
     // is skipped (see buildOperationStack). Apply the master dark / defect map here,
@@ -1499,6 +1520,15 @@ void Guide::setCaptureComplete()
             break;
     }
 
+    // A suspend, abort or dither can arrive while this frame's stars are detected (nested event loop),
+    // and the search may still have drawn the boxes blue afterwards. Repaint now, because newImage and
+    // newStarPixmap below copy the view (EkosLive, Ekos summary).
+    if (m_State != GUIDE_GUIDING && !m_GuideView.isNull() && m_GuideView->localSearchUsed())
+    {
+        m_GuideView->setLocalSearchUsed(false);
+        m_GuideView->updateFrame(true);
+    }
+
     Q_EMIT newImage(m_GuideView);
     Q_EMIT newStarPixmap(m_GuideView->getTrackingBoxPixmap(10));
 }
@@ -1617,19 +1647,23 @@ bool Guide::sendSinglePulse(GuideDirection dir, int msecs, CaptureAfterPulses fo
     if (m_Guider == nullptr || dir == NO_DIR)
         return false;
 
-    // Suppress the pulse if its direction has been disabled by the user.
-    if (dir == RA_INC_DIR && !Options::eastRAGuideEnabled())
-        return true;
-    if (dir == RA_DEC_DIR && !Options::westRAGuideEnabled())
-        return true;
-    if (dir == DEC_INC_DIR && !Options::northDECGuideEnabled())
-        return true;
-    if (dir == DEC_DEC_DIR && !Options::southDECGuideEnabled())
-        return true;
+    // Suppress the pulse if its direction has been disabled by the user. The switches limit guiding corrections:
+    // calibration measures all four directions, as PHD2 does with its DEC guide mode, and hung before when a
+    // direction was off, e.g. DEC guiding north only.
+    const bool calibrating = m_State == GUIDE_CALIBRATING;
+    const bool disabled = !calibrating &&
+                          ((dir == RA_INC_DIR && !Options::eastRAGuideEnabled()) ||
+                           (dir == RA_DEC_DIR && !Options::westRAGuideEnabled()) ||
+                           (dir == DEC_INC_DIR && !Options::northDECGuideEnabled()) ||
+                           (dir == DEC_DEC_DIR && !Options::southDECGuideEnabled()));
 
-    if (m_AIFreeDrift)
+    // A suppressed pulse still requests the next frame where a sent one would, or the caller waits for it forever
+    if (disabled || m_AIFreeDrift)
     {
-        appendLogText(i18n("AI Free Drift active. Suppressed single pulse (%1ms).", msecs));
+        if (m_AIFreeDrift)
+            appendLogText(i18n("AI Free Drift active. Suppressed single pulse (%1ms).", msecs));
+        else
+            qCDebug(KSTARS_EKOS_GUIDE) << "Suppressed single pulse" << dir << msecs << "ms: its direction is disabled";
 
         if (followWithCapture == StartCaptureAfterPulses)
         {
@@ -1674,6 +1708,9 @@ bool Guide::sendSinglePulse(GuideDirection dir, int msecs, CaptureAfterPulses fo
 
 bool Guide::calibrate()
 {
+    // A new run: the reasons of an earlier failure no longer apply
+    clearFailInfo();
+
     // Set status to idle and let the operations change it as they get executed
     m_State = GUIDE_IDLE;
     qCDebug(KSTARS_EKOS_GUIDE) << "Calibrating...";
@@ -1737,6 +1774,16 @@ bool Guide::calibrate()
 
 bool Guide::guide()
 {
+    // A new run: the reasons of an earlier failure no longer apply
+    clearFailInfo();
+
+    // A calibration made with other optics (e.g. after a guide camera resolution change during guiding) is
+    // not used: clearing it here makes the run below calibrate first.
+    checkCalibrationOptics();
+    // A saved calibration that doesn't fit is reported by InternalGuider::restoreCalibration() when this run
+    // calibrates, no early warning any more
+    m_SavedCalibrationCheckTimer.stop();
+
     auto executeGuide = [this]()
     {
         if(guiderType != GUIDE_PHD2)
@@ -2003,27 +2050,41 @@ void Guide::setSubFrameEnabled(bool enable)
     if(guiderType == GUIDE_PHD2)
         setExternalGuiderBLOBEnabled(!enable);
 
+    // SEP MultiStar never subframes the camera. There the option switches the local star search,
+    // which takes effect with the next frame and may change while guiding.
+    if (guiderType == GUIDE_INTERNAL && internalGuider->SEPMultiStarEnabled())
+    {
+        internalGuider->setMultiStarLocalSearch(enable);
+        return;
+    }
+
     // When subframe is disabled, immediately reset frameSettings to full frame
     // so the next stream start uses the correct dimensions without needing
     // an extra stop/start cycle.
-    if (!enable && guiderType == GUIDE_INTERNAL && m_Camera)
+    if (!enable && guiderType == GUIDE_INTERNAL)
+        resetGuideChipFrame();
+}
+
+void Guide::resetGuideChipFrame()
+{
+    if (!m_Camera)
+        return;
+
+    ISD::CameraChip *targetChip = m_Camera->getChip(useGuideHead ? ISD::CameraChip::GUIDE_CCD : ISD::CameraChip::PRIMARY_CCD);
+    if (targetChip)
     {
-        ISD::CameraChip *targetChip = m_Camera->getChip(useGuideHead ? ISD::CameraChip::GUIDE_CCD : ISD::CameraChip::PRIMARY_CCD);
-        if (targetChip)
-        {
-            targetChip->resetFrame();
-            int x, y, w, h;
-            targetChip->getFrame(&x, &y, &w, &h);
+        targetChip->resetFrame();
+        int x, y, w, h;
+        targetChip->getFrame(&x, &y, &w, &h);
 
-            QVariantMap settings      = frameSettings[targetChip];
-            settings["x"]             = x;
-            settings["y"]             = y;
-            settings["w"]             = w;
-            settings["h"]             = h;
-            frameSettings[targetChip] = settings;
+        QVariantMap settings      = frameSettings[targetChip];
+        settings["x"]             = x;
+        settings["y"]             = y;
+        settings["w"]             = w;
+        settings["h"]             = h;
+        frameSettings[targetChip] = settings;
 
-            subFramed = false;
-        }
+        subFramed = false;
     }
 }
 
@@ -2036,6 +2097,8 @@ void Guide::setAutoStarEnabled(bool enable)
 void Guide::clearCalibration()
 {
     calibrationComplete = false;
+    m_CalibrationOpticsMismatch.clear();
+    m_SavedCalibrationOpticsMismatch.clear();
     // Drop the rotation baseline; it will be re-established when the next calibration completes.
     m_CalibrationPA = -1000.0;
     m_CalibrationPierSide = ISD::Mount::PIER_UNKNOWN;
@@ -2143,6 +2206,10 @@ void Guide::setStatus(Ekos::GuideState newState)
         return;
     }
 
+    // Blue guide star boxes only belong to guiding frames found by the local star search.
+    if (newState != GUIDE_GUIDING && !m_GuideView.isNull())
+        m_GuideView->setLocalSearchUsed(false);
+
     GuideState previousState = m_State;
 
     // ignore connection states to avoid overwriting guiding activity states
@@ -2150,6 +2217,29 @@ void Guide::setStatus(Ekos::GuideState newState)
     {
         m_State = newState;
         Q_EMIT newStatus(m_State);
+    }
+
+    // A failure is an error state with a reason; Stop and other aborts come without one. A guider that aborts from
+    // an inactive state reports Idle.
+    switch (newState)
+    {
+        case GUIDE_CALIBRATION_ERROR:
+        case GUIDE_ABORTED:
+        case GUIDE_DITHERING_ERROR:
+        case GUIDE_IDLE:
+        {
+            const auto info = takeFailInfo();
+            if (info.reason != GuideFailReason::None)
+                recordFailure(info, newState);
+            break;
+        }
+        case GUIDE_CALIBRATION_SUCCESS:
+        case GUIDE_GUIDING:
+            // E.g. PHD2 found its lost star again
+            clearFailInfo();
+            break;
+        default:
+            break;
     }
 
     switch (newState)
@@ -2193,6 +2283,8 @@ void Guide::setStatus(Ekos::GuideState newState)
             appendLogText(i18n("Calibration completed."));
             manualPulseB->setEnabled(true);
             calibrationComplete = true;
+            m_CalibrationOpticsMismatch.clear();
+            m_SavedCalibrationOpticsMismatch.clear();
             // Remember the field orientation and pier side this calibration was measured at, so a
             // later rotation (electronic or manual) can be detected and the calibration invalidated.
             m_CalibrationPA = m_LastSolvedPA;
@@ -2272,6 +2364,9 @@ void Guide::setStatus(Ekos::GuideState newState)
             if (m_StreamingGuide)
                 stopGuideStreaming();
             setBusy(false);
+            // Calibration disabled manual pulses, aborting it must give them back
+            manualDitherB->setEnabled(false);
+            manualPulseB->setEnabled(true);
             break;
 
         case GUIDE_SUSPENDED:
@@ -2377,6 +2472,122 @@ void Guide::updateProperty(INDI::Property prop)
             guideBinning->setCurrentIndex(guideBinIndex);
         }
     }
+    // The frame limits come with the frame property, after CCD_INFO
+    else if ((prop.isNameMatch("CCD_FRAME") && useGuideHead == false) ||
+             (prop.isNameMatch("GUIDER_FRAME") && useGuideHead))
+    {
+        checkGuideChipFrameLimits();
+    }
+}
+
+void Guide::checkGuideChipFrameLimits()
+{
+    if (m_Camera == nullptr)
+        return;
+
+    ISD::CameraChip *targetChip = m_Camera->getChip(useGuideHead ? ISD::CameraChip::GUIDE_CCD : ISD::CameraChip::PRIMARY_CCD);
+    if (targetChip == nullptr || frameSettings.contains(targetChip) == false)
+        return;
+
+    int minX, maxX, minY, maxY, minW, maxW, minH, maxH;
+    if (targetChip->getFrameMinMax(&minX, &maxX, &minY, &maxY, &minW, &maxW, &minH, &maxH) == false || maxW <= 0 || maxH <= 0)
+        return;
+
+    QVariantMap settings = frameSettings[targetChip];
+
+    // Settings that were not built from the chip size: take the current size as theirs
+    if (settings.contains("maxw") == false || settings.contains("maxh") == false)
+    {
+        settings["maxw"] = maxW;
+        settings["maxh"] = maxH;
+        frameSettings[targetChip] = settings;
+        return;
+    }
+
+    if (settings["maxw"].toInt() == maxW && settings["maxh"].toInt() == maxH)
+        return;
+
+    // The chip size changed: the saved frame, and a subframe around the guide star, belong to the old size.
+    qCInfo(KSTARS_EKOS_GUIDE) << "Guide chip size changed from" << settings["maxw"].toInt() << "x" << settings["maxh"].toInt()
+                              << "to" << maxW << "x" << maxH << ", going back to the full frame.";
+    settings["x"]    = minX;
+    settings["y"]    = minY;
+    settings["w"]    = maxW;
+    settings["h"]    = maxH;
+    settings["maxw"] = maxW;
+    settings["maxh"] = maxH;
+    frameSettings[targetChip] = settings;
+    subFramed = false;
+
+    int binX = settings["binx"].isValid() ? settings["binx"].toInt() : 1;
+    int binY = settings["biny"].isValid() ? settings["biny"].toInt() : 1;
+    m_GuiderInstance->setFrameParams(minX, minY, maxW, maxH, binX, binY);
+
+    // QString::number: i18n() would add digit grouping (6,224)
+    appendLogText(i18n("Guide camera size changed to %1 x %2 pixels, using the full frame.", QString::number(maxW),
+                       QString::number(maxH)));
+
+    // The pixel size may have changed with the chip size. This also checks the calibration against the new size.
+    syncCameraInfo();
+}
+
+void Guide::checkCalibrationOptics()
+{
+    if (guiderType != GUIDE_INTERNAL || internalGuider == nullptr)
+        return;
+
+    // No calibration in use yet: check the saved one as soon as the camera and optics settled
+    if (calibrationComplete == false)
+    {
+        m_SavedCalibrationCheckTimer.start();
+        return;
+    }
+
+    const QString mismatch = internalGuider->calibrationOpticsMismatch();
+    if (mismatch.isEmpty())
+        return;
+
+    // Never disturb a running calibration or guiding session: the calibration is cleared when guiding starts again.
+    const bool active = m_State == GUIDE_CALIBRATING || m_State == GUIDE_GUIDING || m_State == GUIDE_SUSPENDED ||
+                        m_State == GUIDE_REACQUIRE || m_State == GUIDE_DITHERING || m_State == GUIDE_MANUAL_DITHERING ||
+                        m_State == GUIDE_DITHERING_SETTLE || m_State == GUIDE_DITHERING_SUCCESS;
+    if (active)
+    {
+        if (m_CalibrationOpticsMismatch != mismatch)
+            appendLogText(i18n("The guide calibration was made with other optics (%1). It will be redone when guiding "
+                               "starts again.", mismatch));
+        m_CalibrationOpticsMismatch = mismatch;
+        return;
+    }
+
+    appendLogText(i18n("The guide calibration was made with other optics (%1). Clearing calibration.", mismatch));
+    clearCalibration();
+}
+
+void Guide::checkSavedCalibrationOptics()
+{
+    if (guiderType != GUIDE_INTERNAL || internalGuider == nullptr || calibrationComplete)
+        return;
+
+    // A guide run is underway (the timer may be restarted by camera updates during its captures): it either
+    // calibrates and restoreCalibration() reports the mismatch, or a calibration replaces the saved one
+    if (m_State == GUIDE_CAPTURE || m_State == GUIDE_DARK || m_State == GUIDE_SUBFRAME || m_State == GUIDE_STAR_SELECT ||
+            m_State == GUIDE_CALIBRATING)
+        return;
+
+    const QString savedMismatch = internalGuider->savedCalibrationOpticsMismatch();
+    if (savedMismatch == m_SavedCalibrationOpticsMismatch)
+        return;
+
+    // Only a warning, the saved calibration is kept: the driver may still change its settings (e.g. load the
+    // resolution from its config after a connect), and InternalGuider::restoreCalibration() refuses it anyway
+    // if it still doesn't match when guiding starts.
+    if (!savedMismatch.isEmpty())
+        appendLogText(i18n("The saved guide calibration was made with other optics (%1). It will not be reused, "
+                           "guiding will calibrate first.", savedMismatch));
+    else if (Options::reuseGuideCalibration() && !Options::serializedCalibration().isEmpty())
+        appendLogText(i18n("The saved guide calibration matches the guide optics again and will be reused."));
+    m_SavedCalibrationOpticsMismatch = savedMismatch;
 }
 
 void Guide::checkExposureValue(ISD::CameraChip * targetChip, double exposure, IPState expState)
@@ -2398,8 +2609,23 @@ void Guide::checkExposureValue(ISD::CameraChip * targetChip, double exposure, IP
 
 void Guide::configSEPMultistarOptions()
 {
-    // SEP MultiStar always uses an automated guide star & doesn't subframe.
-    if (internalGuider->SEPMultiStarEnabled())
+    // SEP MultiStar always uses an automated guide star & doesn't subframe the camera.
+    // With the internal guider, the Subframe option enables the local star search instead.
+    if (internalGuider->SEPMultiStarEnabled() && guiderType == GUIDE_INTERNAL)
+    {
+        // The camera may still be subframed from single-star guiding.
+        if (subFramed)
+            resetGuideChipFrame();
+
+        guideSubframe->setEnabled(true);
+        auto subframed = m_Settings["guideSubframe"];
+        if (subframed.isValid())
+            guideSubframe->setChecked(subframed.toBool());
+
+        guideAutoStar->setChecked(true);
+        guideAutoStar->setEnabled(false);
+    }
+    else if (internalGuider->SEPMultiStarEnabled())
     {
         guideSubframe->setChecked(false);
         guideSubframe->setEnabled(false);
@@ -2419,6 +2645,9 @@ void Guide::configSEPMultistarOptions()
         if (autostar.isValid())
             guideAutoStar->setChecked(autostar.toBool());
     }
+
+    internalGuider->setMultiStarLocalSearch(guiderType == GUIDE_INTERNAL && internalGuider->SEPMultiStarEnabled() &&
+                                            guideSubframe->isChecked());
 }
 
 void Guide::setDarkFrameEnabled(bool enable)
@@ -2532,6 +2761,10 @@ bool Guide::setGuiderType(int type)
         appendLogText(i18n("Cannot change guider type while active."));
         return false;
     }
+
+    // Only the internal guider's local star search draws blue guide star boxes.
+    if (!m_GuideView.isNull())
+        m_GuideView->setLocalSearchUsed(false);
 
     if (m_GuiderInstance != nullptr)
     {
@@ -2995,7 +3228,8 @@ void Guide::buildOperationStack(GuideState operation)
                 {
                     // If subframe is enabled and we need to auto select a star, then we need to make the final capture
                     // of the subframed image. This is only done if we aren't already subframed.
-                    if (subFramed == false && guideSubframe->isChecked())
+                    // SEP MultiStar doesn't subframe the camera, so it doesn't need that capture.
+                    if (subFramed == false && guideSubframe->isChecked() && !internalGuider->SEPMultiStarEnabled())
                         operationStack.push(GUIDE_CAPTURE);
 
                     operationStack.push(GUIDE_SUBFRAME);
@@ -3080,6 +3314,14 @@ bool Guide::executeOperationStack()
                 m_State = GUIDE_IDLE;
                 appendLogText(i18n("Calibration failed to start."));
                 setBusy(false);
+                // This error state does not go through setStatus(). The internal guider refuses to start without the
+                // optics or the frame; PHD2 and LinGuider report their own reasons.
+                if (guiderType == GUIDE_INTERNAL)
+                {
+                    GuideInterface::FailInfo info;
+                    info.reason = GuideFailReason::CalibrationStartFailed;
+                    recordFailure(info, GUIDE_CALIBRATION_ERROR);
+                }
             }
             break;
 
@@ -3238,6 +3480,10 @@ bool Guide::executeOneOperation(GuideState operation)
                     m_State = GUIDE_CALIBRATION_ERROR;
                     Q_EMIT newStatus(m_State);
                     setBusy(false);
+                    // This error state does not go through setStatus()
+                    GuideInterface::FailInfo info;
+                    info.reason = GuideFailReason::NoGuideStar;
+                    recordFailure(info, GUIDE_CALIBRATION_ERROR);
                 }
             }
             else
@@ -3387,8 +3633,12 @@ void Guide::nonGuidedDither()
 
 void Guide::handleManualDither()
 {
-    ISD::CameraChip *targetChip = m_Camera->getChip(useGuideHead ? ISD::CameraChip::GUIDE_CCD : ISD::CameraChip::PRIMARY_CCD);
-    if (targetChip == nullptr)
+    // External guiders (PHD2, LinGuider) can guide without a camera in the guide train. They dither
+    // by a magnitude only, so the frame limits of the camera are needed by the internal guider alone.
+    ISD::CameraChip *targetChip = nullptr;
+    if (m_Camera)
+        targetChip = m_Camera->getChip(useGuideHead ? ISD::CameraChip::GUIDE_CCD : ISD::CameraChip::PRIMARY_CCD);
+    if (targetChip == nullptr && guiderType == GUIDE_INTERNAL)
         return;
 
     Ui::ManualDither ditherDialog;
@@ -3402,13 +3652,16 @@ void Guide::handleManualDither()
         ditherDialog.y->setEnabled(false);
     }
 
-    int minX, maxX, minY, maxY, minW, maxW, minH, maxH;
-    targetChip->getFrameMinMax(&minX, &maxX, &minY, &maxY, &minW, &maxW, &minH, &maxH);
+    if (targetChip)
+    {
+        int minX, maxX, minY, maxY, minW, maxW, minH, maxH;
+        targetChip->getFrameMinMax(&minX, &maxX, &minY, &maxY, &minW, &maxW, &minH, &maxH);
 
-    ditherDialog.x->setMinimum(minX);
-    ditherDialog.x->setMaximum(maxX);
-    ditherDialog.y->setMinimum(minY);
-    ditherDialog.y->setMaximum(maxY);
+        ditherDialog.x->setMinimum(minX);
+        ditherDialog.x->setMaximum(maxX);
+        ditherDialog.y->setMinimum(minY);
+        ditherDialog.y->setMaximum(maxY);
+    }
 
     ditherDialog.x->setValue(starCenter.x());
     ditherDialog.y->setValue(starCenter.y());
@@ -3611,6 +3864,12 @@ void Guide::initConnections()
     m_DebounceTimer.setInterval(500);
     m_DebounceTimer.setSingleShot(true);
     connect(&m_DebounceTimer, &QTimer::timeout, this, &Guide::settleSettings);
+
+    // A train switch or a connect updates the camera and optics in several steps: check the saved calibration
+    // once they settled, see checkCalibrationOptics()
+    m_SavedCalibrationCheckTimer.setInterval(2000);
+    m_SavedCalibrationCheckTimer.setSingleShot(true);
+    connect(&m_SavedCalibrationCheckTimer, &QTimer::timeout, this, &Guide::checkSavedCalibrationOptics);
 
     // Guiding Box Size
     connect(guideSquareSize, static_cast<void(QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this,
@@ -3983,6 +4242,8 @@ void Guide::setAllSettings(const QVariantMap &settings)
         }
         optionValues[key] = KSUtils::comboValueForGlobalSettings(cb);
     }
+    // The GPG period is restored in refreshOpticalTrain(), and only while it is estimated.
+    optionValues.remove("gPGPeriod");
     KSUtils::setGlobalSettings(optionValues);
 
     // m_Settings and m_GlobalSettings keep the original string values
@@ -4154,7 +4415,10 @@ void Guide::refreshOpticalTrain()
         // learned and stored for this optical train. Storing it per train lets a worm-gear
         // mount and a harmonic-drive mount (which have very different periodic-error periods)
         // each keep their own value instead of sharing a single global setting.
-        if (m_Settings.contains("gPGPeriod"))
+        // The value is only stored while the period is estimated (see saveGPGPeriod()), so only
+        // restore it then: with the estimation off the user's own period must not be overwritten
+        // by a period learned earlier, e.g. with another mount.
+        if (m_Settings.contains("gPGPeriod") && Options::gPGEstimatePeriod())
             Options::setGPGPeriod(m_Settings["gPGPeriod"].toDouble());
     }
 

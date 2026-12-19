@@ -89,6 +89,9 @@ SchedulerJob *SchedulerModuleState::activeJob(const QString &trainname) const
 
 void SchedulerModuleState::setActiveJob(SchedulerJob *newActiveJob)
 {
+    // A pending capture restart belongs to the run of the previous job
+    if (newActiveJob != m_activeJob)
+        m_captureRestartPending = false;
     m_activeJob = newActiveJob;
 }
 
@@ -114,6 +117,10 @@ QList<SchedulerJob *> SchedulerModuleState::followerJobs()
 
 void SchedulerModuleState::updateJobStage(SchedulerJobStage stage)
 {
+    // A job run that ends or starts over loads its sequence again
+    if (stage == SCHEDSTAGE_IDLE)
+        m_captureRestartPending = false;
+
     if (activeJob() == nullptr)
     {
         Q_EMIT jobStageChanged(SCHEDSTAGE_IDLE);
@@ -151,6 +158,15 @@ void SchedulerModuleState::setCurrentPosition(int newCurrentPosition)
 void SchedulerModuleState::emitCurrentPosition()
 {
     Q_EMIT currentPositionChanged(m_currentPosition);
+}
+
+void SchedulerModuleState::flushCurrentPosition()
+{
+    if (m_currentPositionDebouncer.isActive())
+    {
+        m_currentPositionDebouncer.stop();
+        emitCurrentPosition();
+    }
 }
 
 void SchedulerModuleState::setStartupState(StartupState state)
@@ -336,6 +352,7 @@ void SchedulerModuleState::resetFailureCounters()
     resetGuideFailureCount();
     resetAlignFailureCount();
     resetCaptureFailureCount();
+    resetSlewFailureCount();
 }
 
 bool SchedulerModuleState::increaseIndiConnectFailureCount()
@@ -402,6 +419,11 @@ bool SchedulerModuleState::increaseGuideFailureCount()
 bool SchedulerModuleState::increaseAlignFailureCount()
 {
     return (++m_alignFailureCount <= MAX_FAILURE_ATTEMPTS);
+}
+
+bool SchedulerModuleState::increaseSlewFailureCount()
+{
+    return (++m_slewFailureCount <= MAX_FAILURE_ATTEMPTS);
 }
 
 void SchedulerModuleState::setIndiState(INDIState state)

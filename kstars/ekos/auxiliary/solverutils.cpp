@@ -6,11 +6,11 @@
 
 #include "solverutils.h"
 
-#include "ekos_debug.h"
 #include "fitsviewer/fitsdata.h"
 #include "Options.h"
 #include <QRegularExpression>
 #include <QUuid>
+#include <algorithm>
 
 int SolverUtils::s_MultiAlgorithmOverride = -1;
 
@@ -115,6 +115,8 @@ void SolverUtils::prepareSolver(const bool stack)
 
     auto params = m_Parameters;
     params.partition = Options::stellarSolverPartition();
+    if (!m_UseScale)
+        applyExpectedFieldWidth(params, m_ExpectedFieldWidth);
     m_StellarSolver->setParameters(params);
 
     m_TemporaryFilename.clear();
@@ -139,8 +141,9 @@ void SolverUtils::prepareSolver(const bool stack)
 
     if (m_UseScale)
     {
-        // Extend search scale from 80% to 120%
-        m_StellarSolver->setSearchScale(m_ScaleLow * 0.8, m_ScaleHigh * 1.2, m_ScaleUnits);
+        double searchLow = 0, searchHigh = 0;
+        scaleSearchRange(m_ScaleLow, m_ScaleHigh, m_ScaleTolerance, searchLow, searchHigh);
+        m_StellarSolver->setSearchScale(searchLow, searchHigh, m_ScaleUnits);
     }
     else
         m_StellarSolver->setProperty("UseScale", false);
@@ -187,6 +190,34 @@ SolverUtils &SolverUtils::usePosition(bool useIt, double raDegrees, double decDe
     m_raDegrees = raDegrees;
     m_decDegrees = decDegrees;
     return *this;
+}
+
+SolverUtils &SolverUtils::setScaleTolerance(double fraction)
+{
+    m_ScaleTolerance = fraction;
+    return *this;
+}
+
+void SolverUtils::scaleSearchRange(double scaleLow, double scaleHigh, double tolerance, double &searchLow,
+                                   double &searchHigh)
+{
+    searchLow = scaleLow * (1.0 - tolerance);
+    searchHigh = scaleHigh * (1.0 + tolerance);
+}
+
+SolverUtils &SolverUtils::setExpectedFieldWidth(double degrees)
+{
+    m_ExpectedFieldWidth = degrees;
+    return *this;
+}
+
+void SolverUtils::applyExpectedFieldWidth(SSolver::Parameters &parameters, double degrees)
+{
+    if (!(degrees > 0))
+        return;
+
+    parameters.minwidth = std::max(0.1, degrees / 4.0);
+    parameters.maxwidth = std::min(180.0, degrees * 4.0);
 }
 
 void SolverUtils::solverDone()
@@ -247,26 +278,19 @@ void SolverUtils::patchMultiAlgorithm(StellarSolver *solver)
 
     if (params.multiAlgorithm == MULTI_AUTO)
     {
-        bool usePosition = solver->property("UsePosition").toBool();
-        // MULTI_DEPTHS partitions the star-depth axis across threads, which
-        // helps when a position hint constrains the healpix search area but
-        // only if the scale window is also narrow enough for each thread to
-        // work a meaningful slice. With maxwidth at the full-sky default (180)
-        // there is no useful scale partitioning, so fall back to MULTI_SCALES.
-        bool scaleConstrained = params.maxwidth < 180.0;
-        if (usePosition && !scaleConstrained)
-        {
-            static bool s_warnedMaxwidth = false;
-            if (!s_warnedMaxwidth)
-            {
-                s_warnedMaxwidth = true;
-                qCInfo(KSTARS_EKOS) << "Position hint available, but solver profile maxwidth is"
-                                    << params.maxwidth
-                                    << "deg (full sky) -- parallel solving cannot take advantage of the hint."
-                                    << "For faster solves, set a narrower maxwidth (e.g. 10 deg) in your solver profile.";
-            }
-        }
-        params.multiAlgorithm = (usePosition && scaleConstrained) ? MULTI_DEPTHS : MULTI_SCALES;
+        params.multiAlgorithm = selectMultiAlgorithm(params.multiAlgorithm, solver->property("UseScale").toBool(),
+                                solver->property("UsePosition").toBool());
         solver->setParameters(params);
     }
+}
+
+// Measured on real frames (0.4-3.3 deg fields, mono and OSC) on a 32 core desktop and a 4 core Raspberry Pi CM4:
+// with any hint, NOT_MULTI was faster than MULTI_DEPTHS and MULTI_SCALES. Blind, MULTI_SCALES gave up on
+// unsolvable frames within seconds while NOT_MULTI took a minute or more.
+SSolver::MultiAlgo SolverUtils::selectMultiAlgorithm(SSolver::MultiAlgo requested, bool useScale, bool usePosition)
+{
+    if (requested != MULTI_AUTO)
+        return requested;
+
+    return (useScale || usePosition) ? NOT_MULTI : MULTI_SCALES;
 }

@@ -550,6 +550,8 @@ bool InternalGuider::abortDither()
 {
     if (Options::ditherFailAbortsAutoGuide())
     {
+        // Only a dither failure that stops guiding is a failure; one that continues guiding reports nothing
+        setFailReason(Ekos::GuideFailReason::DitherFailed);
         Q_EMIT newStatus(Ekos::GUIDE_DITHERING_ERROR);
         abort();
         return false;
@@ -740,6 +742,7 @@ bool InternalGuider::calibrate()
     pmath->getMutableCalibration()->setParameters(
         ccdPixelSizeX / 1000.0, ccdPixelSizeY / 1000.0, mountFocalLength,
         subBinX, subBinY, pierSide, mountRA, mountDEC);
+    pmath->getMutableCalibration()->setCamera(m_GuideCameraName, m_GuideChipWidth, m_GuideChipHeight);
 
     calibrationProcess->useCalibration(pmath->getMutableCalibration());
 
@@ -792,6 +795,7 @@ void InternalGuider::iterateCalibration()
             {
                 qCDebug(KSTARS_EKOS_GUIDE) << "Too many consecutive lost stars during calibration."
                                            << m_calibrationStarLostCounter << "Aborting.";
+                setFailReason(Ekos::GuideFailReason::CalibrationStarLost);
                 Q_EMIT newLog(i18n("Lost track of the guide star. "
                                    "Try increasing binning, square size or reducing pulse duration."));
                 Q_EMIT newStatus(Ekos::GUIDE_CALIBRATION_ERROR);
@@ -811,12 +815,23 @@ void InternalGuider::iterateCalibration()
     calibrationProcess->iterate(starX, starY);
 
     auto status = calibrationProcess->getStatus();
-    if (status != GUIDE_CALIBRATING)
-        Q_EMIT newStatus(status);
+    // Guide reads why it failed when the error state arrives
+    if (status == GUIDE_CALIBRATION_ERROR)
+    {
+        FailInfo info;
+        info.reason = calibrationProcess->getFailReason();
+        info.pulse = calibrationProcess->getFailPulse();
+        info.drift = calibrationProcess->getFailDrift();
+        setFailInfo(info);
+    }
 
+    // The log first: a failure reported with the state, e.g. its diagnosis, then follows the reason in the log
     QString logStatus = calibrationProcess->getLogStatus();
     if (logStatus.length())
         Q_EMIT newLog(logStatus);
+
+    if (status != GUIDE_CALIBRATING)
+        Q_EMIT newStatus(status);
 
     QString updateMessage;
     double x, y;
@@ -896,13 +911,57 @@ bool InternalGuider::clearCalibration()
 
 bool InternalGuider::restoreCalibration()
 {
-    bool success = Options::reuseGuideCalibration() &&
-                   pmath->getMutableCalibration()->restore(
+    if (Options::reuseGuideCalibration() == false)
+        return false;
+
+    const Calibration::Optics current = currentOptics();
+    QString mismatch;
+    bool success = pmath->getMutableCalibration()->restore(
                        pierSide, Options::reverseDecOnPierSideChange(),
-                       subBinX, subBinY, &mountDEC);
+                       subBinX, subBinY, &mountDEC, &current, &mismatch);
     if (success)
+    {
+        // A calibration saved before the camera was recorded matched by pixel size and focal length.
+        // Take the current camera as its camera, so a later change of camera or size is noticed.
+        if (pmath->getCalibration().optics().camera.isEmpty())
+            pmath->getMutableCalibration()->setCamera(m_GuideCameraName, m_GuideChipWidth, m_GuideChipHeight);
         Q_EMIT DESwapChanged(pmath->getCalibration().declinationSwapEnabled());
+    }
+    else if (!mismatch.isEmpty())
+        Q_EMIT newLog(i18n("The saved guide calibration was made with other optics (%1). Calibrating again.", mismatch));
     return success;
+}
+
+QString InternalGuider::calibrationOpticsMismatch() const
+{
+    return pmath->getCalibration().opticsMismatch(currentOptics());
+}
+
+QString InternalGuider::savedCalibrationOpticsMismatch() const
+{
+    if (Options::reuseGuideCalibration() == false || Options::serializedCalibration().isEmpty())
+        return QString();
+    return Calibration::savedOpticsMismatch(Options::serializedCalibration(), currentOptics());
+}
+
+void InternalGuider::setGuideCamera(const QString &name, int chipWidth, int chipHeight)
+{
+    m_GuideCameraName = name;
+    m_GuideChipWidth  = chipWidth;
+    m_GuideChipHeight = chipHeight;
+}
+
+Calibration::Optics InternalGuider::currentOptics() const
+{
+    Calibration::Optics optics;
+    optics.camera        = m_GuideCameraName;
+    optics.chipWidth     = m_GuideChipWidth;
+    optics.chipHeight    = m_GuideChipHeight;
+    // CCD pixel values come in microns, the calibration keeps mm
+    optics.pixelWidthMm  = ccdPixelSizeX / 1000.0;
+    optics.pixelHeightMm = ccdPixelSizeY / 1000.0;
+    optics.focalLengthMm = mountFocalLength;
+    return optics;
 }
 
 void InternalGuider::setStarPosition(QVector3D &starCenter)
@@ -1026,6 +1085,7 @@ bool InternalGuider::processGuiding()
     // On first frame, center the box (reticle) around the star so we do not start with an offset the results in
     // unnecessary guiding pulses.
     bool process = true;
+    bool fullFrameSearched = false;
 
     if (m_isFirstFrame)
     {
@@ -1033,6 +1093,7 @@ bool InternalGuider::processGuiding()
         if (state == GUIDE_GUIDING)
         {
             GuiderUtils::Vector star_pos = pmath->findLocalStarPosition(m_ImageData, m_GuideFrame, true);
+            fullFrameSearched = true;
             if (star_pos.x != -1 && star_pos.y != -1)
                 pmath->setTargetPosition(star_pos.x, star_pos.y);
             else
@@ -1044,10 +1105,30 @@ bool InternalGuider::processGuiding()
         }
     }
 
+    if (!process)
+    {
+        // No guide star to start from, e.g. when guiding was restarted under clouds: there is no correction and no
+        // deviation to report. Count the frame as a lost star, so that guiding searches for a star and gives up after
+        // the lost star timeout, instead of reporting a deviation of 0 on every frame while Capture exposes unguided.
+        m_starLostCounter++;
+        if (isPoorGuiding(pmath->getOutputParameters()))
+            return true;
+        if (!m_StreamingMode)
+            Q_EMIT frameCaptureRequested();
+        return true;
+    }
+
     if (process)
     {
         auto const timeStep = calculateGPGTimeStep();
         pmath->performProcessing(state, m_ImageData, m_GuideFrame, timeStep, &guideLog);
+        // Blue guide star boxes only for frames searched purely locally. This frame was also searched on the
+        // full frame above, so keep it green. Repaint now: Guide copies the view when the frame is done.
+        if (fullFrameSearched && m_GuideFrame->localSearchUsed())
+        {
+            m_GuideFrame->setLocalSearchUsed(false);
+            m_GuideFrame->updateFrame(true);
+        }
         if (pmath->usingSEPMultiStar())
         {
             QString info = "";
@@ -1248,6 +1329,14 @@ bool InternalGuider::SEPMultiStarEnabled()
     return Options::guideAlgorithm() == SEP_MULTISTAR;
 }
 
+void InternalGuider::setMultiStarLocalSearch(bool enable)
+{
+    pmath->setMultiStarLocalSearch(enable);
+    // Switched off (Subframe unchecked, other algorithm or guider): green guide star boxes right away.
+    if (!enable && m_GuideFrame)
+        m_GuideFrame->setLocalSearchUsed(false);
+}
+
 bool InternalGuider::selectAutoStar()
 {
     m_DitherOrigin = QVector3D(0, 0, 0);
@@ -1404,6 +1493,7 @@ bool InternalGuider::reacquire()
     }
     else if (reacquireTimer.elapsed() > static_cast<int>(Options::guideLostStarTimeout() * 1000))
     {
+        setFailReason(Ekos::GuideFailReason::StarLost);
         Q_EMIT newLog(i18n("Failed to find any suitable guide stars. Aborting..."));
         abort();
         return false;

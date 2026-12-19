@@ -2076,6 +2076,9 @@
        <entry name="EkosLiveNotifications" type="Bool">
           <default>true</default>
        </entry>
+       <entry name="DiagnosisDismissedItems" type="StringList">
+          <label>Failure diagnosis items the user dismissed for good, as module:itemId.</label>
+       </entry>
        <entry name="EkosLiveCloud" type="Bool">
           <default>false</default>
        </entry>
@@ -2161,6 +2164,52 @@
       </entry>
    </group>
    <group name="Capture">      
+      <entry name="StreamTrackingCorrectMount" type="Bool">
+         <label>Correct the mount when the camera's stream tracking is on</label>
+         <whatsthis>When a camera measures the target position in its video stream (STREAM_TRACKING), send guide pulses to keep the target at the lock point.</whatsthis>
+         <default>true</default>
+      </entry>
+      <entry name="StreamTrackingDeadband" type="Double">
+         <label>Stream tracking deadband (pixels)</label>
+         <whatsthis>No correction is sent while the target is closer than this to the lock point.</whatsthis>
+         <default>3</default>
+         <min>0</min>
+         <max>100</max>
+      </entry>
+      <entry name="StreamTrackingAggressiveness" type="Double">
+         <label>Stream tracking aggressiveness</label>
+         <whatsthis>Fraction of the measured offset corrected by each pulse.</whatsthis>
+         <default>0.7</default>
+         <min>0.1</min>
+         <max>1</max>
+      </entry>
+      <entry name="StreamTrackingMaxPulse" type="UInt">
+         <label>Stream tracking maximum pulse (ms)</label>
+         <default>2000</default>
+         <min>50</min>
+         <max>10000</max>
+      </entry>
+      <entry name="StreamTrackingCalibrationPulse" type="UInt">
+         <label>Stream tracking calibration pulse step (ms)</label>
+         <whatsthis>Calibration repeats pulses of this length on each axis until the target moves at least 10 pixels.</whatsthis>
+         <default>500</default>
+         <min>50</min>
+         <max>5000</max>
+      </entry>
+      <entry name="StreamTrackingSettle" type="Double">
+         <label>Stream tracking settle time (s)</label>
+         <whatsthis>Time to wait after a pulse before using new measurements.</whatsthis>
+         <default>0.5</default>
+         <min>0</min>
+         <max>10</max>
+      </entry>
+      <entry name="StreamTrackingMinQuality" type="Double">
+         <label>Stream tracking minimum quality</label>
+         <whatsthis>Measurements below this quality (0 to 1) are ignored.</whatsthis>
+         <default>0.5</default>
+         <min>0</min>
+         <max>1</max>
+      </entry>
       <entry name="DefaultObserver" type="String">
          <label>Default observer full name.</label>
       </entry>
@@ -2387,7 +2436,7 @@
       </entry>
       <entry name="CaptureCalibrationUseADU" type="Bool">
          <label>Capture calibration frames using ADU threshold.</label>
-         <default>false</default>
+         <default>true</default>
       </entry>
       <entry name="CaptureCalibrationADUValue" type="Double">
          <label>Desired flat frame ADU value.</label>
@@ -2908,6 +2957,16 @@
          <whatsthis>The rotator physically turns opposite to the direction KStars' position-angle math assumes. Learned automatically the first time the auto-reverse wrong-direction check confirms it, or can be set manually.</whatsthis>
          <default>false</default>
       </entry>
+      <entry name="RotatorFieldDerotation" type="Bool">
+         <whatsthis>On an Alt-Az mount, turn the rotator while the mount tracks to keep the camera position angle constant.</whatsthis>
+         <default>false</default>
+      </entry>
+      <entry name="RotatorDerotationThreshold" type="Double">
+         <whatsthis>Position angle drift in arcminutes that triggers a field derotation correction.</whatsthis>
+         <default>6</default>
+         <min>0.5</min>
+         <max>60</max>
+      </entry>
       <entry name="AstrometrySolverWCS" type="Bool">
          <label>World Coordinate System (WCS). WCS is used to encode RA/DEC coordinates in captured CCD images.</label>
          <default>true</default>
@@ -3079,7 +3138,7 @@
          <default>30.0</default>
       </entry>
       <entry name="PAHCorrectionTimeout" type="UInt">
-         <label>Timeout in seconds for automatic polar alignment correction. If the system cannot reach the desired threshold within this period, it aborts.</label>
+         <label>Timeout in seconds for automatic polar alignment correction, not counting the time the corrector spends moving. If the system cannot reach the desired threshold within this period, it aborts.</label>
          <default>300</default>
       </entry>
    </group>

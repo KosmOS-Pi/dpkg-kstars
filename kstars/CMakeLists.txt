@@ -89,6 +89,7 @@ if (INDI_FOUND)
         indi/indicommon.cpp
         indi/indiguider.cpp
         indi/indimount.cpp
+        indi/indiparkstate.cpp
         indi/indicamera.cpp
         indi/indicamerachip.cpp
         indi/indifocuser.cpp
@@ -152,6 +153,7 @@ if (INDI_FOUND)
             ekos/capture/sequenceeditorui.ui
             ekos/capture/opsdslrsettings.ui
             ekos/capture/opsmiscsettings.ui
+            ekos/capture/opsstreamtrackingsettings.ui
 
             # Exposure Calculator
             ekos/capture/exposurecalculator/exposurecalculatordialog.ui
@@ -236,6 +238,8 @@ if (INDI_FOUND)
             ekos/auxiliary/defectmap.cpp
             ekos/auxiliary/opticaltrainmanager.cpp
             ekos/auxiliary/opticaltraindbusinterface.cpp
+            ekos/auxiliary/diagnosis.cpp
+            ekos/auxiliary/diagnosismanager.cpp
             ekos/auxiliary/devicecleanupdialog.cpp
             ekos/auxiliary/profilesettings.cpp
             ekos/auxiliary/opticaltrainsettings.cpp
@@ -244,6 +248,7 @@ if (INDI_FOUND)
             ekos/auxiliary/tabledelegate.cpp
             ekos/auxiliary/opslogs.cpp
 	        ekos/auxiliary/rotatorutils.cpp
+            ekos/auxiliary/fieldderotation.cpp
             ekos/auxiliary/serialportassistant.cpp
             ekos/auxiliary/portselector.cpp
             ekos/auxiliary/ledstatuswidget.cpp
@@ -255,7 +260,11 @@ if (INDI_FOUND)
             ekos/capture/cameraprocess.cpp
             ekos/capture/camerastate.cpp
             ekos/capture/capturedeviceadaptor.cpp
+            ekos/capture/flatbrightnesscalibration.cpp
+            ekos/capture/flatbrightnesswait.cpp
+            ekos/capture/flatcalibrationmethod.cpp
             ekos/capture/camera.cpp
+            ekos/capture/streamtracker.cpp
             ekos/capture/camera_actions.cpp
             ekos/capture/camera_config.cpp
             ekos/capture/camera_device.cpp
@@ -276,6 +285,7 @@ if (INDI_FOUND)
             ekos/capture/sequenceeditor.cpp
             ekos/capture/opsdslrsettings.cpp
             ekos/capture/opsmiscsettings.cpp
+            ekos/capture/opsstreamtrackingsettings.cpp
             
             # Exposure Calculator
             ekos/capture/exposurecalculator/exposurecalculatordialog.cpp
@@ -334,6 +344,8 @@ if (INDI_FOUND)
 
             # Focus
             ekos/focus/focus.cpp
+            ekos/focus/focus_diagnosis.cpp
+            ekos/focus/focusdiagnosis.cpp
             ekos/focus/focusmodule.cpp
             ekos/focus/focusfitsview.cpp
             ekos/focus/focushfrvplot.cpp
@@ -365,6 +377,9 @@ if (INDI_FOUND)
             ekos/align/align.cpp
             ekos/align/align_components.cpp
             ekos/align/align_devices.cpp
+            ekos/align/align_diagnosis.cpp
+            ekos/align/aligndiagnosis.cpp
+            ekos/align/indexfiles.cpp
             ekos/align/align_fov.cpp
             ekos/align/align_goto.cpp
             ekos/align/align_settings.cpp
@@ -382,6 +397,7 @@ if (INDI_FOUND)
             ekos/align/polaralign.cpp
             ekos/align/rotations.cpp
             ekos/align/mountmodel.cpp
+            ekos/align/paccorrectionplanner.cpp
             ekos/align/polaralignmentassistant.cpp
             ekos/align/manualrotator.cpp
             ekos/align/polaralignwidget.cpp
@@ -389,6 +405,8 @@ if (INDI_FOUND)
 
             # Guide
             ekos/guide/guide.cpp
+            ekos/guide/guide_diagnosis.cpp
+            ekos/guide/guidediagnosis.cpp
             ekos/guide/guidestatewidget.cpp
             ekos/guide/guideinterface.cpp
             ekos/guide/opscalibration.cpp
@@ -551,6 +569,7 @@ if (CFITSIO_FOUND)
 	ekos/auxiliary/stellarsolverprofileeditor.cpp
         ekos/auxiliary/stellarsolverprofile.cpp
         ekos/auxiliary/solverutils.cpp
+        ekos/auxiliary/imageanalysis.cpp
         )
     set (ekosui_SRCS
 	${ekosui_SRCS}
@@ -999,6 +1018,7 @@ set(kstars_extra_SRCS
     auxiliary/geolocation.cpp
     auxiliary/ksfilereader.cpp
     auxiliary/ksuserdb.cpp
+    auxiliary/cdsmirrors.cpp
     auxiliary/binfilehelper.cpp
     auxiliary/ksutils.cpp
     auxiliary/ksdssimage.cpp
@@ -1435,7 +1455,6 @@ IF (NOT ANDROID)
         target_link_libraries(KStarsLib
             KF5::ConfigWidgets
             KF5::Crash
-            KF5::DBusAddons
             KF5::I18n
             KF5::NewStuff
             KF5::KIOFileWidgets
@@ -1447,7 +1466,6 @@ IF (NOT ANDROID)
         target_link_libraries(KStarsLib
             # KF6::Crash
             KF6::ConfigWidgets
-            KF6::DBusAddons
             KF6::I18n
             KF6::XmlGui
             KF6::NewStuffWidgets
@@ -1458,6 +1476,14 @@ IF (NOT ANDROID)
             Qt6::DBus
             Qt6::SvgWidgets
         )
+    endif()
+
+    if (HAVE_DBUSADDONS)
+        if (NOT BUILD_WITH_QT6)
+            target_link_libraries(KStarsLib KF5::DBusAddons)
+        else()
+            target_link_libraries(KStarsLib KF6::DBusAddons)
+        endif()
     endif()
 
     if (Qt5Keychain_FOUND OR Qt6Keychain_FOUND)
@@ -1781,11 +1807,13 @@ install(TARGETS kstars ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
 ########### install files ###############
 if(NOT APPLE) # The desktop file is not needed on MacOS and the other two are bundled above
 install(PROGRAMS org.kde.kstars.desktop DESTINATION ${KDE_INSTALL_APPDIR})
-ecm_generate_dbus_service_file(
-    NAME org.kde.kstars
-    EXECUTABLE ${KDE_INSTALL_FULL_BINDIR}/kstars
-    DESTINATION ${KDE_INSTALL_DBUSSERVICEDIR}
-)
+if(HAVE_DBUSADDONS)
+    ecm_generate_dbus_service_file(
+        NAME org.kde.kstars
+        EXECUTABLE ${KDE_INSTALL_FULL_BINDIR}/kstars
+        DESTINATION ${KDE_INSTALL_DBUSSERVICEDIR}
+    )
+endif()
 install(FILES kstars.kcfg DESTINATION ${KDE_INSTALL_KCFGDIR})
 IF(NOT BUILD_WITH_QT6)
   install(FILES kstars.notifyrc DESTINATION ${KNOTIFYRC_INSTALL_DIR})

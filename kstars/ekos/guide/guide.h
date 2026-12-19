@@ -8,6 +8,7 @@
 
 #include "ui_guide.h"
 #include "guideinterface.h"
+#include "guidediagnosis.h"
 #include "ekos/ekos.h"
 #include "indi/indicamera.h"
 #include "indi/indimount.h"
@@ -38,6 +39,7 @@ class OpsGPG;
 class InternalGuider;
 class PHD2;
 class LinGuider;
+class DiagnosisManager;
 class GuideStateWidget;
 class ManualPulse;
 class DarkProcessor;
@@ -234,6 +236,16 @@ class Guide : public QWidget, public Ui::Guide
         // Settings
         QVariantMap getAllSettings() const;
         void setAllSettings(const QVariantMap &settings);
+
+        /**
+         * @brief collectDiagnosisFacts What Guide knows now, for the calibration, guiding and dither diagnosis.
+         */
+        GuideFacts collectDiagnosisFacts() const;
+
+        /**
+         * @brief registerDiagnosis Register Guide and the actions behind its auto items with the diagnosis manager.
+         */
+        void registerDiagnosis(DiagnosisManager *manager);
 
     public Q_SLOTS:
 
@@ -587,6 +599,37 @@ class Guide : public QWidget, public Ui::Guide
              */
         void setBusy(bool enable);
 
+        // Returns the guide camera chip to its full frame and updates the frame settings.
+        void resetGuideChipFrame();
+
+        /**
+         * @brief checkGuideChipFrameLimits Follows a change of the guide chip size reported by the driver.
+         * Some drivers change the chip size at runtime, e.g. the resolution switch of ToupTek cameras. The frame
+         * settings are built from the chip size when the camera is set, so after such a change every capture would
+         * still request the old frame: only a part of the chip when the new size is larger, a frame the driver
+         * refuses when it is smaller. When the frame limits differ from the ones the frame settings were built for,
+         * the frame settings go back to the new full frame (the binning is kept).
+         */
+        void checkGuideChipFrameLimits();
+
+        /**
+         * @brief checkCalibrationOptics Clears the internal guider's calibration when the guide camera, its size, its
+         * pixel size or the focal length changed since the calibration (a calibration converts guide star offsets
+         * with them). While calibrating or guiding it only logs that and the calibration is cleared when guiding
+         * starts again (see guide()). Binning changes are handled by the calibration and don't count.
+         * Without a calibration in use it warns as soon as the saved calibration ("Reuse calibration") no longer
+         * fits, e.g. after the guide train or the camera resolution changed; that calibration is then not reused
+         * (InternalGuider::restoreCalibration()) and guiding calibrates first.
+         */
+        void checkCalibrationOptics();
+
+        /**
+         * @brief checkSavedCalibrationOptics Logs a warning when no calibration is in use and the saved one
+         * ("Reuse calibration") doesn't fit the current camera and optics, and logs once more when it fits again.
+         * Runs from m_SavedCalibrationCheckTimer, after the camera and optics settled.
+         */
+        void checkSavedCalibrationOptics();
+
         /**
          * @brief isGuiderActive Indicate if the guider is active (i.e. calibrating, guiding, dithering, ...)
          */
@@ -812,6 +855,14 @@ class Guide : public QWidget, public Ui::Guide
         // genuine rotation from a meridian flip in checkCalibrationRotation().
         ISD::Mount::PierSide m_LastPierSide { ISD::Mount::PIER_UNKNOWN };
         ISD::Mount::PierSide m_CalibrationPierSide { ISD::Mount::PIER_UNKNOWN };
+        // What differs between the calibration and the current optics, while it can't be cleared (guiding).
+        // Logged once per difference, see checkCalibrationOptics().
+        QString m_CalibrationOpticsMismatch;
+        // What differs between the saved calibration and the current optics while no calibration is in use.
+        // Logged once per difference, see checkCalibrationOptics().
+        QString m_SavedCalibrationOpticsMismatch;
+        // Runs checkSavedCalibrationOptics() once the camera and optics stopped changing
+        QTimer m_SavedCalibrationCheckTimer;
 
         // Was the modified frame subFramed?
         bool subFramed { false };
@@ -883,5 +934,33 @@ class Guide : public QWidget, public Ui::Guide
 
         QVariantMap m_Settings;
         QVariantMap m_GlobalSettings;
+
+        /// Diagnosis
+
+        /**
+         * @brief takeFailInfo Why the error state that just arrived happened: a failure Guide noted itself, else the
+         * one the guider noted. Both are cleared, so the next error state, e.g. after Stop, has no reason.
+         */
+        GuideInterface::FailInfo takeFailInfo();
+
+        /** Forget the reasons of an earlier failure when a new calibration or guiding run starts. */
+        void clearFailInfo();
+
+        /**
+         * @brief recordFailure Submit a diagnosis for a failure with a reason. An error state without one, e.g. after
+         * the user stopped guiding, gets none. Measures the guide frame first when it can explain the failure.
+         */
+        void recordFailure(const GuideInterface::FailInfo &info, GuideState state);
+
+        void submitDiagnosis(const GuideFacts &facts);
+
+        QPointer<DiagnosisManager> m_DiagnosisManager;
+        /// A failure Guide decided itself, e.g. a capture timeout, reported with the error state that follows
+        GuideInterface::FailInfo m_PendingFailInfo;
+        /// The failure being diagnosed
+        GuideInterface::FailInfo m_DiagnosisFailInfo;
+        GuideState m_DiagnosisFailState { GUIDE_IDLE };
+        std::optional<ImageStats> m_FailedImageStats;
+        GuideFacts m_LastDiagnosisFacts;
 };
 }

@@ -32,6 +32,7 @@
 #include "kspaths.h"
 #include "kstarsdata.h"
 #include "ekos_debug.h"
+#include "ekos/auxiliary/diagnosismanager.h"
 #include "ksalmanac.h"
 #include "skymapcomposite.h"
 #include "skycomponents/artificialhorizoncomponent.h"
@@ -71,6 +72,19 @@
 
 namespace
 {
+// Start of the observing night that contains now: noon local time, today after noon and
+// yesterday before it. Live stacking during a sequence stacks only frames saved since then,
+// so stopping and starting it again keeps tonight's frames and drops earlier sessions'.
+// The EkosLive server names the dated output directory by the same night.
+QDateTime startOfObservingNight()
+{
+    const QDateTime now = QDateTime::currentDateTime();
+    QDateTime noon(now.date(), QTime(12, 0));
+    if (now < noon)
+        noon = noon.addDays(-1);
+    return noon;
+}
+
 // Rough multiple of one full-frame image that a given post-process step keeps
 // alive at peak: channel splits, blur pyramids, chroma planes, per-pixel
 // calibration buffers, registered warps and the merged result. Used to refuse a
@@ -424,6 +438,12 @@ void Message::onTextReceived(const QString &message)
         // dependency on an active Ekos/INDI session, so it must not be
         // gated behind m_Manager->getEkosStartingStatus() below.
         processPostProcessCommands(command, payload);
+        return;
+    }
+    else if (command.startsWith("diagnosis_"))
+    {
+        // Some failures happen before Ekos runs, so diagnoses are not gated either
+        processDiagnosisCommands(command, payload);
         return;
     }
 
@@ -797,6 +817,24 @@ void Message::sendDarkLibrarySettings(const QVariantMap &settings)
 {
     m_DebouncedSend.start();
     m_DebouncedMap[commands[DARK_LIBRARY_GET_ALL_SETTINGS]] = settings;
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////
+/// The master list (only the current camera's) and the current master's metadata, so a
+/// client does not keep showing the previous camera's masters after the train changes.
+///////////////////////////////////////////////////////////////////////////////////////////
+void Message::sendDarkLibraryMasters()
+{
+    sendResponse(commands[DARK_LIBRARY_GET_VIEW_MASTERS], Ekos::DarkLibrary::Instance()->getViewMasters());
+    sendResponse(commands[DARK_LIBRARY_GET_DEFECT_SETTINGS], Ekos::DarkLibrary::Instance()->getDefectSettings());
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////
+/// The defect map's settings, including its hot/cold pixel counts once Generate Map ran.
+///////////////////////////////////////////////////////////////////////////////////////////
+void Message::sendDarkLibraryDefectSettings()
+{
+    sendResponse(commands[DARK_LIBRARY_GET_DEFECT_SETTINGS], Ekos::DarkLibrary::Instance()->getDefectSettings());
 }
 
 
@@ -2850,6 +2888,57 @@ void Message::updateAlignStatus(const QJsonObject &status)
 ///////////////////////////////////////////////////////////////////////////////////////////
 ///
 ///////////////////////////////////////////////////////////////////////////////////////////
+void Message::sendDiagnosis(const QJsonObject &report)
+{
+    sendEvent(commands[EKOS_DIAGNOSIS], report);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////
+///
+///////////////////////////////////////////////////////////////////////////////////////////
+void Message::sendDiagnosisUpdate(const QJsonObject &update)
+{
+    sendEvent(commands[EKOS_DIAGNOSIS_UPDATE], update);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////
+///
+///////////////////////////////////////////////////////////////////////////////////////////
+void Message::processDiagnosisCommands(const QString &command, const QJsonObject &payload)
+{
+    auto diagnosis = m_Manager->diagnosisManager();
+    if (!diagnosis)
+        return;
+
+    if (command == commands[DIAGNOSIS_GET] || command == commands[DIAGNOSIS_CHECK])
+    {
+        const QString module = payload["module"].toString();
+        const QString train = payload["train"].toString();
+
+        // The client time is compared with the mount and KStars clocks, never applied
+        const QDateTime clientUtc = QDateTime::fromString(payload["clientUtc"].toString(), Qt::ISODate);
+        if (clientUtc.isValid())
+        {
+            diagnosis->setClientUtc(clientUtc);
+            diagnosis->refresh(module, false);
+        }
+
+        // A check-up when nothing failed: the module's failure report if it has one, else a new check-up
+        const QJsonArray reports = command == commands[DIAGNOSIS_CHECK] ? diagnosis->checkup(module, train)
+                                   : diagnosis->reportsJson(module, train);
+        for (const auto &report : reports)
+            sendResponse(commands[EKOS_DIAGNOSIS], report.toObject());
+    }
+    // Progress and results go out on ekos_diagnosis_update
+    else if (command == commands[DIAGNOSIS_APPLY])
+        diagnosis->apply(payload["diagnosisId"].toString(), payload["itemId"].toString(), true);
+    else if (command == commands[DIAGNOSIS_MARK])
+        diagnosis->mark(payload["diagnosisId"].toString(), payload["itemId"].toString(), payload["action"].toString());
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////
+///
+///////////////////////////////////////////////////////////////////////////////////////////
 void Message::sendConnection()
 {
     QJsonObject connectionState =
@@ -2929,6 +3018,13 @@ void Message::sendStates()
             };
             sendResponse(commands[NEW_POLAR_STATE], polarState);
         }
+    }
+
+    // Failures may have happened while no client was attached
+    if (auto diagnosis = m_Manager->diagnosisManager())
+    {
+        for (const auto &report : diagnosis->reportsJson())
+            sendResponse(commands[EKOS_DIAGNOSIS], report.toObject());
     }
 
     // Scheduler only emits its status on change, so a client connecting
@@ -3539,6 +3635,12 @@ void Message::processLiveStackerCommands(const QString &command, const QJsonObje
         // this outputDirectory offline for new stacked frames.
         params.outputDirectory = m_LiveStackerSettings.value("outputDirectory").toString();
 
+        // A sequence saves into <base>/<target>/<type>/<filter>/, which still holds the frames
+        // of every earlier session of this target and filter. Stack tonight's only. Looping
+        // mode uses a new empty directory every time, so it needs no cutoff.
+        if (!isLooping)
+            params.ignoreFilesBefore = startOfObservingNight();
+
         // Start stacking via FITSTab so the GUI is fully updated (directory
         // field, Start/Stop button, counters) before the pipeline begins.
         viewerTabs.first()->startProgrammatically(directory, params);
@@ -3546,6 +3648,8 @@ void Message::processLiveStackerCommands(const QString &command, const QJsonObje
         // Connect progress signals from the underlying FITSView.
         connect(currentView.get(), &FITSView::stackUpdateStats, this, &Message::sendLiveStackerProgress);
         connect(currentView.get(), &FITSView::resetStack, this, &Message::sendLiveStackerComplete);
+        connect(currentView.get(), &FITSView::stackFrameSaved, this, &Message::sendLiveStackerImage,
+                Qt::UniqueConnection);
 
         if (m_Manager->captureModule())
         {
@@ -6205,6 +6309,26 @@ void Message::sendLiveStackerComplete()
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////
+/// The stacker saved a stacked frame to its output directory. The online server cannot read
+/// this machine's disk, so hand the stretched stack to Media, which sends it there as "+LS"
+/// when a client is watching. Building the metadata only reads values FITSData already holds.
+///////////////////////////////////////////////////////////////////////////////////////////
+void Message::sendLiveStackerImage(int frameNumber, const QString &path)
+{
+    const auto view = qobject_cast<FITSView *>(sender());
+    if (!view)
+        return;
+
+    QJsonObject metadata = buildPreviewMetadata(view->imageData());
+    metadata["frame"] = frameNumber;
+    metadata["filename"] = QFileInfo(path).fileName();
+    // Free-text fields are capped so the header fits the media packet's fixed metadata size.
+    metadata["target"] = m_LiveStackerCurrentTarget.left(64);
+    metadata["filter"] = m_LiveStackerCurrentFilter.left(32);
+    Q_EMIT liveStackImageReady(view->getDisplayImage(), metadata);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////
 /// Called for every JOBTYPE_PREVIEW (looping/framing) frame while livestacking is active.
 /// Saves the full-resolution FITSData to stackingDirectory so the native LiveStacker
 /// filesystem watcher picks it up automatically.
@@ -6317,6 +6441,9 @@ void Message::onLiveStackerJobChanged(const QSharedPointer<Ekos::SequenceJob> &j
     // watching it for new stacked frames without requiring any server restart.
     params.outputDirectory = m_LiveStackerSettings.value("outputDirectory").toString();
 
+    // The new job's directory can hold earlier sessions' frames too (see LIVESTACKER_START)
+    params.ignoreFilesBefore = startOfObservingNight();
+
     // Restart the stacker watching the new job's directory
     viewerTabs.first()->startProgrammatically(newDirectory, params);
 
@@ -6328,6 +6455,8 @@ void Message::onLiveStackerJobChanged(const QSharedPointer<Ekos::SequenceJob> &j
                 this, &Message::sendLiveStackerProgress, Qt::UniqueConnection);
         connect(currentView.get(), &FITSView::resetStack,
                 this, &Message::sendLiveStackerComplete, Qt::UniqueConnection);
+        connect(currentView.get(), &FITSView::stackFrameSaved,
+                this, &Message::sendLiveStackerImage, Qt::UniqueConnection);
     }
 
     // Notify the server/app so it can clear its stacked-image buffer and show

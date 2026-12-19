@@ -140,6 +140,7 @@ DarkLibrary::DarkLibrary(QWidget *parent) : QDialog(parent)
             m_DarkView->loadData(m_CurrentDarkFrame);
             loadCurrentMasterDefectMap();
             populateMasterMetedata();
+            Q_EMIT mastersUpdated();
         }
         else
             m_FileLabel->setText(i18n("Failed to load %1: %2",  m_MasterDarkFrameFilename, m_CurrentDarkFrame->getLastError()));
@@ -739,9 +740,14 @@ void DarkLibrary::updateProperty(INDI::Property prop)
 
     uint32_t totalElements = m_CurrentDarkFrame->channels() * m_CurrentDarkFrame->samplesPerChannel();
     if (totalElements != m_DarkMasterBuffer.size())
+    {
+        // A frame of another size cannot be added to the frames summed so far
+        resetMasterBuffer();
         m_DarkMasterBuffer.assign(totalElements, 0);
+    }
 
     aggregate(m_CurrentDarkFrame);
+    m_DarkMasterFrames++;
     darkProgress->setValue(darkProgress->value() + 1);
     m_StatusLabel->setText(i18n("Received %1/%2 images.", darkProgress->value(), darkProgress->maximum()));
 }
@@ -916,9 +922,7 @@ void DarkLibrary::openDarksFolder()
 ///////////////////////////////////////////////////////////////////////////////////////
 void DarkLibrary::refreshDefectMastersList(const QString &camera)
 {
-    if (darkFramesModel->rowCount() == 0)
-        return;
-
+    // Always clear: a camera without masters must not keep listing the previous camera's
     masterDarksCombo->blockSignals(true);
     masterDarksCombo->clear();
 
@@ -987,14 +991,36 @@ void DarkLibrary::reloadDarksFromDatabase()
     // Hide Chip
     darkTableView->hideColumn(2);
 
-    if (darkFramesModel->rowCount() == 0 && m_CurrentDarkFrame)
+    refreshDefectMastersList(camera);
+
+    if (darkFramesModel->rowCount() == 0)
     {
+        // No master for this camera: drop the previous camera's master, defect map and metadata
         clearBuffers();
+        clearMasterMetadata();
+        m_MasterDarkFrameFilename.clear();
+        m_DefectMapFilename.clear();
+        Q_EMIT mastersUpdated();
         return;
     }
 
-    refreshDefectMastersList(camera);
     loadCurrentMasterDark(camera);
+    Q_EMIT mastersUpdated();
+}
+
+///////////////////////////////////////////////////////////////////////////////////////
+///
+///////////////////////////////////////////////////////////////////////////////////////
+void DarkLibrary::clearMasterMetadata()
+{
+    masterTime->clear();
+    masterTemperature->clear();
+    masterExposure->clear();
+    masterMedian->clear();
+    masterMean->clear();
+    masterDeviation->clear();
+    hotPixelsCount->setValue(0);
+    coldPixelsCount->setValue(0);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -1057,6 +1083,7 @@ void DarkLibrary::loadCurrentMasterDefectMap()
             coldPixelsCount->setValue(cold);
             aggresivenessHotSlider->setValue(m_CurrentDefectMap->property("HotPixelAggressiveness").toInt());
             aggresivenessColdSlider->setValue(m_CurrentDefectMap->property("ColdPixelAggressiveness").toInt());
+            Q_EMIT defectSettingsUpdated();
         });
 
         if (!m_DefectMapFilename.isEmpty())
@@ -1417,6 +1444,8 @@ void DarkLibrary::generateDarkJobs()
 void DarkLibrary::execute()
 {
     m_DarkImagesCounter = 0;
+    // Frames left over from a run that was stopped must not be averaged into this run's master darks
+    resetMasterBuffer();
     darkProgress->setValue(0);
     darkProgress->setTextVisible(true);
     connect(m_CaptureModule, &Capture::newImage, this, &DarkLibrary::processNewImage, Qt::UniqueConnection);
@@ -1443,6 +1472,7 @@ void DarkLibrary::stop()
     cam->abort();
     darkProgress->setValue(0);
     m_DarkView->reset();
+    resetMasterBuffer();
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -1562,9 +1592,16 @@ void DarkLibrary::generateMasterFrame(const QSharedPointer<FITSData> &data, cons
     }
 
     Q_EMIT newImage(data);
-    // Reset Master Buffer
-    m_DarkMasterBuffer.assign(m_DarkMasterBuffer.size(), 0);
+    resetMasterBuffer();
+}
 
+///////////////////////////////////////////////////////////////////////////////////////
+///
+///////////////////////////////////////////////////////////////////////////////////////
+void DarkLibrary::resetMasterBuffer()
+{
+    m_DarkMasterBuffer.assign(m_DarkMasterBuffer.size(), 0);
+    m_DarkMasterFrames = 0;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -1574,8 +1611,11 @@ template <typename T>  void DarkLibrary::generateMasterFrameInternal(const QShar
         const QJsonObject &metadata)
 {
     T *writableBuffer = reinterpret_cast<T *>(data->getWritableImageBuffer());
-    const uint32_t count = metadata["count"].toInt();
-    // Average the values
+    // Average over the frames that were actually summed, which is the job's frame count unless frames went missing
+    const uint32_t expected = metadata["count"].toInt();
+    if (m_DarkMasterFrames != expected)
+        qCWarning(KSTARS_EKOS) << "Master dark averages" << m_DarkMasterFrames << "frames, the job captured" << expected;
+    const uint32_t count = m_DarkMasterFrames > 0 ? m_DarkMasterFrames : std::max(1u, expected);
     for (uint32_t i = 0; i < m_DarkMasterBuffer.size(); i++)
         writableBuffer[i] = m_DarkMasterBuffer[i] / count;
 
@@ -1629,6 +1669,7 @@ void DarkLibrary::setCaptureState(CaptureState state)
     {
         case CAPTURE_ABORTED:
             setCompleted();
+            resetMasterBuffer();
             m_StatusLabel->setText(i18n("Capture aborted."));
             break;
         case CAPTURE_COMPLETE:
@@ -2281,6 +2322,8 @@ QJsonObject DarkLibrary::getDefectSettings()
         {"masterDeviation", masterDeviation->text()},
         {"hotPixelsEnabled", hotPixelsEnabled->isChecked()},
         {"coldPixelsEnabled", coldPixelsEnabled->isChecked()},
+        {"hotPixelsCount", hotPixelsCount->value()},
+        {"coldPixelsCount", coldPixelsCount->value()},
     };
     return createDefectMaps;
 }

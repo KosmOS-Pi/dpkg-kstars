@@ -27,6 +27,7 @@
 #include "opsfocusmechanics.h"
 #include "ui_cfz.h"
 #include "focusutils.h"
+#include "focusdiagnosis.h"
 
 #include <QPointer>
 
@@ -46,6 +47,7 @@ class PolynomialFit;
 class AdaptiveFocus;
 class FocusAdvisor;
 class StellarSolverProfileEditor;
+class DiagnosisManager;
 
 /**
  * @class Focus
@@ -293,6 +295,20 @@ class Focus : public QWidget, public Ui::Focus
         QVariantMap getAllSettings() const;
         void setAllSettings(QVariantMap &settings);
 
+        /// Focus metadata of an optical train (see OpticalTrainSettings::getMetadata()): the Tilt Correction Advisory's
+        /// plate settings
+        static constexpr const char *TILT_METADATA = "tilt";
+        /// The in-focus HFR of recent successful runs
+        static constexpr const char *REFERENCE_METADATA = "reference";
+        /** The Tilt Correction Advisory's plate settings of an optical train, empty if none. */
+        QVariantMap tiltSettings(int train) const;
+        /** Keep the Tilt Correction Advisory's plate settings of an optical train in its Focus metadata. */
+        void setTiltSettings(int train, const QVariantMap &settings);
+        /** One entry of the Focus metadata of an optical train, invalid if none. */
+        QVariant trainMetadata(int train, const QString &name) const;
+        /** Save one entry of the Focus metadata of an optical train; an invalid value removes it. */
+        void setTrainMetadata(int train, const QString &name, const QVariant &value);
+
         const QString &opsDialogName() const
         {
             return m_opsDialogName;
@@ -364,8 +380,21 @@ class Focus : public QWidget, public Ui::Focus
 
         /**
          * @brief Move the focuser to the initial focus position.
+         *        If the focuser is still moving, this waits until the move has arrived.
          */
         void resetFocuser();
+
+        /**
+         * @brief Move the focuser to the initial focus position right away.
+         *        If it is already there, the reset is completed without a move.
+         */
+        void moveFocuserToInitialPosition();
+        /**
+         * @brief Complete the move back to the initial focus position after a failed autofocus: restart the
+         *        procedure or finish its abort, as set up by completeFocusProcedure().
+         * @return true if a restart or an abort was pending and has been processed
+         */
+        bool completeFocuserReset();
 
         /**
              * @brief checkStopFocus Perform checks before stopping the autofocus operation. Some checks are necessary for in-sequence focusing.
@@ -505,6 +534,16 @@ class Focus : public QWidget, public Ui::Focus
         {
             return opticalTrainCombo->currentText();
         }
+
+        /**
+         * @brief collectDiagnosisFacts What Focus knows now, for the autofocus failure diagnosis.
+         */
+        FocusFacts collectDiagnosisFacts() const;
+
+        /**
+         * @brief setDiagnosisManager Autofocus failures are reported to this manager. Set by FocusModule.
+         */
+        void setDiagnosisManager(DiagnosisManager *manager);
         void setOpticalTrain(const QString &value)
         {
             opticalTrainCombo->setCurrentText(value);
@@ -1427,6 +1466,10 @@ class Focus : public QWidget, public Ui::Focus
         std::unique_ptr<FocusAlgorithmInterface> linearFocuser;
         int focuserAdditionalMovement { 0 };
         bool focuserAdditionalMovementUpdateDir { true };
+        // An absolute move has been sent and has not arrived yet
+        bool m_AbsMoveInFlight { false };
+        // The move back to the initial position waits until the move in flight has arrived
+        bool m_ResetFocuserPending { false };
         int linearRequestedPosition { 0 };
 
         bool hasDeviation { false };
@@ -1507,6 +1550,61 @@ class Focus : public QWidget, public Ui::Focus
 
         QPointer<ISD::DustCap> m_DustCap; // New member for dustcap device
         bool m_waitingForDustCapUnpark { false }; // Flag to indicate waiting for dustcap to unpark
+
+        /// Diagnosis
+
+        /**
+         * @brief noteFailReason Remember why an autofocus attempt failed. The last attempt after the retries ends
+         * with FOCUS_FAIL_FORCE_ABORT, which says nothing about the cause: the noted reason is reported instead.
+         */
+        void noteFailReason(AutofocusFailReason failCode, const QString &failCodeInfo);
+
+        /**
+         * @brief recordFailure Submit a diagnosis for an autofocus run that ended with this reason, unless it was an
+         * abort or a run that did not need to happen. Measures the failed frame first when it can explain the failure.
+         */
+        void recordFailure(AutofocusFailReason failCode, const QString &failCodeInfo);
+
+        /** Measure the stars of the failed frame in the background, then submit the diagnosis. */
+        void measureFailedFrame(AutofocusFailReason reason);
+
+        void submitDiagnosis(const FocusFacts &facts);
+
+        /**
+         * @brief checkLinearRun Check a finished Linear 1 Pass run against the reference: did it reach focus?
+         * Cheap: a straight line through the pass 1 points, once at the end of the run. Logs what it found.
+         * @param r2Failed the curve fit did not pass its R2 limit
+         */
+        FocusRunCheck checkLinearRun(bool r2Failed);
+
+        /**
+         * @brief failIfNoMinimum Check a finished Linear 1 Pass run, and fail it as FOCUS_FAIL_NO_MINIMUM when it never
+         * reached focus. Not for Focus Advisor runs.
+         * @param r2Failed the curve fit did not pass its R2 limit, or failed
+         * @return true if the run failed
+         */
+        bool failIfNoMinimum(bool r2Failed);
+
+        /** Remember the in-focus HFR of this successful run as a reference for its optical train. */
+        void addFocusReference();
+
+        /** The in-focus HFR of the recent successful runs of the current optical train, from the user database. */
+        QList<FocusReference> loadFocusReferences() const;
+
+        /// The check of the last Linear 1 Pass run, for the diagnosis
+        std::optional<FocusRunCheck> m_LastRunCheck;
+
+        QPointer<DiagnosisManager> m_DiagnosisManager;
+        /// The reason of the last failed attempt of the current autofocus run, and its detail
+        AutofocusFailReason m_NotedFailReason { FOCUS_FAIL_NONE };
+        QString m_NotedFailInfo;
+        /// The reason reported for the last failed run, and its detail
+        AutofocusFailReason m_DiagnosisFailReason { FOCUS_FAIL_NONE };
+        QString m_DiagnosisFailInfo;
+        /// Why the current autofocus run started; stop() clears m_AutofocusReason before the failure is recorded
+        AutofocusReason m_DiagnosisAutofocusReason { AutofocusReason::FOCUS_NONE };
+        std::optional<ImageStats> m_FailedImageStats;
+        FocusFacts m_LastDiagnosisFacts;
 };
 
 }

@@ -266,6 +266,13 @@ void Camera::initCamera()
             m_CalibrationUI->captureCalibrationWall->setChecked(false);
     });
 
+    // an automatic target ADU comes with its own tolerance
+    connect(m_CalibrationUI->captureCalibrationADUValue, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int value)
+    {
+        m_CalibrationUI->captureCalibrationADUTolerance->setEnabled(value > 0);
+    });
+    m_CalibrationUI->captureCalibrationADUTolerance->setEnabled(m_CalibrationUI->captureCalibrationADUValue->value() > 0);
+
     connect(limitsB, &QPushButton::clicked, m_LimitsDialog, &QDialog::show);
     connect(darkLibraryB, &QPushButton::clicked, this, [this]
     {
@@ -481,6 +488,7 @@ void Camera::initCamera()
     });
     connect(m_cameraProcess.data(), &CameraProcess::updateJobTable, this, &Camera::updateJobTable);
     connect(m_cameraProcess.data(), &CameraProcess::newLog, this, &Camera::appendLogText);
+    connect(m_cameraProcess.data(), &CameraProcess::newStreamTrackingState, this, &Camera::newStreamTrackingState);
     connect(m_cameraProcess.data(), &CameraProcess::stopCapture, this, &Camera::stop);
     connect(m_cameraProcess.data(), &CameraProcess::jobStarting, this, &Camera::jobStarting);
     connect(m_cameraProcess.data(), &CameraProcess::cameraReady, this, &Camera::ready);

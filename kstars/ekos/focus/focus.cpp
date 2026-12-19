@@ -62,7 +62,7 @@
 #define MAXIMUM_RESET_ITERATIONS   3
 #define MAXIMUM_RESTART_ITERATIONS 3
 #define AUTO_STAR_TIMEOUT          45000
-#define MINIMUM_PULSE_TIMER        32
+#define MINIMUM_PULSE_TIMER        FOCUS_MINIMUM_PULSE_TIMER
 #define MAX_RECAPTURE_RETRIES      3
 #define MINIMUM_POLY_SOLUTIONS     2
 #define MAX_STAR_DETECT_FAILS      5
@@ -1158,6 +1158,15 @@ void Focus::runAutoFocus(AutofocusReason autofocusReason, const QString &reasonI
     m_AutofocusReasonInfo = reasonInfo;
     inSingleCaptureMode = false;
 
+    // A new run, not the retry of a failed attempt: forget why the last run failed
+    if (!m_AFRerun)
+    {
+        m_NotedFailReason = FOCUS_FAIL_NONE;
+        m_NotedFailInfo.clear();
+        m_DiagnosisAutofocusReason = autofocusReason;
+        m_LastRunCheck.reset();
+    }
+
     if (m_Focuser == nullptr)
     {
         appendLogText(i18n("No Focuser connected."));
@@ -2181,6 +2190,7 @@ bool Focus::changeFocus(int amount, bool updateDir)
     {
         m_LastFocusSteps = newPosition;
         m_Focuser->moveAbs(newPosition);
+        m_AbsMoveInFlight = true;
         appendLogText(i18n("Focusing %2 by %1 steps...", std::abs(absNewAmount), dirStr));
     }
     else if (canRelMove)
@@ -2347,8 +2357,10 @@ void Focus::processData(const QSharedPointer<FITSData> &data)
     else
         m_ImageData.reset();
 
+    // The camera works again, so earlier driver restarts no longer count toward giving up
     captureTimeout.stop();
     captureTimeoutCounter = 0;
+    m_DeviceRestartCounter = 0;
     m_MissingCameraCounter = 0;
 
     ISD::CameraChip *targetChip = m_Camera->getChip(ISD::CameraChip::PRIMARY_CCD);
@@ -2709,8 +2721,12 @@ void Focus::settle(const FocusState completionState, const bool autoFocusUsed, c
         if (completionState == Ekos::FOCUS_COMPLETE)
         {
             if (failCode != FOCUS_FAIL_ADVISOR_COMPLETE)
+            {
                 KSNotification::event(QLatin1String("FocusSuccessful"), i18n("Autofocus operation completed successfully"),
                                       KSNotification::Focus);
+                // The in-focus HFR of this run is the reference for telling later runs that never reached focus
+                addFocusReference();
+            }
             // Pass consistent Autofocus temperature to analyze
             if (m_FocusAlgorithm == FOCUS_LINEAR1PASS && curveFitting != nullptr)
                 Q_EMIT autofocusComplete(m_LastSourceAutofocusTemperature, filter(), getAnalyzeData(),
@@ -2727,6 +2743,8 @@ void Focus::settle(const FocusState completionState, const bool autoFocusUsed, c
                                       KSNotification::Focus, KSNotification::Alert);
             Q_EMIT autofocusAborted(filter(), getAnalyzeData(), m_OpsFocusProcess->focusUseWeights->isChecked(), failCode,
                                     failCodeInfo, opticalTrain());
+            // The run is over, after any retries
+            recordFailure(failCode, failCodeInfo);
         }
     }
 
@@ -2784,6 +2802,9 @@ QString Focus::getAnalyzeData()
 void Focus::completeFocusProcedure(FocusState completionState, AutofocusFailReason failCode, QString failCodeInfo,
                                    bool plot)
 {
+    if (completionState != Ekos::FOCUS_COMPLETE)
+        noteFailReason(failCode, failCodeInfo);
+
     // On Advisor complete or Optimised out, Autofocus wasn't run so don't update values / modules as per normal
     if (inAutoFocus && failCode != FOCUS_FAIL_ADVISOR_COMPLETE && failCode != FOCUS_FAIL_OPTIMISED_OUT)
     {
@@ -2897,17 +2918,95 @@ void Focus::completeFocusProcedure(FocusState completionState, AutofocusFailReas
 
 void Focus::resetFocuser()
 {
+    if (!(m_Focuser && m_Focuser->isConnected() && initialFocuserAbsPosition >= 0))
+        return;
+
+    // A move that is still in flight, e.g. when autofocus is aborted while the focuser moves, would be taken for
+    // the arrival of the move back, and an overscan correction would be computed from the wrong position.
+    // So wait until it has arrived, then move back from the position actually reached.
+    if (m_AbsMoveInFlight || currentPositionState == IPS_BUSY)
+    {
+        if (!m_ResetFocuserPending)
+        {
+            m_ResetFocuserPending = true;
+            qCDebug(KSTARS_EKOS_FOCUS) << "Focuser is moving, moving back to" << initialFocuserAbsPosition
+                                       << "once the move has arrived";
+            // Do not wait forever for a focuser that does not report the end of its move
+            QTimer::singleShot(m_OpsFocusMechanics->focusMotionTimeout->value() * 1000, this, [this]()
+            {
+                if (m_ResetFocuserPending)
+                {
+                    qCWarning(KSTARS_EKOS_FOCUS) << "Focuser did not report the end of its move, moving back anyway";
+                    m_ResetFocuserPending = false;
+                    m_AbsMoveInFlight = false;
+                    focuserAdditionalMovement = 0;
+                    moveFocuserToInitialPosition();
+                }
+            });
+        }
+        return;
+    }
+
+    moveFocuserToInitialPosition();
+}
+
+void Focus::moveFocuserToInitialPosition()
+{
     // If we are able to and need to, move the focuser back to the initial position and let the procedure restart from its termination
     if (m_Focuser && m_Focuser->isConnected() && initialFocuserAbsPosition >= 0)
     {
-        // HACK: If the focuser will not move, cheat a little to get the notification - see processNumber
-        if (currentPosition == initialFocuserAbsPosition)
-            currentPosition--;
-
         appendLogText(i18n("Autofocus failed, moving back to initial focus position %1.", initialFocuserAbsPosition));
+
+        if (currentPosition == initialFocuserAbsPosition)
+        {
+            // The focuser is already there, so no move ends to restart or finish the procedure from. Do it as if the
+            // focuser had arrived, once the caller has set up the restart or the abort. A small move to get an
+            // end-of-move notification shifted the focuser away from the initial position at every retry, and on the
+            // last failure it started one more capture that the failed procedure still processed.
+            QTimer::singleShot(0, this, [this]()
+            {
+                if (m_Focuser && !m_AbsMoveInFlight && focuserAdditionalMovement == 0
+                        && currentPosition == initialFocuserAbsPosition)
+                {
+                    resetButtons();
+                    completeFocuserReset();
+                }
+            });
+            return;
+        }
+
         changeFocus(initialFocuserAbsPosition - currentPosition);
         /* Restart will be executed by the end-of-move notification from the device if needed by resetFocus */
     }
+}
+
+bool Focus::completeFocuserReset()
+{
+    if (m_RestartState == RESTART_NOW && status() != Ekos::FOCUS_ABORTED)
+    {
+        m_RestartState = RESTART_NONE;
+        m_AFRerun = true;
+        inAutoFocus = inBuildOffsets = inAFOptimise = inAdjustFocus = inScanStartPos = false;
+        adaptFocus->setInAdaptiveFocus(false);
+        focusAdvisor->setInFocusAdvisor(false);
+        appendLogText(i18n("Restarting autofocus process..."));
+        runAutoFocus(m_AutofocusReason, m_AutofocusReasonInfo);
+        return true;
+    }
+    else if (m_RestartState == RESTART_ABORT)
+    {
+        // We are trying to abort an autofocus run
+        // This event means that the focuser has been reset and arrived at its starting point
+        // so we can finish processing the abort. Set inAutoFocus to avoid repeating
+        // processing already done in completeFocusProcedure
+        completeFocusProcedure(Ekos::FOCUS_ABORTED, Ekos::FOCUS_FAIL_FORCE_ABORT);
+        m_RestartState = RESTART_NONE;
+        inAutoFocus = inBuildOffsets = inAFOptimise = inAdjustFocus = inScanStartPos = false;
+        adaptFocus->setInAdaptiveFocus(false);
+        focusAdvisor->setInFocusAdvisor(false);
+        return true;
+    }
+    return false;
 }
 
 void Focus::updateMeasurements()
@@ -3279,6 +3378,8 @@ void Focus::setHFRComplete()
 
         // If the user does not select for a timeout period, we abort.
         waitStarSelectTimer.start();
+        // the frame is processed, so the user may capture again while selecting
+        resetButtons();
         return;
     }
     else if (m_OpsFocusSettings->focusSubFrame->isChecked() && isStarMeasureStarBased() && starCenter.isNull())
@@ -3309,13 +3410,15 @@ void Focus::setHFRComplete()
             // Do we have a valid star detected?
             const Edge selectedHFRStar = m_ImageData->getSelectedHFRStar();
 
-            if (selectedHFRStar.x == -1)
+            // Without detected stars, FITSData keeps its default selected star at (0, 0) with an invalid HFR,
+            // so the HFR tells whether a star has been selected
+            if (selectedHFRStar.HFR <= 0)
             {
                 appendLogText(i18n("Failed to automatically select a star. Please select a star manually."));
 
                 // Center the tracking box in the frame and display it
-                m_FocusView->setTrackingBox(QRect(w - m_OpsFocusSettings->focusBoxSize->value() / (subBinX * 2),
-                                                  h - m_OpsFocusSettings->focusBoxSize->value() / (subBinY * 2),
+                m_FocusView->setTrackingBox(QRect((w - m_OpsFocusSettings->focusBoxSize->value()) / (subBinX * 2),
+                                                  (h - m_OpsFocusSettings->focusBoxSize->value()) / (subBinY * 2),
                                                   m_OpsFocusSettings->focusBoxSize->value() / subBinX, m_OpsFocusSettings->focusBoxSize->value() / subBinY));
                 m_FocusView->setTrackingBoxEnabled(true);
 
@@ -3324,6 +3427,8 @@ void Focus::setHFRComplete()
 
                 // Start the wait timer so we abort after a timeout if the user does not make a choice
                 waitStarSelectTimer.start();
+                // the frame is processed, so the user may capture again while selecting
+                resetButtons();
 
                 return;
             }
@@ -3424,6 +3529,8 @@ void Focus::setHFRComplete()
 
             // If the user does not select for a timeout period, we abort.
             waitStarSelectTimer.start();
+            // the frame is processed, so the user may capture again while selecting
+            resetButtons();
             return;
         }
     }
@@ -3827,8 +3934,21 @@ void Focus::startAberrationInspector()
     data.starUnits = getStarUnits(m_StarMeasure, m_StarUnits);
     data.cfzSteps = m_cfzSteps;
     data.isPositionBased = isPositionBased();
-    // Current optical train id so the Tilt Correction Advisory persists its settings per train.
-    data.opticalTrainID = OpticalTrainManager::Instance()->id(opticalTrainCombo->currentText());
+    // The Tilt Correction Advisory keeps its plate settings with the Focus settings of the train
+    const int train = OpticalTrainManager::Instance()->id(opticalTrainCombo->currentText());
+    if (train >= 0)
+    {
+        QPointer<Focus> focus(this);
+        data.tiltSettings.load = [focus, train]()
+        {
+            return focus ? focus->tiltSettings(train) : QVariantMap();
+        };
+        data.tiltSettings.save = [focus, train](const QVariantMap & settings)
+        {
+            if (focus)
+                focus->setTiltSettings(train, settings);
+        };
+    }
 
     // Launch the Aberration Inspector.
     appendLogText(i18n("Launching Aberration Inspector run %1...", m_abInsRun));
@@ -3982,6 +4102,10 @@ void Focus::autoFocusLinear()
     {
         if (linearFocuser->solution() != -1)
         {
+            // A run that never reached focus fails, instead of moving to the edge of what it measured
+            if (failIfNoMinimum(m_CurveFit != CurveFitting::FOCUS_QUADRATIC && R2 < m_OpsFocusProcess->focusR2Limit->value()))
+                return;
+
             // If we're running under Focus Advisor analyse results and, if necessary, rerun
             if (m_AutofocusReason == FOCUS_FOCUS_ADVISOR)
             {
@@ -4025,6 +4149,9 @@ void Focus::autoFocusLinear()
         {
             qCDebug(KSTARS_EKOS_FOCUS) << linearFocuser->doneReason();
             AutofocusFailReason failCode = linearFocuser->getFailCode();
+            // No curve fits the points of a run far from focus: say so, rather than that the fit failed
+            if (failCode == Ekos::FOCUS_FAIL_CURVEFIT && failIfNoMinimum(true))
+                return;
             appendLogText(i18n("Linear autofocus algorithm aborted: %1", AutofocusFailReasonStr[failCode]));
             completeFocusProcedure(Ekos::FOCUS_ABORTED, failCode, "", false);
         }
@@ -4685,7 +4812,8 @@ void Focus::updateProperty(INDI::Property prop)
 
             // Some absolute focuser constantly report the position without a state change.
             // Therefore we ignore it if both value and state are the same as last time.
-            // HACK: This would shortcut the autofocus procedure reset, see completeFocusProcedure for the small hack
+            // A focuser that is already at the initial position after a failed autofocus sends no new update:
+            // moveFocuserToInitialPosition() completes that reset without one.
             if (currentPosition == newPosition && currentPositionState == newState)
             {
                 if (logPositionAndState)
@@ -4715,6 +4843,19 @@ void Focus::updateProperty(INDI::Property prop)
         else
             qCDebug(KSTARS_EKOS_FOCUS) << "Can't access FOCUS_ABSOLUTE_POSITION. Current state:"
                                        << pstateStr(currentPositionState) << " New state:" << pstateStr(newState);
+
+        if (newState != IPS_BUSY)
+            m_AbsMoveInFlight = false;
+
+        if (m_ResetFocuserPending && newState != IPS_BUSY)
+        {
+            // The move that was in flight has ended, now move back to the initial position from here.
+            // The overscan of the interrupted move no longer applies.
+            m_ResetFocuserPending = false;
+            focuserAdditionalMovement = 0;
+            moveFocuserToInitialPosition();
+            return;
+        }
 
         if (newState != IPS_OK)
         {
@@ -4761,33 +4902,9 @@ void Focus::updateProperty(INDI::Property prop)
                 }
             }
 
-            if (m_RestartState == RESTART_NOW && status() != Ekos::FOCUS_ABORTED)
-            {
-                if (focuserAdditionalMovement == 0)
-                {
-                    m_RestartState = RESTART_NONE;
-                    m_AFRerun = true;
-                    inAutoFocus = inBuildOffsets = inAFOptimise = inAdjustFocus = inScanStartPos = false;
-                    adaptFocus->setInAdaptiveFocus(false);
-                    focusAdvisor->setInFocusAdvisor(false);
-                    appendLogText(i18n("Restarting autofocus process..."));
-                    runAutoFocus(m_AutofocusReason, m_AutofocusReasonInfo);
-                    return;
-                }
-            }
-            else if (m_RestartState == RESTART_ABORT && focuserAdditionalMovement == 0)
-            {
-                // We are trying to abort an autofocus run
-                // This event means that the focuser has been reset and arrived at its starting point
-                // so we can finish processing the abort. Set inAutoFocus to avoid repeating
-                // processing already done in completeFocusProcedure
-                completeFocusProcedure(Ekos::FOCUS_ABORTED, Ekos::FOCUS_FAIL_FORCE_ABORT);
-                m_RestartState = RESTART_NONE;
-                inAutoFocus = inBuildOffsets = inAFOptimise = inAdjustFocus = inScanStartPos = false;
-                adaptFocus->setInAdaptiveFocus(false);
-                focusAdvisor->setInFocusAdvisor(false);
+            // The move back to the initial position after a failed autofocus has arrived
+            if (focuserAdditionalMovement == 0 && completeFocuserReset())
                 return;
-            }
         }
 
         if (canAbsMove)
@@ -5520,7 +5637,11 @@ void Focus::checkFocus(double requiredHFR)
         }
 
         appendLogText(i18n("Discarding Check Focus request - %1 in progress.", str));
-        completeFocusProcedure(Ekos::FOCUS_ABORTED, Ekos::FOCUS_FAIL_INTERNAL);
+        m_StartRetries = 0;
+        // A running autofocus reports its own result, which answers the request. Aborting it here would also
+        // interrupt a focuser move that is still in flight.
+        if (!inAutoFocus)
+            completeFocusProcedure(Ekos::FOCUS_ABORTED, Ekos::FOCUS_FAIL_INTERNAL);
         return;
     }
 
@@ -6351,6 +6472,36 @@ void Focus::settleSettings()
     // Save to optical train specific settings as well
     OpticalTrainSettings::Instance()->setOpticalTrainID(OpticalTrainManager::Instance()->id(opticalTrainCombo->currentText()));
     OpticalTrainSettings::Instance()->setOneSetting(OpticalTrainSettings::Focus, m_Settings);
+}
+
+QVariant Focus::trainMetadata(int train, const QString &name) const
+{
+    if (train < 0)
+        return QVariant();
+    OpticalTrainSettings::Instance()->setOpticalTrainID(train);
+    const QVariant value = OpticalTrainSettings::Instance()->getMetadata(OpticalTrainSettings::Focus, name);
+    // Back to the current train, which the other modules expect
+    OpticalTrainSettings::Instance()->setOpticalTrainID(OpticalTrainManager::Instance()->id(opticalTrainCombo->currentText()));
+    return value;
+}
+
+void Focus::setTrainMetadata(int train, const QString &name, const QVariant &value)
+{
+    if (train < 0)
+        return;
+    OpticalTrainSettings::Instance()->setOpticalTrainID(train);
+    OpticalTrainSettings::Instance()->setMetadata(OpticalTrainSettings::Focus, name, value);
+    OpticalTrainSettings::Instance()->setOpticalTrainID(OpticalTrainManager::Instance()->id(opticalTrainCombo->currentText()));
+}
+
+QVariantMap Focus::tiltSettings(int train) const
+{
+    return trainMetadata(train, TILT_METADATA).toMap();
+}
+
+void Focus::setTiltSettings(int train, const QVariantMap &settings)
+{
+    setTrainMetadata(train, TILT_METADATA, settings);
 }
 
 void Focus::loadGlobalSettings()

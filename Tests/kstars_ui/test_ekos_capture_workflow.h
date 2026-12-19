@@ -44,6 +44,28 @@
     KTRY_CAPTURE_CLICK(calibrationB); \
     QTRY_VERIFY_WITH_TIMEOUT(completed == true, 5000);  } while (false)
 
+/**
+ * @brief Select the Manual flat duration, so that flats are taken at the exposure of the job
+ * instead of the ADU calibration that new flat jobs use by default.
+ * @param capture capture module
+ */
+#define KTRY_SELECT_FLAT_MANUAL(capture) do { \
+    bool completed = false; \
+    QTimer::singleShot(1000, capture, [&]() { \
+    QDialog *calibrationOptions = nullptr; \
+    if (! QTest::qWaitFor([&](){return ((calibrationOptions = Ekos::Manager::Instance()->findChild<QDialog*>("Calibration")) != nullptr);}, 5000)) { \
+        QFAIL(qPrintable("Calibrations options dialog not found!")); } \
+    KTRY_GADGET(calibrationOptions, QAbstractButton, captureCalibrationDurationManual);  \
+    captureCalibrationDurationManual->setChecked(true); \
+    QVERIFY(captureCalibrationDurationManual->isChecked()); \
+    QDialogButtonBox* buttons = calibrationOptions->findChild<QDialogButtonBox*>("buttonBox"); \
+    QVERIFY(nullptr != buttons); \
+    QTest::mouseClick(buttons->button(QDialogButtonBox::Ok), Qt::LeftButton); \
+    completed = true; \
+    }); \
+    KTRY_CLICK(capture, calibrationB); \
+    QTRY_VERIFY_WITH_TIMEOUT(completed == true, 5000); } while (false)
+
 #define KTRY_SELECT_FLAT_WALL(capture, azimuth, altitude) do { \
     bool completed = false; \
     QTimer::singleShot(1000, capture, [&]() { \
@@ -57,6 +79,36 @@
     KTRY_SET_LINEEDIT(calibrationOptions, altBox, altitude); \
     KTRY_GADGET(calibrationOptions, QAbstractButton, captureCalibrationDurationManual);  \
     captureCalibrationDurationManual->setChecked(true); \
+    QDialogButtonBox* buttons = calibrationOptions->findChild<QDialogButtonBox*>("buttonBox"); \
+    QVERIFY(nullptr != buttons); \
+    QTest::mouseClick(buttons->button(QDialogButtonBox::Ok), Qt::LeftButton); \
+    completed = true; \
+    }); \
+    KTRY_CLICK(Ekos::Manager::Instance()->captureModule(), calibrationB); \
+    QTRY_VERIFY_WITH_TIMEOUT(completed == true, 5000); } while (false)
+
+/** @brief Select ADU as flat duration in the calibration options.
+ * @param capture capture module
+ * @param target target ADU
+ * @param tolerance ADU tolerance
+ * @param wall use the wall at az=90°, alt=0° as flat light source
+ */
+#define KTRY_SELECT_FLAT_ADU(capture, target, tolerance, wall) do { \
+    bool completed = false; \
+    QTimer::singleShot(1000, capture, [&]() { \
+    QDialog *calibrationOptions = nullptr; \
+    if (! QTest::qWaitFor([&](){return ((calibrationOptions = Ekos::Manager::Instance()->findChild<QDialog*>("Calibration")) != nullptr);}, 5000)) { \
+        QFAIL(qPrintable("Calibrations options dialog not found!")); } \
+    KTRY_GADGET(calibrationOptions, QAbstractButton, captureCalibrationWall); \
+    captureCalibrationWall->setChecked(wall); \
+    QVERIFY(captureCalibrationWall->isChecked() == wall); \
+    if (wall) { \
+        KTRY_SET_LINEEDIT(calibrationOptions, azBox, "90"); \
+        KTRY_SET_LINEEDIT(calibrationOptions, altBox, "0"); } \
+    KTRY_GADGET(calibrationOptions, QAbstractButton, captureCalibrationUseADU); \
+    captureCalibrationUseADU->setChecked(true); \
+    KTRY_SET_SPINBOX(calibrationOptions, captureCalibrationADUValue, target); \
+    KTRY_SET_SPINBOX(calibrationOptions, captureCalibrationADUTolerance, tolerance); \
     QDialogButtonBox* buttons = calibrationOptions->findChild<QDialogButtonBox*>("buttonBox"); \
     QVERIFY(nullptr != buttons); \
     QTest::mouseClick(buttons->button(QDialogButtonBox::Ok), Qt::LeftButton); \
@@ -86,7 +138,30 @@ class TestEkosCaptureWorkflow : public QObject
         void init();
         void cleanup();
 
-        bool prepareTestCase();
+        /**
+         * @brief prepareTestCase start the profile and prepare the modules for a test case
+         * @param flatsOnly only prepare what capturing flats needs. Focus, alignment and guiding are
+         * left as they are, so that flat tests also run without astrometry index files.
+         */
+        bool prepareTestCase(bool flatsOnly = false);
+
+        /**
+         * @brief Set one element of a number property of the primary train's camera and wait until
+         *        the driver confirms it.
+         */
+        bool setCameraNumber(const QString &property, const QString &element, double value);
+
+        /**
+         * @brief Open the Dark Library dialog for the primary train, set to capture count 1 s darks at 1x1.
+         * @param darkLibraryDialog set to the dialog
+         */
+        bool openDarkLibrary(int count, QWidget * &darkLibraryDialog);
+
+        /**
+         * @brief Start a Dark Library run of count frames and wait until its master dark is recorded.
+         * @param master set to the file name of the new master dark
+         */
+        bool runDarkLibrary(QWidget *darkLibraryDialog, int count, QString &master);
 
     private:
         // helper class
@@ -165,6 +240,18 @@ class TestEkosCaptureWorkflow : public QObject
          *    Luminance (fail — demonstrates the unrestored-filter bug).
          */
         void testCaptureHFRCheckFilterRestoration();
+
+        /**
+         * @brief Regression test: in-sequence autofocus has to run with the filter of the capture job,
+         *        not with the filter another module (e.g. Align) left in place.
+         *
+         * Steps:
+         * 1. Run autofocus with the Luminance filter, which leaves Luminance in place like an alignment would.
+         * 2. Remove the Luminance lock of the Red filter so that focusing for Red really uses Red.
+         * 3. Add a Red capture sequence and request an in-sequence autofocus.
+         * 4. Start capturing and assert that the autofocus completes with Red in place.
+         */
+        void testCaptureRefocusWithJobFilter();
 
         /** @brief Test if re-focusing is triggered when the temperature changes. */
         void testCaptureRefocusTemperature();
@@ -280,6 +367,34 @@ class TestEkosCaptureWorkflow : public QObject
         void testLightPanelSource_data();
 
         /**
+         * @brief Test that a light panel stays on across consecutive flat jobs, is off for following
+         * light frames and is turned off when the sequence is complete
+         */
+        void testLightPanelConsecutiveFlats();
+
+        /** @brief Test data for {@see testLightPanelConsecutiveFlats()} */
+        void testLightPanelConsecutiveFlats_data();
+
+        /**
+         * @brief Test that a light panel turned on for flats is turned off when capturing is aborted
+         * or stopped, and stays on while capturing is suspended or paused
+         */
+        void testLightPanelStopFlats();
+
+        /** @brief Test data for {@see testLightPanelStopFlats()} */
+        void testLightPanelStopFlats_data();
+
+        /**
+         * @brief Test that flats restarted right after an abort are taken with the light on
+         */
+        void testLightPanelRestartFlatsAfterAbort();
+
+        /**
+         * @brief Test that stopping capture does not touch a light that Capture did not turn on
+         */
+        void testLightPanelManualLightUntouched();
+
+        /**
          * @brief Test capturing flats or darks with a dust cap
          */
         void testDustcapSource();
@@ -294,6 +409,63 @@ class TestEkosCaptureWorkflow : public QObject
 
         /** @brief Test data for {@see testWallSource()} */
         void testWallSource_data();
+
+        /**
+         * @brief A flat preview with ADU as flat duration does not calibrate: it takes a single frame
+         * and leaves the exposure and the light box brightness unchanged, for a manual target and Auto.
+         */
+        void testFlatADUPreview_data();
+        void testFlatADUPreview();
+
+        /**
+         * @brief A flat job that starts high and is too dark at the maximum brightness takes a frame
+         * at the search minimum, and stops instead of lengthening the exposure when the light box
+         * gives no light.
+         */
+        void testFlatADUNoLightStops();
+
+        /**
+         * @brief A flat job with target 0 (Auto) derives its target and tolerance from the
+         * bit depth of the frame and reaches it.
+         */
+        void testFlatADUAutoTarget();
+
+        /**
+         * @brief A brightness calibration frame taken while the light box applied a per-filter preset
+         * is taken again, and the search starts at the preset.
+         */
+        void testFlatADURetakeAfterPresetChange();
+
+        /**
+         * @brief A flat job whose target cannot be reached within the exposure range of the
+         * camera stops instead of repeating the same frame.
+         */
+        void testFlatADUStopsAtExposureLimit();
+
+        /**
+         * @brief A flat job that is too bright at the minimum brightness continues with a shorter
+         * exposure, and restores the starting brightness of the light box when it ends.
+         */
+        void testFlatADUFallbackTooBright();
+
+        /**
+         * @brief Aborting a flat job during the brightness search restores the starting brightness,
+         * unless that is 0, which switches some light boxes off.
+         */
+        void testFlatADUAbortRestoresBrightness_data();
+        void testFlatADUAbortRestoresBrightness();
+
+        /**
+         * @brief A flat job with ADU duration stops before its first frame when the camera does not
+         * transfer FITS or XISF, and says how to go on.
+         */
+        void testFlatADUNativeEncodingStops();
+
+        /**
+         * @brief Wall flats with a light box in the train turn the light box on at the wall, so they
+         * adjust its brightness.
+         */
+        void testFlatADUWallUsesLightBox();
 
         /**
          * @brief Check mount and dome parking before capturing flats.
@@ -323,6 +495,18 @@ class TestEkosCaptureWorkflow : public QObject
          * @brief Test capturing a simple darks library
          */
         void testDarksLibrary();
+
+        /**
+         * @brief A Dark Library run that was stopped must not leave its frames behind: the master dark of the
+         *        next run must have the bias level of a single dark frame.
+         */
+        void testDarksLibraryAfterAbortedRun();
+
+        /**
+         * @brief A defect map generated in the Dark Library from a master dark of a sensor with hot and cold
+         *        pixels (simulated by the CCD simulator) must remove all of them.
+         */
+        void testDarksLibraryDefectMap();
 
         /**
          * @brief testLoadEsqFile Test for correctly loading a capture sequence file. This test case concentrates

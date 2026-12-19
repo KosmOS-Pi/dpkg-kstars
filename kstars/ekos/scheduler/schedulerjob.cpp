@@ -442,7 +442,9 @@ void SchedulerJob::setEstimatedTime(const int64_t &value)
     /* If startup and completion times are fixed, estimated time cannot change - disregard the argument */
     if (START_ASAP != fileStartupCondition && FINISH_AT == completionCondition)
     {
-        estimatedTime = startupTime.secsTo(finishAtTime);
+        // The scheduler's simulation clears the startup time of its job copies, so fall back to the
+        // configured start time. Otherwise the job would be estimated at 0s and marked complete.
+        estimatedTime = (startupTime.isValid() ? startupTime : startAtTime).secsTo(finishAtTime);
     }
     /* If completion time isn't fixed, estimated time adjusts completion time */
     else if (FINISH_AT != completionCondition && FINISH_LOOP != completionCondition)
@@ -1031,8 +1033,16 @@ QDateTime SchedulerJob::getNextPossibleStartTime(const QDateTime &when, int incr
 
     if (!runningJob && START_AT == getFileStartupCondition())
     {
+        constexpr int missedStartSecs = 500;
+        // A job that started on time and was then aborted or stopped by an error did not miss its start.
+        // Whether and when it may restart is decided by the aborted job management settings, and the
+        // constraints below, e.g. its end-at time.
+        auto stoppedAfterStart = [this](const QDateTime & stopTime)
+        {
+            return stopTime.isValid() && stopTime.secsTo(getStartAtTime()) < missedStartSecs;
+        };
         int secondsFromNow = ltWhen.secsTo(getStartAtTime());
-        if (secondsFromNow < -500)
+        if (secondsFromNow < -missedStartSecs && !stoppedAfterStart(lastAbortTime) && !stoppedAfterStart(lastErrorTime))
             // We missed it.
             return QDateTime();
         ltWhen = secondsFromNow > 0 ? getStartAtTime() : ltWhen;

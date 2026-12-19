@@ -539,6 +539,10 @@ void GenericDevice::processNumber(INDI::Property prop)
 void GenericDevice::processText(INDI::Property prop)
 {
     auto tvp = INDI::PropertyText(prop);
+    // Only updates: a driver that has run for hours defines TIME_UTC with the time it was last set
+    if (tvp.isNameMatch("TIME_UTC"))
+        recordReportedTime(tvp);
+
     // If DRIVER_INFO is updated after being defined, make sure to re-generate concrete devices accordingly.
     if (tvp.isNameMatch("DRIVER_INFO"))
     {
@@ -835,6 +839,30 @@ void GenericDevice::createDeviceInit()
     KStars::Instance()->map()->forceUpdateNow();
 }
 
+void GenericDevice::recordReportedTime(const INDI::PropertyText &tvp)
+{
+    auto utc = tvp.findWidgetByName("UTC");
+    if (!utc)
+        return;
+
+    QDateTime reported = QDateTime::fromString(QString(utc->getText()), Qt::ISODate);
+    if (!reported.isValid())
+        return;
+    reported.setTimeZone(QTimeZone::utc());
+
+    m_ReportedUTC = reported;
+    m_ReportedUTCReceived = QDateTime::currentDateTimeUtc();
+}
+
+bool GenericDevice::reportedTime(QDateTime &reported, QDateTime &received) const
+{
+    if (!m_ReportedUTC.isValid())
+        return false;
+    reported = m_ReportedUTC;
+    received = m_ReportedUTCReceived;
+    return true;
+}
+
 /*********************************************************************************/
 /* Update the Driver's Time							 */
 /*********************************************************************************/
@@ -849,7 +877,8 @@ void GenericDevice::updateTime(const QString &iso8601, const QString &utcOffset)
 
     if (iso8601.isEmpty())
     {
-        isoTS = KStars::Instance()->data()->ut().toString(Qt::ISODate).remove('Z');
+        // TIME_UTC carries whole seconds: round rather than truncate, or a driver runs up to a second behind KStars
+        isoTS = KStars::Instance()->data()->ut().addMSecs(500).toString(Qt::ISODate).remove('Z');
         offset = QString().setNum(KStars::Instance()->data()->geo()->TZ(), 'g', 2);
     }
     else
@@ -1110,7 +1139,7 @@ bool GenericDevice::setJSONProperty(const QString &propName, const QJsonArray &p
                         QJsonObject oneElementObject = oneElement.toObject();
                         auto tp = tvp.findWidgetByName(oneElementObject["name"].toString().toLatin1().constData());
                         if (tp)
-                            tp->setText(oneElementObject["text"].toString().toLatin1().constData());
+                            tp->setText(oneElementObject["text"].toString().toUtf8().constData());
                     }
 
                     sendNewProperty(tvp);

@@ -22,6 +22,7 @@
 #include "indi/indistd.h"
 #include "indi/indimount.h"
 #include "ekos/analyze/analyze.h"
+#include "ekos/manager/meridianflipstate.h"
 #include "skymapcomposite.h"
 #include "mosaiccomponent.h"
 #include "mosaictiles.h"
@@ -173,6 +174,7 @@ void SchedulerProcess::findNextJob()
     moduleState()->resetGuidingStageTimer();
     moduleState()->resetFocusFailureCount();
     moduleState()->resetCaptureFailureCount();
+    moduleState()->resetSlewFailureCount();
 
     if (activeJob()->getState() == SCHEDJOB_ERROR || activeJob()->getState() == SCHEDJOB_ABORTED)
     {
@@ -682,8 +684,18 @@ void SchedulerProcess::start()
     SchedulerUtils::clearSequenceQueueCache();
 
     // New scheduler session shouldn't inherit ABORT or ERROR states from the last one.
+    // Exception: when resuming a paused scheduler, keep the state of the active job if it completed
+    // while the scheduler was paused. findNextJob() leaves the end-of-job handling to the resume
+    // (step #8 in checkStatus()). Resetting the job here would run it again with its old stage
+    // instead, waiting for a capture that has already finished.
+    const SchedulerJob *completedWhilePaused = nullptr;
+    if (moduleState()->schedulerState() == SCHEDULER_PAUSED && activeJob() != nullptr &&
+            activeJob()->getState() == SCHEDJOB_COMPLETE)
+        completedWhilePaused = activeJob();
     for (auto j : moduleState()->jobs())
     {
+        if (j == completedWhilePaused)
+            continue;
         j->setState(SCHEDJOB_IDLE);
         Q_EMIT updateJobTable(j);
     }
@@ -699,6 +711,11 @@ void SchedulerProcess::start()
                                        << startupStateString(moduleState()->startupState()) << "to STARTUP_IDLE";
         moduleState()->setStartupState(STARTUP_IDLE);
     }
+
+    m_mountMotionWaitStart = QDateTime();
+    m_lastShutdownQueueError.clear();
+    m_preShutdownQueueFailed = false;
+    m_trackingOffRequestedAt = QDateTime();
 
     moduleState()->init();
     iterate();
@@ -735,6 +752,7 @@ void SchedulerProcess::stop()
     moduleState()->setupNextIteration(RUN_NOTHING);
     moduleState()->cancelGuidingTimer();
     moduleState()->tickleTimer().stop();
+    m_mountMotionWaitStart = QDateTime();
 
     moduleState()->setSchedulerState(SCHEDULER_IDLE);
     moduleState()->setParkWaitState(PARKWAIT_IDLE);
@@ -892,6 +910,14 @@ bool SchedulerProcess::shouldSchedulerSleep(SchedulerJob * job)
              moduleState()->parkWaitState() == PARKWAIT_IDLE &&
              (job->getStepPipeline() & SchedulerJob::USE_TRACK))
     {
+        // Don't park while a meridian flip or slew is pending, check again on the next iteration
+        // (returning true keeps the job from being executed).
+        if (!waitForMountMotion())
+        {
+            moduleState()->setupNextIteration(RUN_SCHEDULER);
+            return true;
+        }
+
         appendLogText(i18n(
                           "Job '%1' scheduled for execution at %2. "
                           "Parking the mount until the job is ready.",
@@ -901,10 +927,22 @@ bool SchedulerProcess::shouldSchedulerSleep(SchedulerJob * job)
         if (Options::schedulerStartupEnabled() && m_queueManager && m_queueExecutor)
         {
             // Only add a new park task if the executor is not already running one
-            if (!m_queueExecutor->isRunning() && m_queueManager->addMountParkTask())
+            if (!m_queueExecutor->isRunning())
             {
-                qCInfo(KSTARS_EKOS_SCHEDULER) << "Park task added, starting queue executor.";
-                m_queueExecutor->start();
+                bool parkStarted = false;
+                if (m_queueManager->addMountParkTask())
+                {
+                    qCInfo(KSTARS_EKOS_SCHEDULER) << "Park task added, starting queue executor.";
+                    parkStarted = m_queueExecutor->start();
+                    // The executor refused the task: remove it, so that it doesn't run later with another queue
+                    if (!parkStarted)
+                        m_queueManager->removeItem(m_queueManager->count() - 1);
+                }
+                if (!parkStarted)
+                {
+                    appendLogText(i18n("Warning: the park task could not be started, parking the mount directly."));
+                    mountInterface()->call(QDBus::AutoDetect, "park");
+                }
             }
             // else: park task already in progress, fall through to sleep below
         }
@@ -971,9 +1009,14 @@ void SchedulerProcess::startSlew()
             if (m_queueManager->addMountUnparkTask())
             {
                 appendLogText(i18n("Mount is parked, adding unpark task before slewing."));
-                m_queueExecutor->start();  // actually run the unpark task
+                if (m_queueExecutor->start())  // actually run the unpark task
+                    return;
+                // The executor refused the task: remove it, so that it doesn't run later with another queue
+                m_queueManager->removeItem(m_queueManager->count() - 1);
             }
-            return;
+            // Without the unpark task the job would wait here forever: unpark directly and slew
+            appendLogText(i18n("Warning: the unpark task could not be started, unparking the mount directly."));
+            mountInterface()->call(QDBus::AutoDetect, "unpark");
         }
         else
         {
@@ -992,6 +1035,10 @@ void SchedulerProcess::startSlew()
     QList<QVariant> telescopeSlew;
     telescopeSlew.append(target.ra().Hours());
     telescopeSlew.append(target.dec().Degrees());
+
+    // Remembered for a slew that ends without tracking, see switchTrackingOnAtTarget()
+    m_slewTarget = SkyPoint(target.ra().Hours(), target.dec().Degrees());
+    m_slewTrackingRequested = false;
 
     QDBusReply<bool> const slewModeReply = mountInterface()->callWithArgumentList(QDBus::AutoDetect, "slew",
                                            telescopeSlew);
@@ -1407,15 +1454,21 @@ void SchedulerProcess::startCapture(bool restart)
 {
     Q_ASSERT_X(nullptr != activeJob(), __FUNCTION__, "Job starting capturing must be valid");
 
+    // A capture that was interrupted, e.g. by a guiding failure, resumes its sequence once guiding runs again.
+    // Loading the sequence again would start it over from the first row.
+    restart = restart || moduleState()->captureRestartPending();
+
     // ensure that guiding is running before we start capturing
     if (activeJob()->getStepPipeline() & SchedulerJob::USE_GUIDE && getGuidingStatus() != GUIDE_GUIDING)
     {
-        // guiding should run, but it doesn't. So start guiding first
+        // guiding should run, but it doesn't. So start guiding first, and capture after it
+        moduleState()->setCaptureRestartPending(restart);
         moduleState()->updateJobStage(SCHEDSTAGE_GUIDING);
         startGuiding();
         return;
     }
 
+    moduleState()->setCaptureRestartPending(false);
     startSingleCapture(activeJob(), restart);
     for (auto follower : activeJob()->followerJobs())
     {
@@ -1738,28 +1791,37 @@ bool SchedulerProcess::checkINDIState()
             moduleState()->setIndiState(INDI_READY);
             moduleState()->resetIndiConnectFailureCount();
 
-            // If we were waiting for INDI during startup, transition to post-devices phase
-            if (moduleState()->startupState() == STARTUP_PRE_DEVICES)
-            {
-                appendLogText(i18n("INDI devices ready. Proceeding to post-startup phase..."));
-                moduleState()->setStartupState(STARTUP_POST_DEVICES);
-                // Return false so the scheduler re-enters checkStartupState() on the next tick
-                // and properly executes the STARTUP_POST_DEVICES phase (post-startup queue)
-                // before proceeding to executeJob(). Without this, the race between
-                // checkINDIState() setting STARTUP_POST_DEVICES and checkStartupState() seeing it
-                // causes the post-startup queue (e.g. unpark mount) to be skipped when Ekos/INDI
-                // is already running from the previous night.
-                return false;
-            }
-
-            return true;
+            return proceedToPostStartup();
         }
 
         case INDI_READY:
-            return true;
+            // The startup state can be reset to STARTUP_IDLE while INDI stays connected, e.g. when
+            // resuming a paused scheduler. The property check above is not run again in that case,
+            // so the startup has to move on from here, or it never reaches STARTUP_COMPLETE and the
+            // scheduler neither parks the mount nor shuts down when it has to wait for the next job.
+            return proceedToPostStartup();
     }
 
     return false;
+}
+
+bool SchedulerProcess::proceedToPostStartup()
+{
+    // If we were waiting for INDI during startup, transition to post-devices phase
+    if (moduleState()->startupState() == STARTUP_PRE_DEVICES)
+    {
+        appendLogText(i18n("INDI devices ready. Proceeding to post-startup phase..."));
+        moduleState()->setStartupState(STARTUP_POST_DEVICES);
+        // Return false so the scheduler re-enters checkStartupState() on the next tick
+        // and properly executes the STARTUP_POST_DEVICES phase (post-startup queue)
+        // before proceeding to executeJob(). Without this, the race between
+        // checkINDIState() setting STARTUP_POST_DEVICES and checkStartupState() seeing it
+        // causes the post-startup queue (e.g. unpark mount) to be skipped when Ekos/INDI
+        // is already running from the previous night.
+        return false;
+    }
+
+    return true;
 }
 
 bool SchedulerProcess::completeShutdown()
@@ -1775,6 +1837,13 @@ bool SchedulerProcess::completeShutdown()
     // If INDI is not done disconnecting, try again later
     if (moduleState()->indiState() == INDI_DISCONNECTING
             && checkINDIState() == false)
+        return false;
+
+    // Safety net: if the pre-shutdown tasks failed and left the mount unparked, switch tracking off before INDI is
+    // disconnected or the shutdown ends. Some drivers keep tracking after a disconnect.
+    const bool disconnectFollows = moduleState()->weatherGracePeriodActive() == false &&
+                                   moduleState()->indiState() != INDI_IDLE && Options::stopEkosAfterShutdown();
+    if (switchTrackingOffIfUnparked(disconnectFollows) == false)
         return false;
 
     // If we are in weather grace period, never shutdown completely
@@ -1844,10 +1913,14 @@ bool SchedulerProcess::completeShutdown()
         }
     }
 
-    if (moduleState()->shutdownState() == SHUTDOWN_COMPLETE)
-        appendLogText(i18n("Shutdown complete."));
-    else
-        appendLogText(i18n("Shutdown procedure failed, aborting..."));
+    // A failed shutdown task (e.g. the park) is reported even though the remaining steps completed
+    if (reportShutdownQueueFailure() == false)
+    {
+        if (moduleState()->shutdownState() == SHUTDOWN_COMPLETE)
+            appendLogText(i18n("Shutdown complete."));
+        else
+            appendLogText(i18n("Shutdown procedure failed, aborting..."));
+    }
 
     // If we're in weather shutdown monitoring mode, keep scheduler running
     if (moduleState()->weatherShutdownMonitoring())
@@ -1869,6 +1942,90 @@ bool SchedulerProcess::completeShutdown()
     stop();
 
     return true;
+}
+
+bool SchedulerProcess::reportShutdownQueueFailure()
+{
+    if (m_lastShutdownQueueError.isEmpty())
+        return false;
+
+    const QString message = i18n("Shutdown procedure failed: %1", m_lastShutdownQueueError);
+    appendLogText(message);
+    KSNotification::event(QLatin1String("ObservatoryShutdownFailed"), message, KSNotification::Scheduler,
+                          KSNotification::Alert);
+    // Report it once
+    m_lastShutdownQueueError.clear();
+    return true;
+}
+
+bool SchedulerProcess::switchTrackingOffIfUnparked(bool disconnectFollows)
+{
+    // Nothing failed, or the safety net already ran in this shutdown
+    if (m_preShutdownQueueFailed == false)
+        return true;
+
+    // Every "go on" ends the safety net for this shutdown
+    auto done = [this]()
+    {
+        m_preShutdownQueueFailed = false;
+        m_trackingOffRequestedAt = QDateTime();
+        return true;
+    };
+
+    // The status the mount module reports, MOUNT_ERROR if it can't be read
+    auto mountStatus = [this]() -> ISD::Mount::Status
+    {
+        if (mountInterface().isNull())
+            return ISD::Mount::MOUNT_ERROR;
+        const QVariant status = mountInterface()->property("status");
+        return status.isValid() ? static_cast<ISD::Mount::Status>(status.toInt()) : ISD::Mount::MOUNT_ERROR;
+    };
+
+    // Tracking off was sent: wait until the mount no longer reports tracking
+    if (m_trackingOffRequestedAt.isValid())
+    {
+        const qint64 waitedS = m_trackingOffRequestedAt.secsTo(SchedulerModuleState::getLocalTime());
+        const ISD::Mount::Status status = mountStatus();
+        if (status != ISD::Mount::MOUNT_TRACKING)
+        {
+            qCInfo(KSTARS_EKOS_SCHEDULER) << "Mount status" << static_cast<int>(status) << waitedS << "s after switching tracking off.";
+            appendLogText(i18n("The mount no longer reports tracking."));
+            return done();
+        }
+        if (waitedS < TRACKING_OFF_TIMEOUT_S)
+            return false;
+
+        appendLogText(i18np("Warning: the mount still reports tracking after %1 second, it may keep tracking after the shutdown.",
+                            "Warning: the mount still reports tracking after %1 seconds, it may keep tracking after the shutdown.",
+                            TRACKING_OFF_TIMEOUT_S));
+        return done();
+    }
+
+    if (mountInterface().isNull())
+        return done();
+
+    // Not through isMountParked(): it handles a D-Bus error as a connection loss and disconnects INDI
+    const QVariant canPark = mountInterface()->property("canPark");
+    const QVariant parkStatus = mountInterface()->property("parkStatus");
+    const bool parked = canPark.toBool() && parkStatus.isValid() && parkStatus.toInt() == ISD::PARK_PARKED;
+    if (parked || mountStatus() != ISD::Mount::MOUNT_TRACKING)
+        return done();
+
+    if (disconnectFollows)
+        appendLogText(i18n("Warning: the mount is not parked, switching tracking off before disconnecting."));
+    else
+        appendLogText(i18n("Warning: the mount is not parked, switching tracking off."));
+
+    // Only TELESCOPE_TRACK_STATE: no abort, slew or park. False if there is no mount or no tracking control.
+    QDBusReply<bool> const reply = mountInterface()->call(QDBus::AutoDetect, "setTracking", false);
+    if (reply.isValid() == false || reply.value() == false)
+    {
+        appendLogText(i18n("Warning: tracking can't be switched off, the mount may keep tracking after the shutdown."));
+        return done();
+    }
+
+    m_trackingOffRequestedAt = SchedulerModuleState::getLocalTime();
+    return false;
 }
 
 void SchedulerProcess::disconnectINDI()
@@ -2075,6 +2232,38 @@ bool SchedulerProcess::checkShutdownState()
     {
         case SHUTDOWN_IDLE:
         {
+            // Don't start the shutdown while a meridian flip or slew is pending: the pre-shutdown tasks would
+            // try to park the mount, and the driver refuses a park while slewing. Check again every iteration.
+            if (observatoryStarted)
+            {
+                const bool waited = m_mountMotionWaitStart.isValid();
+                if (!waitForMountMotion())
+                {
+                    moduleState()->setupNextIteration(RUN_SHUTDOWN);
+                    return false;
+                }
+                // The wait replaced the iteration the caller had set up. Restore it: a preemptive or weather
+                // shutdown sleeps until its wakeup time, the shutdown at the end of the schedule continues with
+                // the scheduler iteration.
+                if (waited)
+                {
+                    if (moduleState()->preemptiveShutdown())
+                    {
+                        const QDateTime now = SchedulerModuleState::getLocalTime();
+                        const qint64 secs = std::max<qint64>(0, now.secsTo(moduleState()->preemptiveShutdownWakeupTime()));
+                        const double scale = KStarsData::Instance()->clock()->scale();
+                        moduleState()->setupNextIteration(RUN_WAKEUP, std::lround(((secs + 1) * 1000) / scale));
+                    }
+                    else
+                        moduleState()->setupNextIteration(RUN_SCHEDULER);
+                }
+            }
+
+            // A new shutdown starts, forget a failure of an earlier one
+            m_lastShutdownQueueError.clear();
+            m_preShutdownQueueFailed = false;
+            m_trackingOffRequestedAt = QDateTime();
+
             KSNotification::event(QLatin1String("ObservatoryShutdown"), i18n("Observatory is in the shutdown process"),
                                   KSNotification::Scheduler);
 
@@ -2163,11 +2352,106 @@ bool SchedulerProcess::checkShutdownState()
             return true;
 
         case SHUTDOWN_ERROR:
+            // The shutdown ends here and INDI stays connected: the tracking safety net first (see completeShutdown())
+            if (switchTrackingOffIfUnparked(false) == false)
+            {
+                moduleState()->setupNextIteration(RUN_SHUTDOWN);
+                return false;
+            }
+            reportShutdownQueueFailure();
             stop();
             return true;
     }
 
     return false;
+}
+
+bool SchedulerProcess::mountMotionPending(QString &reason)
+{
+    if (mountInterface().isNull())
+        return false;
+
+    // An invalid value (e.g. a mount module without this property) leaves only the slew check
+    const QVariant flipStatus = mountInterface()->property("meridianFlipStatus");
+    if (flipStatus.isValid())
+    {
+        switch (static_cast<MeridianFlipState::MeridianFlipMountState>(flipStatus.toInt()))
+        {
+            case MeridianFlipState::MOUNT_FLIP_PLANNED:
+            case MeridianFlipState::MOUNT_FLIP_WAITING:
+            case MeridianFlipState::MOUNT_FLIP_ACCEPTED:
+            case MeridianFlipState::MOUNT_FLIP_RUNNING:
+                reason = i18n("Waiting for the meridian flip to finish before parking the mount...");
+                return true;
+            default:
+                break;
+        }
+    }
+
+    const QVariant status = mountInterface()->property("status");
+    if (status.isValid())
+    {
+        switch (static_cast<ISD::Mount::Status>(status.toInt()))
+        {
+            case ISD::Mount::MOUNT_SLEWING:
+            case ISD::Mount::MOUNT_MOVING:
+                reason = i18n("Waiting for the mount to stop slewing before parking...");
+                return true;
+            default:
+                break;
+        }
+    }
+
+    return false;
+}
+
+bool SchedulerProcess::waitForMountMotion()
+{
+    QString reason;
+    if (mountMotionPending(reason) == false)
+    {
+        if (m_mountMotionWaitStart.isValid())
+            qCInfo(KSTARS_EKOS_SCHEDULER) << "Mount motion finished after"
+                                          << m_mountMotionWaitStart.secsTo(SchedulerModuleState::getLocalTime()) << "s.";
+        m_mountMotionWaitStart = QDateTime();
+        return true;
+    }
+
+    const QDateTime now = SchedulerModuleState::getLocalTime();
+    const int timeout = mountMotionWaitTimeout();
+    if (m_mountMotionWaitStart.isValid() == false)
+    {
+        m_mountMotionWaitStart = now;
+        appendLogText(reason);
+        // The shorter limit of a weather shutdown, which also delays closing the dome
+        if (timeout != MOUNT_MOTION_WAIT_TIMEOUT_S)
+            appendLogText(i18np("Safety alert: waiting at most %1 minute for the mount, then continuing the shutdown.",
+                                "Safety alert: waiting at most %1 minutes for the mount, then continuing the shutdown.",
+                                timeout / 60));
+        return false;
+    }
+
+    if (m_mountMotionWaitStart.secsTo(now) >= timeout)
+    {
+        appendLogText(i18np("Warning: the mount is still busy after %1 minute, continuing.",
+                            "Warning: the mount is still busy after %1 minutes, continuing.",
+                            timeout / 60));
+        // Both callers go on with the shutdown or park in this call, so a later one waits again
+        m_mountMotionWaitStart = QDateTime();
+        return true;
+    }
+
+    return false;
+}
+
+int SchedulerProcess::mountMotionWaitTimeout() const
+{
+    // A weather alert started the soft shutdown (grace period), or its grace period expired and the full shutdown
+    // follows (monitoring). Waiting the full time there would also delay closing the dome.
+    if (moduleState()->weatherGracePeriodActive() || moduleState()->weatherShutdownMonitoring())
+        return WEATHER_MOUNT_MOTION_WAIT_TIMEOUT_S;
+
+    return MOUNT_MOTION_WAIT_TIMEOUT_S;
 }
 
 bool SchedulerProcess::checkParkWaitState()
@@ -2961,6 +3245,15 @@ bool SchedulerProcess::executeJob(SchedulerJob * job)
 
     // From this point job can be executed now
 
+    // A wait for mount motion that was left (e.g. the weather improved during a shutdown wait) is over,
+    // so that the next shutdown or park gets its full wait time
+    m_mountMotionWaitStart = QDateTime();
+
+    // Each job run gets the full guiding stage time. A stop or pause during the guiding stage doesn't go
+    // through findNextJob(), so the timer of the interrupted run would otherwise still be running and the
+    // next run would abort its guiding at once.
+    moduleState()->resetGuidingStageTimer();
+
     if (job->getCompletionCondition() == FINISH_SEQUENCE && Options::rememberJobProgress())
         captureInterface()->setProperty("targetName", job->getName());
 
@@ -3212,18 +3505,10 @@ void SchedulerProcess::checkAlignment(const QVariantMap &metadata, const QString
         if (solverTimeout >= minSolverSeconds)
         {
             auto profiles = getDefaultAlignOptionsProfiles();
-
-            SSolver::Parameters parameters;
-            // Get solver parameters
-            // In case of exception, use first profile
-            try
-            {
-                parameters = profiles.at(Options::solveOptionsProfile());
-            }
-            catch (std::out_of_range const &)
-            {
-                parameters = profiles[0];
-            }
+            // The selected profile may be one of the user's own profiles, which are not among the defaults
+            const uint index = Options::solveOptionsProfile();
+            SSolver::Parameters parameters = index < static_cast<uint>(profiles.size()) ? profiles.at(index) :
+                                             profiles.first();
 
             // Double search radius
             parameters.search_radius = parameters.search_radius * 2;
@@ -3420,7 +3705,15 @@ void SchedulerProcess::queueExecutionCompleted()
 
 void SchedulerProcess::queueItemFailed(QueueItem *item, const QString &error)
 {
-    Q_UNUSED(item);
+    // Remember the first failed shutdown task, the end of the shutdown reports it
+    auto latchShutdownQueueError = [this, item, &error]()
+    {
+        if (m_lastShutdownQueueError.isEmpty() == false)
+            return;
+        const QString taskName = item ? item->name() : QString();
+        m_lastShutdownQueueError = taskName.isEmpty() ? error
+                                   : i18nc("name of the failed task, then its error message", "%1: %2", taskName, error);
+    };
 
     if (moduleState()->startupState() == STARTUP_PRE_DEVICES_RUNNING
             || moduleState()->startupState() == STARTUP_POST_DEVICES_RUNNING)
@@ -3435,6 +3728,8 @@ void SchedulerProcess::queueItemFailed(QueueItem *item, const QString &error)
     if (moduleState()->shutdownState() == SHUTDOWN_PRE_QUEUE_RUNNING)
     {
         appendLogText(i18n("Pre-shutdown queue failed: %1", error));
+        latchShutdownQueueError();
+        m_preShutdownQueueFailed = true;
         moduleState()->setShutdownState(SHUTDOWN_ERROR);
         return;
     }
@@ -3442,6 +3737,7 @@ void SchedulerProcess::queueItemFailed(QueueItem *item, const QString &error)
     if (moduleState()->shutdownState() == SHUTDOWN_POST_QUEUE_RUNNING)
     {
         appendLogText(i18n("Post-shutdown queue failed: %1", error));
+        latchShutdownQueueError();
         moduleState()->setShutdownState(SHUTDOWN_ERROR);
         return;
     }
@@ -3799,6 +4095,16 @@ void SchedulerProcess::setGuideStatus(GuideState status)
 
 void SchedulerProcess::setCaptureStatus(CaptureState status, const QString &trainname)
 {
+    // Capture may report IMAGE_RECEIVED, IDLE and COMPLETE in a burst, and the later ones can be
+    // dispatched by the processEvents() call in updateCompletedJobsCount() while it counts the frames
+    // for IMAGE_RECEIVED. Handling COMPLETE then would restart a repeating job with the last frame
+    // not yet counted, capturing one extra frame. Replay these updates once counting is done.
+    if (m_updatingJobCount)
+    {
+        m_pendingCaptureStatus.append({status, trainname});
+        return;
+    }
+
     if (activeJob() == nullptr || !m_activeJobs.contains(trainname))
         return;
 
@@ -3855,6 +4161,8 @@ void SchedulerProcess::setCaptureStatus(CaptureState status, const QString &trai
                             appendLogText(i18n("[%2] Job '%1' is capturing, is restarting its guiding procedure (attempt #%3 of %4).",
                                                activeJob()->getName(), trainname,
                                                moduleState()->captureFailureCount(), moduleState()->maxFailureAttempts()));
+                            // Resume the interrupted sequence once guiding runs again
+                            moduleState()->setCaptureRestartPending(true);
                             startGuiding(true);
                             return;
                         }
@@ -4025,6 +4333,7 @@ void SchedulerProcess::setMountStatus(ISD::Mount::Status status)
             if (status == ISD::Mount::MOUNT_TRACKING)
             {
                 appendLogText(i18n("Job '%1' slew is complete.", activeJob()->getName()));
+                moduleState()->resetSlewFailureCount();
                 moduleState()->updateJobStage(SCHEDSTAGE_SLEW_COMPLETE);
                 /* getNextAction is deferred to checkJobStage for dome support */
             }
@@ -4036,6 +4345,17 @@ void SchedulerProcess::setMountStatus(ISD::Mount::Status status)
             }
             else if (status == ISD::Mount::MOUNT_IDLE)
             {
+                if (switchTrackingOnAtTarget())
+                    break;
+                // A mount that keeps refusing the goto (e.g. stuck at a limit) would be restarted forever
+                if (!moduleState()->increaseSlewFailureCount())
+                {
+                    appendLogText(i18n("Warning: job '%1' is still not slewing after several restarts, marking terminated due to errors.",
+                                       activeJob()->getName()));
+                    activeJob()->setState(SCHEDJOB_ERROR);
+                    findNextJob();
+                    break;
+                }
                 appendLogText(i18n("Warning: job '%1' found not slewing, restarting.", activeJob()->getName()));
                 moduleState()->updateJobStage(SCHEDSTAGE_IDLE);
                 getNextAction();
@@ -4266,6 +4586,45 @@ SkyPoint SchedulerProcess::mountCoords()
     return SkyPoint(coords[0], coords[1]);
 }
 
+bool SchedulerProcess::switchTrackingOnAtTarget()
+{
+    // Some mounts (e.g. OnStep once tracking has been switched off) end a goto at the target without tracking.
+    // The slewing stage waits for tracking and restarts the slew when the mount is idle, so such a slew was
+    // restarted forever. If the mount stopped at the target, switch tracking on once and wait for it instead.
+    // Tracking is not switched on before the slew: a mount tracking at its home position (pier side unknown)
+    // makes the meridian flip check plan a flip there.
+    constexpr int trackingWaitSecs = 10;
+    constexpr double targetToleranceDeg = 1.0;
+
+    if (activeJob() == nullptr)
+        return false;
+
+    if (m_slewTrackingRequested)
+    {
+        if (m_slewTrackingRequestTime.secsTo(SchedulerModuleState::getLocalTime()) < trackingWaitSecs)
+            return true;
+        appendLogText(i18n("Warning: job '%1': the mount didn't start tracking.", activeJob()->getName()));
+        m_slewTrackingRequested = false;
+        return false;
+    }
+
+    const SkyPoint position = mountCoords();
+    if (position.ra().Degrees() == 0 && position.dec().Degrees() == 0)
+        return false;
+    if (position.angularDistanceTo(&m_slewTarget).Degrees() > targetToleranceDeg)
+        return false;
+
+    QDBusReply<bool> const trackingReply = mountInterface()->call(QDBus::AutoDetect, "setTracking", true);
+    if (!trackingReply.isValid() || !trackingReply.value())
+        return false;
+
+    m_slewTrackingRequested = true;
+    m_slewTrackingRequestTime = SchedulerModuleState::getLocalTime();
+    appendLogText(i18n("Job '%1': the mount reached the target without tracking, switching tracking on.",
+                       activeJob()->getName()));
+    return true;
+}
+
 bool SchedulerProcess::isMountParked()
 {
     if (mountInterface().isNull())
@@ -4300,15 +4659,15 @@ bool SchedulerProcess::isMountParked()
         // Deduce state of mount - see getParkingStatus in mount.cpp
         switch (static_cast<ISD::ParkStatus>(parkingStatus.toInt()))
         {
-                //            case Mount::PARKING_OK:     // INDI switch ok, and parked
-                //            case Mount::PARKING_IDLE:   // INDI switch idle, and parked
+            //            case Mount::PARKING_OK:     // INDI switch ok, and parked
+            //            case Mount::PARKING_IDLE:   // INDI switch idle, and parked
             case ISD::PARK_PARKED:
                 return true;
 
-                //            case Mount::UNPARKING_OK:   // INDI switch idle or ok, and unparked
-                //            case Mount::PARKING_ERROR:  // INDI switch error
-                //            case Mount::PARKING_BUSY:   // INDI switch busy
-                //            case Mount::UNPARKING_BUSY: // INDI switch busy
+            //            case Mount::UNPARKING_OK:   // INDI switch idle or ok, and unparked
+            //            case Mount::PARKING_ERROR:  // INDI switch error
+            //            case Mount::PARKING_BUSY:   // INDI switch busy
+            //            case Mount::UNPARKING_BUSY: // INDI switch busy
             default:
                 return false;
         }
@@ -4576,44 +4935,12 @@ void SchedulerProcess::registerNewDevice(const QString &name, int interface)
 
 bool SchedulerProcess::createJobSequence(XMLEle * root, const QString &prefix, const QString &outputDir)
 {
-    XMLEle *ep    = nullptr;
-    XMLEle *subEP = nullptr;
-
-    for (ep = nextXMLEle(root, 1); ep != nullptr; ep = nextXMLEle(root, 0))
+    if (SchedulerUtils::writeJobSequence(root, prefix, outputDir).isEmpty())
     {
-        if (!strcmp(tagXMLEle(ep), "Job"))
-        {
-            for (subEP = nextXMLEle(ep, 1); subEP != nullptr; subEP = nextXMLEle(ep, 0))
-            {
-                if (!strcmp(tagXMLEle(subEP), "TargetName"))
-                {
-                    // Set the target name in sequence file, though scheduler will overwrite this later
-                    editXMLEle(subEP, prefix.toLatin1().constData());
-                }
-                else if (!strcmp(tagXMLEle(subEP), "FITSDirectory"))
-                {
-                    editXMLEle(subEP, outputDir.toLatin1().constData());
-                }
-            }
-        }
-    }
-
-    QDir().mkpath(outputDir);
-
-    QString filename = QString("%1/%2.esq").arg(outputDir, prefix);
-    FILE *outputFile = fopen(filename.toLatin1().constData(), "w");
-
-    if (outputFile == nullptr)
-    {
-        QString message = i18n("Unable to write to file %1", filename);
+        QString message = i18n("Unable to write to file %1", QString("%1/%2.esq").arg(outputDir, prefix));
         KSNotification::sorry(message, i18n("Could Not Open File"));
         return false;
     }
-
-    fprintf(outputFile, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-    prXMLEle(outputFile, root, 0);
-
-    fclose(outputFile);
 
     return true;
 }
@@ -4677,7 +5004,20 @@ void SchedulerProcess::updateCompletedJobsCount(bool forced)
     if (m_updatingJobCount)
         return;
     m_updatingJobCount = true;
-    const auto countGuard = qScopeGuard([this] { m_updatingJobCount = false; });
+    const auto countGuard = qScopeGuard([this]
+    {
+        m_updatingJobCount = false;
+        if (!m_pendingCaptureStatus.isEmpty())
+        {
+            QTimer::singleShot(0, this, [this]()
+            {
+                const auto pending = m_pendingCaptureStatus;
+                m_pendingCaptureStatus.clear();
+                for (const auto &update : pending)
+                    setCaptureStatus(update.first, update.second);
+            });
+        }
+    });
 
     /* Use a temporary map in order to limit the number of file searches */
     CapturedFramesMap newFramesCount;

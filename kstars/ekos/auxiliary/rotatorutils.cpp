@@ -18,6 +18,9 @@
 #include "Options.h"
 
 #include "opticaltrainmanager.h"
+#include "fieldderotation.h"
+#include "kstarsdata.h"
+#include "ekos_debug.h"
 
 #include <indicom.h>
 #include <basedevice.h>
@@ -47,23 +50,49 @@ RotatorUtils::~RotatorUtils() {}
 void RotatorUtils::initRotatorUtils(const QString &train)
 {
     m_Offset = Options::pAOffset();
-    m_Mount = Ekos::OpticalTrainManager::Instance()->getMount(train);
-
-    disconnect(m_PierSideConnection);
-    if (m_Mount)
-    {
-        m_PierSideConnection = connect(m_Mount, &ISD::Mount::pierSideChanged, this, [this] (ISD::Mount::PierSide Side)
-        {
-            m_flippedMount = (Side != m_CalPierside);
-            Q_EMIT changedPierside(Side);
-        });
-    }
+    setMount(Ekos::OpticalTrainManager::Instance()->getMount(train));
 
     // Load the learned software-only direction parity, if one was ever confirmed
     // (see commitParity()) or set manually via the "Rotator direction reversed"
     // checkbox in Align settings. This is a hardware fact about the rotator, so it
     // should not need to be rediscovered every session.
     m_PersistedParityReversed = m_ParityReversed = Options::rotatorParityReversed();
+}
+
+void RotatorUtils::setMount(ISD::Mount *mount)
+{
+    m_Mount = mount;
+
+    disconnect(m_PierSideConnection);
+    if (m_Mount)
+    {
+        m_PierSideConnection = connect(m_Mount, &ISD::Mount::pierSideChanged, this, &RotatorUtils::updatePierSide);
+    }
+
+    disconnect(m_MountTypeConnection);
+    disconnect(m_CoordsConnection);
+    m_ParallacticAngle = std::numeric_limits<double>::quiet_NaN();
+    m_HasFrameOffset = false;
+    m_AltAz = m_Mount && m_Mount->isAltAz();
+    if (m_AltAz)
+        m_flippedMount = false;
+    Q_EMIT altAzChanged(m_AltAz);
+    if (m_Mount)
+    {
+        m_MountTypeConnection = connect(m_Mount, &ISD::Mount::mountTypeChanged, this, [this](ISD::Mount::MountType type)
+        {
+            setAltAz(type == ISD::Mount::MOUNT_TYPE_ALTAZ);
+        });
+        m_CoordsConnection = connect(m_Mount, &ISD::Mount::newCoords, this, [this](const SkyPoint & position,
+                                     ISD::Mount::PierSide, const dms & ha)
+        {
+            if (!m_AltAz)
+                return;
+            updateParallacticAngle(Ekos::FieldDerotation::parallacticAngle(ha.Degrees(), position.dec().Degrees(),
+                                   KStarsData::Instance()->geo()->lat()->Degrees()));
+            Q_EMIT fieldRotationChanged(position, m_Mount->isTracking());
+        });
+    }
 }
 
 double RotatorUtils::calcRotatorAngle(double PositionAngle)
@@ -169,6 +198,49 @@ void RotatorUtils::updateOffset(double Angle)
 {
     m_Offset = Angle;
     Options::setPAOffset(Angle);
+    // A new calibration (e.g. from a plate solve) is valid for the current parallactic angle
+    if (m_AltAz && !std::isnan(m_ParallacticAngle))
+    {
+        m_FrameOffset = KSUtils::rangePA(Angle - m_ParallacticAngle);
+        m_HasFrameOffset = true;
+    }
+}
+
+void RotatorUtils::setAltAz(bool altAz)
+{
+    if (altAz == m_AltAz)
+        return;
+    m_AltAz = altAz;
+    if (m_AltAz)
+        m_flippedMount = false;
+    m_ParallacticAngle = std::numeric_limits<double>::quiet_NaN();
+    m_HasFrameOffset = false;
+    qCInfo(KSTARS_EKOS) << "Rotator: mount is" << (altAz ? "Alt-Az, following field rotation." : "equatorial.");
+    Q_EMIT altAzChanged(m_AltAz);
+}
+
+void RotatorUtils::updateParallacticAngle(double ParallacticAngle)
+{
+    m_ParallacticAngle = ParallacticAngle;
+    if (!m_AltAz)
+        return;
+
+    if (!m_HasFrameOffset)
+    {
+        m_FrameOffset = KSUtils::rangePA(m_Offset - ParallacticAngle);
+        m_HasFrameOffset = true;
+        return;
+    }
+
+    m_Offset = KSUtils::rangePA(m_FrameOffset + ParallacticAngle);
+    Options::setPAOffset(m_Offset);
+}
+
+void RotatorUtils::updatePierSide(ISD::Mount::PierSide Side)
+{
+    // An Alt-Az mount does not flip, whatever pier side its driver reports
+    m_flippedMount = !m_AltAz && (Side != m_CalPierside);
+    Q_EMIT changedPierside(Side);
 }
 
 ISD::Mount::PierSide RotatorUtils::getMountPierside()
@@ -184,10 +256,27 @@ void RotatorUtils::setImagePierside(ISD::Mount::PierSide ImgPierside)
 bool RotatorUtils::checkImageFlip()
 {
     bool flipped = false;
+    // Images of an Alt-Az mount are never taken on the other side of a meridian flip
+    if (m_AltAz)
+        return flipped;
 
-    if (m_ImgPierside != ISD::Mount::PIER_UNKNOWN)
-        if (!m_flippedMount != (m_ImgPierside == m_CalPierside)) // XOR
-            flipped = true;
+    if (m_ImgPierside == ISD::Mount::PIER_UNKNOWN)
+        return flipped;
+
+    // Compare with the side the mount reports now. m_flippedMount only follows pierSideChanged(),
+    // which the mount emits before it is connected here when it reports its side at startup. It
+    // then claims the other side, an image from the current side counts as flipped, and the
+    // "preserve rotator angle" policy turns the camera by 180° instead of keeping it.
+    if (m_Mount)
+    {
+        const ISD::Mount::PierSide mountPierside = m_Mount->pierSide();
+        if (mountPierside != ISD::Mount::PIER_UNKNOWN)
+            flipped = (m_ImgPierside != mountPierside);
+        return flipped;
+    }
+
+    if (!m_flippedMount != (m_ImgPierside == m_CalPierside)) // XOR
+        flipped = true;
     return flipped;
 }
 

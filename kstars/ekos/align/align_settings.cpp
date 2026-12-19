@@ -93,10 +93,7 @@ void Align::setupOptions()
     page = dialog->addPage(optionsProfileEditor, i18n("Align Options Profiles Editor"));
     connect(optionsProfileEditor, &StellarSolverProfileEditor::optionsProfilesUpdated, this, [this]()
     {
-        if(QFile(savedOptionsProfiles).exists())
-            m_StellarSolverProfiles = StellarSolver::loadSavedOptionsProfiles(savedOptionsProfiles);
-        else
-            m_StellarSolverProfiles = getDefaultAlignOptionsProfiles();
+        m_StellarSolverProfiles = loadAlignOptionsProfiles();
         opsAlign->reloadOptionsProfiles();
     });
     page->setIcon(QIcon::fromTheme("configure"));
@@ -109,6 +106,7 @@ void Align::setupOptions()
 
     opsAstrometryIndexFiles = new OpsAstrometryIndexFiles(this);
     connect(opsAstrometryIndexFiles, &OpsAstrometryIndexFiles::newDownloadProgress, this, &Align::newDownloadProgress);
+    connect(opsAstrometryIndexFiles, &OpsAstrometryIndexFiles::indexDownloadFinished, this, &Align::indexDownloadFinished);
     m_IndexFilesPage = dialog->addPage(opsAstrometryIndexFiles, i18n("Index Files"));
     m_IndexFilesPage->setIcon(QIcon::fromTheme("map-flat"));
 }
@@ -224,7 +222,7 @@ void Align::setupFilterManager()
         if (filterPositionPending)
         {
             appendLogText(i18n("Filter operation failed."));
-            abort();
+            stop(ALIGN_ABORTED, AlignFailReason::FilterChangeFailed);
         }
     });
 
