@@ -154,6 +154,20 @@ bool MeridianFlipState::checkMeridianFlip(dms lst)
         return false;
     }
 
+    // No flip while the mount parks or unparks: a goto could interrupt the park. The park status
+    // comes directly from the park property, the mount status may still be the previous one.
+    if (m_MountParkStatus == ISD::PARK_PARKING)
+    {
+        publishMFMountStatusText(i18n("Meridian flip inactive (parking)"));
+        return false;
+    }
+
+    if (m_MountParkStatus == ISD::PARK_UNPARKING)
+    {
+        publishMFMountStatusText(i18n("Meridian flip inactive (unparking)"));
+        return false;
+    }
+
     if (targetPosition.valid == false || isEnabled() == false)
     {
         publishMFMountStatusText(i18n("Meridian flip inactive (no target set)"));
@@ -219,17 +233,21 @@ bool MeridianFlipState::checkMeridianFlip(dms lst)
         case MOUNT_FLIP_NONE:
             publishMFMountStatusText(message);
 
-            if (hrsToFlip <= 0)
+            // Only a tracking mount can need a flip, and a flip only runs while tracking. Without this check a
+            // flip was planned from the position update that arrives right after a goto is sent: it still has the
+            // old position (e.g. the home position at HA 6h with an unknown pier side) and the mount isn't slewing
+            // yet, so the flip ran right after the slew to the new target.
+            if (hrsToFlip <= 0 && m_MountStatus == ISD::Mount::MOUNT_TRACKING)
             {
                 // signal that a flip can be done
                 qCInfo(KSTARS_EKOS_MOUNT) << "Meridian flip planned with LST=" <<
                                           lst.toHMSString() <<
-                                          " scope RA=" << currentPosition.position.ra().toHMSString() <<
-                                          " ha=" << ha <<
-                                          ", meridian diff=" << offset <<
-                                          ", hrstoFlip=" << hrsToFlip <<
-                                          ", flipDelayHrs=" << getFlipDelayHrs() <<
-                                          ", " << ISD::Mount::pierSideStateString(currentPosition.pierSide);
+                " scope RA=" << currentPosition.position.ra().toHMSString() <<
+                " ha=" << ha <<
+                ", meridian diff=" << offset <<
+                ", hrstoFlip=" << hrsToFlip <<
+                ", flipDelayHrs=" << getFlipDelayHrs() <<
+                ", " << ISD::Mount::pierSideStateString(currentPosition.pierSide);
 
                 initialPierSide = currentPosition.pierSide;
                 updateMFMountState(MOUNT_FLIP_PLANNED);
@@ -344,14 +362,14 @@ void MeridianFlipState::startMeridianFlip()
     // execute meridian flip
     qCInfo(KSTARS_EKOS_MOUNT) << "Meridian flip: slewing to RA=" <<
                               targetPosition.position.ra().toHMSString() <<
-                              "DEC=" << targetPosition.position.dec().toDMSString() <<
-                              " Hour Angle " << dms(HA).toHMSString();
+    "DEC=" << targetPosition.position.dec().toDMSString() <<
+    " Hour Angle " << dms(HA).toHMSString();
 
     updateMinMeridianFlipEndTime();
     updateMFMountState(MeridianFlipState::MOUNT_FLIP_RUNNING);
 
     // start the re-slew to the current target expecting that the mount firmware changes the pier side
-    emit slewTelescope(targetPosition.position);
+    Q_EMIT slewTelescope(targetPosition.position);
 }
 
 bool MeridianFlipState::resetMeridianFlip()
@@ -395,7 +413,7 @@ void MeridianFlipState::setMeridianFlipMountState(MeridianFlipMountState newMeri
 void MeridianFlipState::appendLogText(QString message)
 {
     qCInfo(KSTARS_EKOS_MOUNT) << message;
-    emit newLog(message);
+    Q_EMIT newLog(message);
 }
 
 void MeridianFlipState::updateMinMeridianFlipEndTime()
@@ -415,7 +433,7 @@ void MeridianFlipState::updateMFMountState(MeridianFlipMountState status)
         }
         // in all other cases, handle it straight forward
         setMeridianFlipMountState(status);
-        emit newMountMFStatus(status);
+        Q_EMIT newMountMFStatus(status);
     }
 }
 
@@ -462,7 +480,7 @@ void MeridianFlipState::publishMFMountStatusText(QString text)
     // avoid double entries
     if (text != m_lastStatusText)
     {
-        emit newMeridianFlipMountStatusText(text);
+        Q_EMIT newMeridianFlipMountStatusText(text);
         m_lastStatusText = text;
     }
 }
@@ -528,7 +546,11 @@ void MeridianFlipState::updateTelescopeCoord(const SkyPoint &position, ISD::Moun
     if (m_MountStatus == ISD::Mount::MOUNT_TRACKING && m_PrevMountStatus == ISD::Mount::MOUNT_SLEWING
             && isEnabled())
     {
-        if (meridianFlipMountState == MOUNT_FLIP_NONE)
+        // Only clear a pending retry delay once the whole meridian flip process (including any
+        // post-flip re-alignment / re-guiding) is done - otherwise a Slewing->Tracking transition
+        // caused by Align's own correction slew during MF_ALIGNING would wipe out the delay set
+        // for the next flip attempt after a failed (pier side unchanged) flip.
+        if (meridianFlipMountState == MOUNT_FLIP_NONE && !checkMeridianFlipActive())
         {
             setFlipDelayHrs(0);
         }
@@ -583,4 +605,3 @@ double MeridianFlipState::initialPositionHA() const
 
 
 } // namespace
-

@@ -7,11 +7,15 @@
 #pragma once
 
 #include "camerastate.h"
+#include "flatbrightnesscalibration.h"
+#include "flatbrightnesswait.h"
+#include "flatcalibrationmethod.h"
 #include "sequencejob.h"
 
 #include "indiapi.h"
 
 #include <QObject>
+#include <QTimer>
 
 class FITSViewer;
 
@@ -20,6 +24,7 @@ namespace Ekos
 
 class CaptureDeviceAdaptor;
 class DarkProcessor;
+class StreamTracker;
 
 /**
  * @class CameraProcess
@@ -131,7 +136,16 @@ class CameraProcess : public QObject
         } FitsvViewerTabIDs;
 
 
-        CameraProcess(QSharedPointer<CameraState> newModuleState, QSharedPointer<CaptureDeviceAdaptor> newDeviceAdaptor);
+        CameraProcess(QSharedPointer < CameraState > newModuleState, QSharedPointer < CaptureDeviceAdaptor > newDeviceAdaptor);
+
+        /**
+         * @brief captureTimeoutMS Time to wait for a capture before the capture timeout handling starts.
+         * @param exposure exposure time in seconds of a single frame
+         * @param frameCount number of frames of a video recording
+         * @param isVideo true for a video recording, which records all its frames in one go
+         * @return timeout in milliseconds, CAPTURE_TIMEOUT_THRESHOLD after the expected end of the capture
+         */
+        static int captureTimeoutMS(double exposure, int frameCount, bool isVideo);
 
         // ////////////////////////////////////////////////////////////////////
         // handle connectivity to modules and devices
@@ -240,7 +254,7 @@ class CameraProcess : public QObject
          * where the event receiver reports whether one has been added successfully
          * and of which type it was.
          */
-        void jobCreated(QSharedPointer<SequenceJob> newJob);
+        void jobCreated(QSharedPointer < SequenceJob > newJob);
 
         /**
          * @brief capturePreview Capture a preview (single or looping ones)
@@ -251,8 +265,10 @@ class CameraProcess : public QObject
          * @brief stopCapturing Stopping the entire capturing state
          * (envelope for aborting, suspending, pausing, ...)
          * @param targetState state capturing should be having afterwards
+         * @param continueSequence true if the sequence continues right away with its next job,
+         * which leaves the calibration light as it is
          */
-        void stopCapturing(CaptureState targetState);
+        void stopCapturing(CaptureState targetState, bool continueSequence = false);
 
         /**
          * @brief pauseCapturing Pauses capturing as soon as the current
@@ -266,13 +282,13 @@ class CameraProcess : public QObject
          * - Prepare the selected job ({@see #prepareJob(SequenceJob *)})
          * @param job selected sequence job
          */
-        void startJob(const QSharedPointer<SequenceJob> &job);
+        void startJob(const QSharedPointer < SequenceJob > &job);
 
         /**
          * @brief prepareJob Update the counters of existing frames and continue with prepareActiveJob(), if there exist less
          *        images than targeted. If enough images exist, continue with processJobCompletion().
          */
-        void prepareJob(const QSharedPointer<SequenceJob> &job);
+        void prepareJob(const QSharedPointer < SequenceJob > &job);
 
         /**
          * @brief prepareActiveJobStage1 Check for pre job script to execute. If none, move to stage 2
@@ -415,13 +431,13 @@ class CameraProcess : public QObject
          * @param data pointer to blob containing FITS data
          * @param extension defining the file type
          */
-        void processFITSData(const QSharedPointer<FITSData> &data, const QString &extension);
+        void processFITSData(const QSharedPointer < FITSData > &data, const QString &extension);
 
         /**
          * @brief showFITSPreview Directly show the FITS data as preview
          * @param data pointer to blob containing FITS data
          */
-        void showFITSPreview(const QSharedPointer<FITSData> &data);
+        void showFITSPreview(const QSharedPointer < FITSData > &data);
 
         /**
          * @brief setNewRemoteFile A new image has been stored as remote file
@@ -479,7 +495,7 @@ class CameraProcess : public QObject
          * @brief continueFramingAction If framing is running, start the next capture sequence
          * @return IPS_OK in all cases
          */
-        IPState continueFramingAction(const QSharedPointer<FITSData> &imageData);
+        IPState continueFramingAction(const QSharedPointer < FITSData > &imageData);
 
         /**
          * @brief updateDownloadTimesAction Add the current download time to the list of already measured ones
@@ -500,7 +516,7 @@ class CameraProcess : public QObject
         /**
          * @brief updateImageMetadataAction Update meta data of a captured image
          */
-        IPState updateImageMetadataAction(QSharedPointer<FITSData> imageData);
+        IPState updateImageMetadataAction(QSharedPointer < FITSData > imageData);
 
         /**
          * @brief runCaptureScript Run the pre-/post capture/job script
@@ -542,7 +558,7 @@ class CameraProcess : public QObject
         /**
          * @brief Generic method for removing any connected device.
          */
-        void removeDevice(const QSharedPointer<ISD::GenericDevice> &device);
+        void removeDevice(const QSharedPointer < ISD::GenericDevice > &device);
 
         /**
          * @brief processCaptureTimeout If exposure timed out, let's handle it.
@@ -562,7 +578,7 @@ class CameraProcess : public QObject
          * @param exp_max maximal possible exposure time
          * @return false iff calibration has not been reached yet
          */
-        bool checkFlatCalibration(QSharedPointer<FITSData> imageData, double exp_min, double exp_max);
+        bool checkFlatCalibration(QSharedPointer < FITSData > imageData, double exp_min, double exp_max);
 
         /**
          * @brief calculateFlatExpTime calculate the next flat exposure time from the measured ADU value
@@ -572,6 +588,95 @@ class CameraProcess : public QObject
         double calculateFlatExpTime(double currentADU);
 
         /**
+         * @brief checkFlatCalibrationBrightness reach the target ADU by adjusting the
+         * brightness of the light box while the camera exposure stays exactly as the
+         * user configured it.
+         *
+         * Only the generic light box interface is used: the brightness range, the
+         * current brightness and the request itself all go through
+         * {@see ISD::LightBox}. How the device achieves a requested brightness is the
+         * responsibility of its INDI driver alone.
+         * @param currentADU ADU of the last captured frame
+         * @param saturated true if the last frame is saturated
+         * @return false iff calibration has not been reached yet
+         */
+        bool checkFlatCalibrationBrightness(double currentADU, bool saturated);
+
+        /**
+         * @brief fallBackToExposureCalibration continue the calibration of the active job
+         * by adjusting the exposure, after the brightness range of the light box turned out
+         * not to reach the target ADU. The light box keeps the brightness that came closest
+         * to the target.
+         * @param currentBrightness brightness of the frame that was just measured
+         * @param currentADU ADU of that frame
+         * @param saturated true if that frame is saturated
+         * @return false, since the calibration has not been reached yet
+         */
+        bool fallBackToExposureCalibration(int currentBrightness, double currentADU, bool saturated);
+
+        /**
+         * @brief restoreFlatBrightness set the light box back to the brightness it had when
+         * the flat calibration of the job started, if the calibration changed it. A brightness
+         * that would switch the light off is not restored, @see FlatCalibrationMethod::restoreBrightness().
+         */
+        void restoreFlatBrightness();
+
+        /**
+         * @brief stopAtExposureLimit abort the flat calibration if the frame was taken at an
+         * exposure limit of the camera and the next exposure lies beyond it, since clamping
+         * it would repeat the same frame forever. Sky flats go on, the sky keeps changing.
+         * @param nextExposure exposure the calibration asks for next, before clamping
+         * @param minExposure shortest exposure the camera accepts
+         * @param maxExposure longest exposure the camera accepts
+         * @return true if the calibration has been aborted
+         */
+        bool stopAtExposureLimit(double nextExposure, double minExposure, double maxExposure);
+
+        /**
+         * @brief flatTargetADU target ADU of the active flat job: the target of the job, or
+         * the automatic target if the job's target is 0 (Auto), -1 until that is known.
+         */
+        double flatTargetADU();
+
+        /**
+         * @brief flatTargetTolerance accepted deviation from @see flatTargetADU().
+         */
+        double flatTargetTolerance();
+
+        /**
+         * @brief completeFlatCalibration mark the calibration of the active job as
+         * completed and prepare the capturing of the sequence itself.
+         */
+        void completeFlatCalibration(double currentADU);
+
+        /**
+         * @brief beginFlatBrightnessWait start waiting for the light source before the next
+         * calibration frame.
+         * @param requested true after a new brightness was sent to the light box, which then
+         * has to confirm it before the settle time starts. False before the first calibration
+         * frame of a job, when nothing was sent.
+         */
+        void beginFlatBrightnessWait(bool requested);
+
+        /**
+         * @brief armFlatBrightnessWait (re)start the timer for the next deadline of the wait.
+         */
+        void armFlatBrightnessWait();
+
+        /**
+         * @brief flatBrightnessUpdated the light box reported a brightness update.
+         * @param value brightness value reported by the device
+         * @param propertyState state of the brightness property
+         */
+        void flatBrightnessUpdated(uint16_t value, IPState propertyState);
+
+        /**
+         * @brief handleFlatBrightnessWait act on the outcome of the wait: keep waiting,
+         * capture the next calibration frame, or stop the capture.
+         */
+        void handleFlatBrightnessWait(FlatBrightnessWait::Result result);
+
+        /**
          * @brief clearFlatCache Clear the measured values for flat calibrations
          */
         void clearFlatCache();
@@ -579,9 +684,9 @@ class CameraProcess : public QObject
         /**
          * @brief updateFITSViewer display new image in the configured FITSViewer tab.
          */
-        void updateFITSViewer(const QSharedPointer<FITSData> data, const FITSMode &captureMode, const FITSScale &captureFilter,
+        void updateFITSViewer(const QSharedPointer < FITSData > data, const FITSMode &captureMode, const FITSScale &captureFilter,
                               const QString &filename, const QString &deviceName);
-        void updateFITSViewer(const QSharedPointer<FITSData> data, ISD::CameraChip *tChip, const QString &filename);
+        void updateFITSViewer(const QSharedPointer < FITSData > data, ISD::CameraChip *tChip, const QString &filename);
 
         // ////////////////////////////////////////////////////////////////////
         // video streaming
@@ -589,7 +694,7 @@ class CameraProcess : public QObject
         /**
          * @brief getVideoWindow Return the current video window and initialize it if required.
          */
-        QSharedPointer<StreamWG> getVideoWindow();
+        QSharedPointer < StreamWG > getVideoWindow();
 
         void updateVideoWindow(int width, int height, bool streamEnabled);
         void closeVideoWindow();
@@ -625,10 +730,10 @@ class CameraProcess : public QObject
         /**
          * @brief findExecutableJob find next job to be executed
          */
-        const QSharedPointer<SequenceJob> findNextPendingJob();
+        const QSharedPointer < SequenceJob > findNextPendingJob();
 
         //  Based on  John Burkardt LLSQ (LGPL)
-        void llsq(QVector<double> x, QVector<double> y, double &a, double &b);
+        void llsq(QVector < double > x, QVector < double > y, double &a, double &b);
 
         /**
          * @brief generateScriptArguments Generate argument list to pass to capture script
@@ -677,14 +782,14 @@ class CameraProcess : public QObject
          *        on the camera, it is either stored as GAIN property value of CCD_GAIN or as
          *        Gain property value from CCD_CONTROLS.
          */
-        void updateGain(double value, QMap<QString, QMap<QString, QVariant> > &propertyMap);
+        void updateGain(double value, QMap < QString, QMap < QString, QVariant> > &propertyMap);
 
         /**
          * @brief getOffset Update the offset value from the custom property value. Depending
          *        on the camera, it is either stored as OFFSET property value of CCD_OFFSET or as
          *        Offset property value from CCD_CONTROLS.
          */
-        void updateOffset(double value, QMap<QString, QMap<QString, QVariant> > &propertyMap);
+        void updateOffset(double value, QMap < QString, QMap < QString, QVariant> > &propertyMap);
 
 
         // ////////////////////////////////////////////////////////////////////
@@ -695,24 +800,24 @@ class CameraProcess : public QObject
             return m_CaptureScript;
         }
 
-    signals:
+    Q_SIGNALS:
         // controls for capture execution
-        void addJob (const QSharedPointer<SequenceJob> &job);
+        void addJob (const QSharedPointer < SequenceJob > &job);
         void createJob(SequenceJob::SequenceJobType jobtype = SequenceJob::JOBTYPE_BATCH);
         void jobStarting();
         void stopCapture(CaptureState targetState = CAPTURE_IDLE);
         void captureAborted(double exposureSeconds);
         void captureStopped();
         void requestAction(CaptureWorkflowActionType action);
-        void syncGUIToJob(const QSharedPointer<SequenceJob> &job);
+        void syncGUIToJob(const QSharedPointer < SequenceJob > &job);
         void updateFrameProperties(int reset);
-        void updateJobTable(const QSharedPointer<SequenceJob> &job, bool full = false);
+        void updateJobTable(const QSharedPointer < SequenceJob > &job, bool full = false);
         void jobExecutionPreparationStarted();
-        void jobPrepared(const QSharedPointer<SequenceJob> &job);
+        void jobPrepared(const QSharedPointer < SequenceJob > &job);
         void captureImageStarted();
         void captureTarget(QString targetName);
         void captureRunning();
-        void newExposureProgress(const QSharedPointer<SequenceJob> &job);
+        void newExposureProgress(const QSharedPointer < SequenceJob > &job);
         void newDownloadProgress(double downloadTimeLeft);
         void downloadingFrame();
         void updateCaptureCountDown(int deltaMS);
@@ -725,8 +830,8 @@ class CameraProcess : public QObject
         void processingFITSfinished(bool success);
         void rotatorReverseToggled(bool enabled);
         // communication with other modules
-        void newImage(const QSharedPointer<SequenceJob> &job, const QSharedPointer<FITSData> &data);
-        void newView(const QSharedPointer<FITSView> &view);
+        void newImage(const QSharedPointer < SequenceJob > &job, const QSharedPointer < FITSData > &data);
+        void newView(const QSharedPointer < FITSView > &view);
         void suspendGuiding();
         void resumeGuiding();
         void abortFocus();
@@ -735,29 +840,61 @@ class CameraProcess : public QObject
         void driverTimedout(const QString &deviceName);
         // new log text for the module log window
         void newLog(const QString &text);
+        // stream tracking state, see StreamTracker::stateName()
+        void newStreamTrackingState(const QString &state);
 
 
     private:
-        QSharedPointer<CameraState> m_State;
-        QSharedPointer<CaptureDeviceAdaptor> m_DeviceAdaptor;
-        QPointer<DarkProcessor> m_DarkProcessor;
-        QSharedPointer<FITSViewer> m_FITSViewerWindow;
-        QSharedPointer<StreamWG> m_VideoWindow;
+        /**
+         * @brief updateStreamTracker Hand the current camera, mount and guider to the stream tracker.
+         */
+        void updateStreamTracker();
+
+        QSharedPointer < CameraState > m_State;
+        QSharedPointer < CaptureDeviceAdaptor > m_DeviceAdaptor;
+        QPointer < DarkProcessor > m_DarkProcessor;
+        QPointer < StreamTracker > m_StreamTracker;
+        QSharedPointer < FITSViewer > m_FITSViewerWindow;
+        QSharedPointer < StreamWG > m_VideoWindow;
         FitsvViewerTabIDs m_fitsvViewerTabIDs = {-1, -1, -1, -1, -1};
         QElapsedTimer m_CaptureOperationsTimer;
 
         // Pre-/post capture script process
         QProcess m_CaptureScript;
+        // The running pre-capture script was started while preparing the job, not before its next frame
+        bool m_PreCaptureScriptPreparesJob { false };
         QString m_Scope;
         // Flat field automation
-        QVector<double> ExpRaw, ADURaw;
+        QVector < double > ExpRaw, ADURaw;
         ADUAlgorithm targetADUAlgorithm { ADU_LEAST_SQUARES };
+        // Flat field automation by light box brightness (fixed camera exposure)
+        FlatBrightnessCalibration m_FlatBrightnessCalibration;
+        // Waits for the light box to confirm a brightness and for the light to settle
+        FlatBrightnessWait m_FlatBrightnessWait;
+        QTimer m_FlatBrightnessWaitTimer;
+        QElapsedTimer m_FlatBrightnessClock;
+        // Brightness that has been requested from the light box, -1 if none is pending
+        int m_RequestedBrightness { -1 };
+        // Whether the flat calibration of the active job adjusts the brightness or the exposure
+        FlatCalibrationMethod::Method m_FlatMethod { FlatCalibrationMethod::METHOD_EXPOSURE };
+        // Light box brightness when the flat calibration of the job started, -1 if unknown
+        int m_FlatStartBrightness { -1 };
+        // Light box brightness when the wait before the current calibration frame ended, -1 if unknown
+        int m_FlatFrameBrightness { -1 };
+        // Calibration frames taken again in a row because the brightness changed during the frame
+        int m_FlatBrightnessRetakes { 0 };
+        // Exposure of the sequence after falling back from brightness control, -1 otherwise
+        double m_FlatSequenceExposure { -1 };
+        // Target ADU derived from the frame when the job's target is Auto, -1 until known
+        double m_FlatAutoTargetADU { -1 };
+        // Stops an exposure calibration whose ADU no longer follows the exposure
+        FlatCalibrationMethod::StallDetector m_FlatStallDetector;
 
 
         /**
          * @brief activeJob Shortcut for the module state
          */
-        QSharedPointer<CameraState> state() const
+        QSharedPointer < CameraState > state() const
         {
             return m_State;
         }
@@ -765,7 +902,7 @@ class CameraProcess : public QObject
         /**
          * @brief activeJob Shortcut to device adapter
          */
-        QSharedPointer<CaptureDeviceAdaptor> devices()
+        QSharedPointer < CaptureDeviceAdaptor > devices()
         {
             return m_DeviceAdaptor;
         }
@@ -775,12 +912,12 @@ class CameraProcess : public QObject
          * or if capture mode is calibrate since for now we are forced to open the file in the viewer
          * this should be fixed in the future and should only use FITSData.
          */
-        QSharedPointer<FITSViewer> getFITSViewer();
+        QSharedPointer < FITSViewer > getFITSViewer();
 
         /**
          * @brief activeJob Shortcut to the active job held in the state machine
          */
-        const QSharedPointer<SequenceJob> &activeJob()
+        const QSharedPointer < SequenceJob > &activeJob()
         {
             return  state()->getActiveJob();
         }
@@ -817,7 +954,7 @@ class CameraProcess : public QObject
          * @brief saveReceivedImage Save the received image if the state allows it
          * @return true iff everything worked as expected
          */
-        bool checkSavingReceivedImage(const QSharedPointer<FITSData> &data, const QString &extension, QString &filename);
+        bool checkSavingReceivedImage(const QSharedPointer < FITSData > &data, const QString &extension, QString &filename);
 
         /**
          * @brief createTabText Create the tab to be displayed in the FITSViewer tab
@@ -827,6 +964,6 @@ class CameraProcess : public QObject
         /**
          * Check capture operations timeout
          */
-        void checkCaptureOperationsTimeout(const std::function<void()> &slot);
+        void checkCaptureOperationsTimeout(const std::function < void() > &slot);
 };
 } // Ekos namespace

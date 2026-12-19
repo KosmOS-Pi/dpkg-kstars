@@ -35,7 +35,8 @@ ProfileScript::ProfileScript(QWidget *parent) : QWidget(parent)
 #endif
 
     m_PreDelaySpin = new QSpinBox(this);
-    m_PreDelaySpin->setToolTip(i18n("Delay this many seconds before executing pre driver script."));
+    m_PreDelaySpin->setToolTip(
+        i18n("Wait this many seconds before starting the driver. The delay applies whether or not a pre-startup script is set."));
     m_PreDelaySpin->setRange(0, 300);
     m_PreDelaySpin->setSingleStep(5);
     connect(m_PreDelaySpin, &QSpinBox::editingFinished, this, [this]()
@@ -44,7 +45,8 @@ ProfileScript::ProfileScript(QWidget *parent) : QWidget(parent)
     });
 
     m_PostDelaySpin = new QSpinBox(this);
-    m_PostDelaySpin->setToolTip(i18n("Delay this many seconds after driver startup before executing post driver script."));
+    m_PostDelaySpin->setToolTip(
+        i18n("Wait this many seconds after the driver starts. The delay applies whether or not a post-startup script is set."));
     m_PostDelaySpin->setRange(0, 300);
     m_PostDelaySpin->setSingleStep(5);
     connect(m_PostDelaySpin, &QSpinBox::editingFinished, this, [this]()
@@ -53,22 +55,24 @@ ProfileScript::ProfileScript(QWidget *parent) : QWidget(parent)
     });
 
     m_StoppingDelaySpin = new QSpinBox(this);
-    m_StoppingDelaySpin->setToolTip(i18n("Delay this many seconds after executing stopping driver script before stopping driver."));
+    m_StoppingDelaySpin->setToolTip(
+        i18n("Wait this many seconds before stopping the driver. The delay applies whether or not a pre-shutdown script is set."));
     m_StoppingDelaySpin->setRange(0, 300);
     m_StoppingDelaySpin->setSingleStep(5);
     connect(m_StoppingDelaySpin, &QSpinBox::editingFinished, this, [this]()
-            {
-                m_StoppingDelay = m_StoppingDelaySpin->value();
-            });
+    {
+        m_StoppingDelay = m_StoppingDelaySpin->value();
+    });
 
     m_StoppedDelaySpin = new QSpinBox(this);
-    m_StoppedDelaySpin->setToolTip(i18n("Delay this many seconds after driver stopped before executing stopped driver script."));
+    m_StoppedDelaySpin->setToolTip(
+        i18n("Wait this many seconds after the driver stops. The delay applies whether or not a post-shutdown script is set."));
     m_StoppedDelaySpin->setRange(0, 300);
     m_StoppedDelaySpin->setSingleStep(5);
     connect(m_StoppedDelaySpin, &QSpinBox::editingFinished, this, [this]()
-            {
-                m_StoppedDelay = m_StoppedDelaySpin->value();
-            });
+    {
+        m_StoppedDelay = m_StoppedDelaySpin->value();
+    });
 
     m_PreScriptEdit = new QLineEdit(this);
     m_PreScriptEdit->setMinimumWidth(100);
@@ -93,18 +97,18 @@ ProfileScript::ProfileScript(QWidget *parent) : QWidget(parent)
     m_StoppingScriptEdit->setToolTip(i18n("Select script to execute before stopping the driver"));
     m_StoppingScriptEdit->setClearButtonEnabled(true);
     connect(m_StoppingScriptEdit, &QLineEdit::editingFinished, this, [this]()
-            {
-                m_StoppingScript = m_StoppingScriptEdit->text();
-            });
+    {
+        m_StoppingScript = m_StoppingScriptEdit->text();
+    });
 
     m_StoppedScriptEdit = new QLineEdit(this);
     m_StoppedScriptEdit->setMinimumWidth(100);
     m_StoppedScriptEdit->setToolTip(i18n("Select script to execute after stopping the driver"));
     m_StoppedScriptEdit->setClearButtonEnabled(true);
     connect(m_StoppedScriptEdit, &QLineEdit::editingFinished, this, [this]()
-            {
-                m_StoppedScript = m_StoppedScriptEdit->text();
-            });
+    {
+        m_StoppedScript = m_StoppedScriptEdit->text();
+    });
 
     m_PreScriptB = new QPushButton(this);
     m_PreScriptB->setIcon(QIcon::fromTheme("document-open"));

@@ -13,6 +13,7 @@
 #include "ekos_observatory_debug.h"
 
 #include <QToolTip>
+#include "qtcompat.h"
 #include <QButtonGroup>
 
 namespace Ekos
@@ -456,11 +457,11 @@ void Observatory::setShutterStatus(ISD::Dome::ShutterStatus status)
 
         case ISD::Dome::SHUTTER_CLOSED:
             buttonPressed(shutterClosed, i18n("Closed"));
-            activateButton(shutterOpen, i18n("Open"));
+            activateButton(shutterOpen, i18nc("Shutter action", "Open"));
             appendLogText(i18n("Shutter is closed."));
             break;
         case ISD::Dome::SHUTTER_CLOSING:
-            toggleButtons(shutterClosed, i18n("Closing"), shutterOpen, i18n("Open"));
+            toggleButtons(shutterClosed, i18n("Closing"), shutterOpen, i18nc("Shutter action", "Open"));
             appendLogText(i18n("Shutter is closing..."));
             break;
         default:
@@ -517,21 +518,26 @@ bool Observatory::addWeatherSource(ISD::Weather *device)
     // Prevent populating the QComboBox list from setting the default
     weatherSourceCombo->blockSignals(true);
     // If first in list, init weather
-    if (weatherSourceCombo->count() == 0) {
+    if (weatherSourceCombo->count() == 0)
+    {
         weatherSourceCombo->addItem(deviceName);
         weatherSourceCombo->setCurrentText(deviceName);
         setWeatherSource(deviceName);
-    } else
-    // If default set currentText explicitly and init weather
-    if (deviceName == Options::defaultObservatoryWeatherSource()) {
-        weatherSourceCombo->addItem(deviceName);
-        weatherSourceCombo->setCurrentText(deviceName);
-        setWeatherSource(deviceName);
-    } else
-    // If just another source (not first and not default) don't set as current
-    if ((weatherSourceCombo->count() > 0) && !(deviceName == Options::defaultObservatoryWeatherSource())) {
-        weatherSourceCombo->addItem(deviceName);
     }
+    else
+        // If default set currentText explicitly and init weather
+        if (deviceName == Options::defaultObservatoryWeatherSource())
+        {
+            weatherSourceCombo->addItem(deviceName);
+            weatherSourceCombo->setCurrentText(deviceName);
+            setWeatherSource(deviceName);
+        }
+        else
+            // If just another source (not first and not default) don't set as current
+            if ((weatherSourceCombo->count() > 0) && !(deviceName == Options::defaultObservatoryWeatherSource()))
+            {
+                weatherSourceCombo->addItem(deviceName);
+            }
     weatherSourceCombo->blockSignals(false);
 
     return true;
@@ -572,7 +578,7 @@ void Observatory::enableMotionControl(bool enabled)
     // special case for rolloff roofs
     if (m_Dome->isRolloffRoof())
     {
-        motionCWButton->setText(i18n("Open"));
+        motionCWButton->setText(i18nc("Rolloff roof action", "Open"));
         motionCWButton->setToolTip(QString());
         motionCCWButton->setText(i18n("Close"));
         motionCCWButton->setToolTip(QString());
@@ -756,7 +762,7 @@ void Observatory::updateSensorData(const QJsonArray &data)
 
 void Observatory::mouseOverLine(QMouseEvent *event)
 {
-    double key = sensorGraphs->xAxis->pixelToCoord(event->localPos().x());
+    double key = sensorGraphs->xAxis->pixelToCoord(QtCompat::mousePos(event).x());
     QCPGraph *graph = qobject_cast<QCPGraph *>(sensorGraphs->plottableAt(event->pos(), false));
 
     if (graph)
@@ -766,7 +772,7 @@ void Observatory::mouseOverLine(QMouseEvent *event)
         QDateTime when = QDateTime::fromSecsSinceEpoch(sensorGraphs->graph(0)->dataMainKey(index));
 
         QToolTip::showText(
-            event->globalPos(),
+            QtCompat::mouseGlobalPos(event).toPoint(),
             i18n("%1 = %2 @ %3", selectedSensorID, value, when.toString("hh:mm")));
     }
     else
@@ -841,7 +847,7 @@ void Observatory::setWeatherStatus(ISD::Weather::Status status)
 
         weatherStatusLabel->setPixmap(QIcon::fromTheme(label).pixmap(QSize(28, 28)));
         m_WeatherStatus = status;
-        emit newStatus(m_WeatherStatus);
+        Q_EMIT newStatus(m_WeatherStatus);
     }
 
     // update weather sensor data
@@ -1044,13 +1050,13 @@ void Observatory::appendLogText(const QString &text)
 
     qCInfo(KSTARS_EKOS_OBSERVATORY) << text;
 
-    emit newLog(text);
+    Q_EMIT newLog(text);
 }
 
 void Observatory::clearLog()
 {
     m_LogText.clear();
-    emit newLog(QString());
+    Q_EMIT newLog(QString());
 }
 
 void Observatory::setWarningActionsActive(bool active)
@@ -1183,7 +1189,8 @@ void Observatory::removeDevice(const QSharedPointer<ISD::GenericDevice> &deviceR
 void Observatory::setWeatherSource(const QString &name)
 {
     // If requested name is in the comboBox list use it
-    if (weatherSourceCombo->findText(name) >= 0) {
+    if (weatherSourceCombo->findText(name) >= 0)
+    {
         for (auto &oneWeatherSource : m_WeatherSources)
         {
             if (oneWeatherSource->getDeviceName() == name)

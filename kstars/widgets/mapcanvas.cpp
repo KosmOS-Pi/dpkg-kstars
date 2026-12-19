@@ -11,6 +11,7 @@
 #include <QPixmap>
 #include <QMouseEvent>
 #include <QPaintEvent>
+#include "qtcompat.h"
 #include <QStandardPaths>
 #include "kspaths.h"
 
@@ -24,7 +25,7 @@ MapCanvas::MapCanvas(QWidget *parent) : QFrame(parent), ld(nullptr)
 
     QString bgFile = KSPaths::locate(QStandardPaths::AppLocalDataLocation, "geomap.jpg");
     bgImage        = new QPixmap(bgFile);
-    xsize= width();
+    xsize = width();
     ysize = height();
     ximage = bgImage->width();
     yimage = bgImage->height();
@@ -57,8 +58,8 @@ void MapCanvas::setGeometry(const QRect &r)
 void MapCanvas::mousePressEvent(QMouseEvent *e)
 {
     //Determine Lat/Long corresponding to event press
-    int lng = ((e->x() - origin.x()) / xscale);
-    int lat = ((origin.y() - e->y()) / yscale);
+    int lng = ((QtCompat::mouseX(e) - origin.x()) / xscale);
+    int lat = ((origin.y() - QtCompat::mouseY(e)) / yscale);
 
     if (ld)
         ld->findCitiesNear(lng, lat);
@@ -68,7 +69,7 @@ void MapCanvas::paintEvent(QPaintEvent *)
 {
     QPainter p;
 
-    xsize= width();
+    xsize = width();
     ysize = height();
     ximage = bgImage->width();
     yimage = bgImage->height();
@@ -86,7 +87,7 @@ void MapCanvas::paintEvent(QPaintEvent *)
     //Draw cities
     QPoint o;
 
-    foreach (GeoLocation *g, KStarsData::Instance()->getGeoList())
+    for (auto g : KStarsData::Instance()->getGeoList())
     {
         convertAndScale(o, *g);
 
@@ -104,7 +105,7 @@ void MapCanvas::paintEvent(QPaintEvent *)
         if (ld->filteredList().size())
         {
             p.setPen(Qt::white);
-            foreach (GeoLocation *g, ld->filteredList())
+            for (auto g : ld->filteredList())
             {
                 convertAndScale(o, *g);
 

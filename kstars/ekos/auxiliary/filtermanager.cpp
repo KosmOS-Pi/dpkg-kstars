@@ -64,7 +64,7 @@ FilterManager::FilterManager(QWidget *parent) : QDialog(parent)
     m_FilterView->setItemDelegateForColumn(FM_EXPOSURE, exposureDelegate);
 
     // Offset delegate
-    offsetDelegate = new IntegerDelegate(m_FilterView, -10000, 10000, 1);
+    offsetDelegate = new IntegerDelegate(m_FilterView, -500000, 500000, 1);
     m_FilterView->setItemDelegateForColumn(FM_OFFSET, offsetDelegate);
 
     // Auto Focus delegate
@@ -104,6 +104,7 @@ FilterManager::FilterManager(QWidget *parent) : QDialog(parent)
     // Wavelength delegate
     wavelengthDelegate = new IntegerDelegate(m_FilterView, 200, 1000, 50);
     m_FilterView->setItemDelegateForColumn(FM_WAVELENGTH, wavelengthDelegate);
+
 }
 
 void FilterManager::createFilterModel()
@@ -165,7 +166,7 @@ void FilterManager::createFilterModel()
     {
         reloadFilters();
         if (topLeft.column() == FM_EXPOSURE)
-            emit exposureChanged(m_FilterModel->data(topLeft).toDouble());
+            Q_EMIT exposureChanged(m_FilterModel->data(topLeft).toDouble());
         else if (topLeft.column() == FM_LOCK_FILTER)
         {
             // Don't allow the lock filter to be set to the current filter - circular dependancy
@@ -189,11 +190,11 @@ void FilterManager::createFilterModel()
             lockDelegate->setValues(getLockDelegates());
         }
         else if (topLeft.column() == FM_TICKS_PER_TEMP)
-            emit ticksPerTempChanged();
+            Q_EMIT ticksPerTempChanged();
         else if (topLeft.column() == FM_TICKS_PER_ALT)
-            emit ticksPerAltChanged();
+            Q_EMIT ticksPerAltChanged();
         else if (topLeft.column() == FM_WAVELENGTH)
-            emit wavelengthChanged();
+            Q_EMIT wavelengthChanged();
     });
 }
 
@@ -328,7 +329,25 @@ void FilterManager::setFilterWheel(ISD::FilterWheel *filter)
     m_FilterConfirmSet = INDI::Property();
 
     if (!m_FilterWheel)
+    {
+        delete m_BuildFilterOffsets;
+        m_BuildFilterOffsets = nullptr;
         return;
+    }
+
+    // Create the Build Filter Offsets utility (reused across show/hide)
+    delete m_BuildFilterOffsets;
+    m_BuildFilterOffsets = new BuildFilterOffsets(this);
+
+    // Forward BuildFilterOffsets progress signal
+    connect(m_BuildFilterOffsets, &BuildFilterOffsets::progressUpdated,
+            this, &FilterManager::progressUpdated, Qt::UniqueConnection);
+
+    // Forward offset calculated signal from BuildFilterOffsets
+    connect(m_BuildFilterOffsets, &BuildFilterOffsets::offsetCalculated,
+            this, &FilterManager::filterOffsetCalculated, Qt::UniqueConnection);
+
+    setObjectName(QString("FilterManager:%1").arg(filter->getDeviceName()));
 
     connect(m_FilterWheel, &ISD::ConcreteDevice::propertyUpdated, this, &FilterManager::updateProperty);
     connect(m_FilterWheel, &ISD::ConcreteDevice::Disconnected, this, &FilterManager::processDisconnect);
@@ -396,7 +415,7 @@ void FilterManager::refreshFilterLabels()
         m_currentFilterLabels = filters;
         refreshFilterModel();
 
-        emit labelsChanged(filters);
+        Q_EMIT labelsChanged(filters);
 
         // refresh position after filter changes
         refreshFilterPosition();
@@ -410,7 +429,7 @@ void FilterManager::refreshFilterPosition()
     if (pos != m_currentFilterPosition)
     {
         m_currentFilterPosition = pos;
-        emit positionChanged(pos);
+        Q_EMIT positionChanged(pos);
     }
 }
 
@@ -450,7 +469,7 @@ void FilterManager::updateProperty(INDI::Property prop)
         // fail immediately.
         if (state == FILTER_CHANGE && prop.getState() == IPS_ALERT)
         {
-            emit failed();
+            Q_EMIT failed();
             return;
         }
 
@@ -515,7 +534,7 @@ void FilterManager::buildOperationQueue(FilterState operation)
                     QString str = m_FocusReady ? "Applying offset" : "IGNORING offset";
                     QString wheel = (m_FilterWheel) ? m_FilterWheel->getDeviceName() : QString("No Filter Wheel");
                     qCDebug(KSTARS) << QString("%1 FILTER_CHANGE from %2 to %3 - %4").arg(wheel)
-                                           .arg(currentFilter->color()).arg(targetFilter->color()).arg(str);
+                                    .arg(currentFilter->color()).arg(targetFilter->color()).arg(str);
                 }
             }
 
@@ -534,8 +553,8 @@ bool FilterManager::executeOperationQueue()
     if (operationQueue.isEmpty())
     {
         state = FILTER_IDLE;
-        emit newStatus(state);
-        emit ready();
+        Q_EMIT newStatus(state);
+        Q_EMIT ready();
         return false;
     }
 
@@ -557,7 +576,7 @@ bool FilterManager::executeOperationQueue()
                 targetFilterPosition = m_ActiveFilters.indexOf(targetFilter) + 1;
             m_FilterWheel->setPosition(targetFilterPosition);
 
-            emit newStatus(state);
+            Q_EMIT newStatus(state);
 
             if (m_FilterConfirmSet)
             {
@@ -597,8 +616,8 @@ bool FilterManager::executeOperationQueue()
                 actionRequired = false;
             else
             {
-                emit newFocusOffset(targetFilterOffset, false);
-                emit newStatus(state);
+                Q_EMIT newFocusOffset(targetFilterOffset, false);
+                Q_EMIT newStatus(state);
             }
         }
         break;
@@ -606,8 +625,8 @@ bool FilterManager::executeOperationQueue()
         case FILTER_AUTOFOCUS:
             state = FILTER_AUTOFOCUS;
             qCDebug(KSTARS) << "FilterManager.cpp is triggering autofocus.";
-            emit newStatus(state);
-            emit runAutoFocus(AutofocusReason::FOCUS_FILTER, "");
+            Q_EMIT newStatus(state);
+            Q_EMIT runAutoFocus(AutofocusReason::FOCUS_FILTER, "");
             break;
 
         default:
@@ -831,7 +850,6 @@ OAL::Filter * FilterManager::getFilterByName(const QString &name) const
     else
         return nullptr;
 }
-
 void FilterManager::removeDevice(const QSharedPointer<ISD::GenericDevice> &device)
 {
     if (m_FilterWheel && (m_FilterWheel->getDeviceName() == device->getDeviceName()))
@@ -864,11 +882,11 @@ void FilterManager::setFocusStatus(Ekos::FocusState focusState)
                 if (++retries == 3)
                 {
                     retries = 0;
-                    emit failed();
+                    Q_EMIT failed();
                     return;
                 }
                 // Restart again
-                emit runAutoFocus(AutofocusReason::FOCUS_FILTER, "");
+                Q_EMIT runAutoFocus(AutofocusReason::FOCUS_FILTER, "");
                 break;
 
             default:
@@ -916,7 +934,7 @@ bool FilterManager::syncAbsoluteFocusPosition(int index)
     else if (m_FocusAbsPositionPending == false)
     {
         m_FocusAbsPositionPending = true;
-        emit newFocusOffset(absFocusPos, true);
+        Q_EMIT newFocusOffset(absFocusPos, true);
     }
 
     return false;
@@ -1009,29 +1027,17 @@ void FilterManager::setFilterData(const QJsonObject &settings)
 
 void FilterManager::buildFilterOffsets()
 {
-    // Launch the Build Filter Offsets utility. The utility uses a sync call to launch the dialog
-    QSharedPointer<FilterManager> filterManager;
-    Ekos::Manager::Instance()->getFilterManager(m_FilterWheel->getDeviceName(), filterManager);
-    BuildFilterOffsets bfo(filterManager);
-}
-
-void FilterManager::signalRunAutoFocus(AutofocusReason autofocusReason, const QString &reasonInfo)
-{
-    // BuildFilterOffsets signalled runAutoFocus so pass signal to Focus
-    emit runAutoFocus(autofocusReason, reasonInfo);
+    // Launch the Build Filter Offsets utility.
+    // m_BuildFilterOffsets is created once in the constructor and reused.
+    if (m_BuildFilterOffsets && m_FilterWheel)
+        m_BuildFilterOffsets->showDialog();
 }
 
 void FilterManager::autoFocusComplete(FocusState completionState, int currentPosition, double currentTemperature,
                                       double currentAlt)
 {
     // Focus signalled Autofocus completed so pass signal to BuildFilterOffsets
-    emit autoFocusDone(completionState, currentPosition, currentTemperature, currentAlt);
-}
-
-void FilterManager::signalAbortAutoFocus()
-{
-    // BuildFilterOffsets signalled abortAutoFocus so pass signal to Focus
-    emit abortAutoFocus();
+    Q_EMIT autoFocusDone(completionState, currentPosition, currentTemperature, currentAlt);
 }
 
 void FilterManager::checkFilterChangeTimeout()
@@ -1039,7 +1045,7 @@ void FilterManager::checkFilterChangeTimeout()
     if (state == FILTER_CHANGE)
     {
         qCWarning(KSTARS) << "FilterManager.cpp filter change timed out.";
-        emit failed();
+        Q_EMIT failed();
     }
 }
 }

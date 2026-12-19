@@ -46,14 +46,16 @@ KSMessageBox::KSMessageBox() : QMessageBox()
 
     connect(this, &KSMessageBox::rejected, [this]()
     {
+        m_ResponseInProgress = false;
         m_ProgressTimer.stop();
-        emit newMessage(QJsonObject());
+        Q_EMIT newMessage(QJsonObject());
     });
 
     connect(this, &KSMessageBox::accepted, [this]()
     {
+        m_ResponseInProgress = false;
         m_ProgressTimer.stop();
-        emit newMessage(QJsonObject());
+        Q_EMIT newMessage(QJsonObject());
     });
 }
 
@@ -74,7 +76,7 @@ void KSMessageBox::error(const QString &message, const QString &title, quint32 t
     setupTimeout(timeout);
     open();
 
-    emit newMessage(createMessageObject());
+    Q_EMIT newMessage(createMessageObject());
 #endif
 }
 
@@ -95,7 +97,7 @@ void KSMessageBox::sorry(const QString &message, const QString &title, quint32 t
     setupTimeout(timeout);
     open();
 
-    emit newMessage(createMessageObject());
+    Q_EMIT newMessage(createMessageObject());
 #endif
 }
 
@@ -116,7 +118,7 @@ void KSMessageBox::info(const QString &message, const QString &title, quint32 ti
     setupTimeout(timeout);
     open();
 
-    emit newMessage(createMessageObject());
+    Q_EMIT newMessage(createMessageObject());
 
 
 #endif
@@ -157,6 +159,7 @@ void KSMessageBox::setupTimeout(quint32 timeout)
 
 void KSMessageBox::reset()
 {
+    m_ResponseInProgress = false;
     m_ProgressTimer.stop();
     resetTimeout();
 
@@ -200,7 +203,7 @@ void KSMessageBox::questionYesNo(const QString &message, const QString &title, q
 
     open();
 
-    emit newMessage(createMessageObject());
+    Q_EMIT newMessage(createMessageObject());
 }
 
 void KSMessageBox::warningContinueCancel(const QString &message, const QString &title, quint32 timeout,
@@ -230,7 +233,7 @@ void KSMessageBox::warningContinueCancel(const QString &message, const QString &
 
     open();
 
-    emit newMessage(createMessageObject());
+    Q_EMIT newMessage(createMessageObject());
 }
 
 void KSMessageBox::transient(const QString &message, const QString &title)
@@ -282,7 +285,7 @@ QJsonObject KSMessageBox::createMessageObject()
     message.insert("icon", icon());
     message.insert("timeout", static_cast<int32_t>(m_Timeout));
 
-    for (const auto oneButton : findChildren<QPushButton*>())
+    for (const auto oneButton : findChildren<QPushButton * >())
     {
         buttons.append(oneButton->text());
         if (oneButton == defaultButton())
@@ -296,12 +299,26 @@ QJsonObject KSMessageBox::createMessageObject()
 
 bool KSMessageBox::selectResponse(const QString &button)
 {
-    for (const auto oneButton : findChildren<QPushButton*>())
+    // Ignore responses when no dialog is currently shown. The message box is a
+    // reused singleton, so the buttons of a previously dismissed dialog linger as
+    // children; clicking one of those would re-emit accepted()/rejected() and could
+    // tear down widgets while their signals are still being processed.
+    if (!isVisible())
+        return false;
+
+    // Ignore duplicate or re-entrant responses. animateClick() dismisses the dialog
+    // asynchronously, so a second response (e.g. a remote EkosLive client sending
+    // dialog_get_response repeatedly) could arrive before the dialog hides.
+    if (m_ResponseInProgress)
+        return false;
+
+    for (const auto oneButton : findChildren<QPushButton * >())
     {
         const QString buttonText = oneButton->text().remove("&");
 
         if (button == buttonText)
         {
+            m_ResponseInProgress = true;
             oneButton->animateClick();
             return true;
         }

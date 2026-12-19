@@ -2,13 +2,13 @@
 
 .optional-on-forked-repository:
   rules:
-    - if: $CI_PROJECT_NAMESPACE !~ "education"
+    - if: $CI_PROJECT_NAMESPACE !~ /education/
       when: manual
       allow_failure: true
 
 .optional-on-draft-merge-requests:
   rules:
-    - if: $CI_MERGE_REQUEST_DRAFT == "true" || $CI_MERGE_REQUEST_TITLE =~ "Draft"
+    - if: $CI_MERGE_REQUEST_DRAFT == "true"
       when: manual
       allow_failure: true
 
@@ -16,6 +16,7 @@
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule"
       when: manual
+      allow_failure: true
 
 .always-on-scheduled-pipeline:
   rules:

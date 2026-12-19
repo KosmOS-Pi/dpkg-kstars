@@ -68,8 +68,8 @@ class INDIListener : public QObject
             return m_Devices.size();
         }
 
-    public slots:
-        void processDevice(DeviceInfo *dv);
+    public Q_SLOTS:
+        void processDevice(const QSharedPointer<DeviceInfo> &dv);
         void removeDevice(const QString &deviceName);
 
         void registerProperty(INDI::Property prop);
@@ -88,7 +88,7 @@ class INDIListener : public QObject
         QList<QSharedPointer<ISD::GenericDevice>> m_Devices;
 
 
-    signals:
+    Q_SIGNALS:
         void newDevice(const QSharedPointer<ISD::GenericDevice> &device);
         void deviceRemoved(const QSharedPointer<ISD::GenericDevice> &device);
 };

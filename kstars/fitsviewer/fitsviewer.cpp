@@ -41,9 +41,9 @@
 bool FITSViewer::m_BlinkBusy = false;
 
 QList<KLocalizedString> FITSViewer::filterTypes = {ki18n("Auto Stretch"), ki18n("High Contrast"), ki18n("Equalize"),
-                                                   ki18n("High Pass"), ki18n("Median"), ki18n("Gaussian blur"), ki18n("Rotate Right"), ki18n("Rotate Left"), ki18n("Flip Horizontal"),
-                                                   ki18n("Flip Vertical")
-                                                  };
+    ki18n("High Pass"), ki18n("Median"), ki18n("Gaussian blur"), ki18n("Rotate Right"), ki18n("Rotate Left"), ki18n("Flip Horizontal"),
+    ki18n("Flip Vertical")
+};
 
 FITSViewer::FITSViewer(QWidget *parent, Mode mode) : KXmlGuiWindow(parent), m_Mode(mode)
 
@@ -62,7 +62,7 @@ FITSViewer::FITSViewer(QWidget *parent, Mode mode) : KXmlGuiWindow(parent), m_Mo
     // Since QSharedPointer is managing it, do not delete automatically.
     setAttribute(Qt::WA_DeleteOnClose, false);
 
-    fitsTabWidget   = new QTabWidget(this);
+    fitsTabWidget = new QTabWidget(this);
     undoGroup = new QUndoGroup(this);
 
     lastURL = QUrl(QDir::homePath());
@@ -133,15 +133,23 @@ FITSViewer::FITSViewer(QWidget *parent, Mode mode) : KXmlGuiWindow(parent), m_Mo
     action->setIcon(QIcon::fromTheme("document-open"));
 
     action = actionCollection()->addAction("blink");
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    actionCollection()->setDefaultShortcut(action, QKeySequence(QKeyCombination(Qt::CTRL | Qt::ALT, Qt::Key_O)));
+#else
     actionCollection()->setDefaultShortcut(action, QKeySequence(Qt::CTRL | Qt::Key_O | Qt::AltModifier));
+#endif
     action->setText(i18n("Open/Blink Directory"));
     connect(action, &QAction::triggered, this, &FITSViewer::blink);
 
-#if defined(HAVE_CFITSIO) && defined(HAVE_WCSLIB) && defined(HAVE_OPENCV)
+#if defined(HAVE_CFITSIO)
     if (m_Mode == Mode::LiveStacking)
     {
         action = actionCollection()->addAction("live_stacker");
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        actionCollection()->setDefaultShortcut(action, QKeySequence(QKeyCombination(Qt::CTRL | Qt::SHIFT, Qt::Key_K)));
+#else
         actionCollection()->setDefaultShortcut(action, QKeySequence(Qt::CTRL | Qt::Key_K | Qt::SHIFT));
+#endif
         action->setText(i18n("Live Stacker..."));
         connect(action, &QAction::triggered, this, &FITSViewer::stack);
     }
@@ -293,7 +301,11 @@ FITSViewer::FITSViewer(QWidget *parent, Mode mode) : KXmlGuiWindow(parent), m_Mo
     connect(action, &QAction::triggered, this, &FITSViewer::nextTab);
 
     action = actionCollection()->addAction("previous_tab");
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    actionCollection()->setDefaultShortcut(action, QKeySequence(QKeyCombination(Qt::CTRL | Qt::SHIFT, Qt::Key_Tab)));
+#else
     actionCollection()->setDefaultShortcut(action, QKeySequence(Qt::CTRL | Qt::Key_Tab | Qt::ShiftModifier));
+#endif
     action->setText(i18n("Previous Tab"));
     connect(action, &QAction::triggered, this, &FITSViewer::previousTab);
 
@@ -308,12 +320,20 @@ FITSViewer::FITSViewer(QWidget *parent, Mode mode) : KXmlGuiWindow(parent), m_Mo
     connect(action, &QAction::triggered, this, &FITSViewer::previousBlink);
 
     action = actionCollection()->addAction("zoom_all_in");
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    actionCollection()->setDefaultShortcut(action, QKeySequence(QKeyCombination(Qt::CTRL | Qt::ALT, Qt::Key_Plus)));
+#else
     actionCollection()->setDefaultShortcut(action, QKeySequence(Qt::CTRL | Qt::Key_Plus | Qt::AltModifier));
+#endif
     action->setText(i18n("Zoom all tabs in"));
     connect(action, &QAction::triggered, this, &FITSViewer::ZoomAllIn);
 
     action = actionCollection()->addAction("zoom_all_out");
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    actionCollection()->setDefaultShortcut(action, QKeySequence(QKeyCombination(Qt::CTRL | Qt::ALT, Qt::Key_Minus)));
+#else
     actionCollection()->setDefaultShortcut(action, QKeySequence(Qt::CTRL | Qt::Key_Minus | Qt::AltModifier));
+#endif
     action->setText(i18n("Zoom all tabs out"));
     connect(action, &QAction::triggered, this, &FITSViewer::ZoomAllOut);
 
@@ -324,7 +344,7 @@ FITSViewer::FITSViewer(QWidget *parent, Mode mode) : KXmlGuiWindow(parent), m_Mo
     action->setCheckable(true);
     connect(action, &QAction::triggered, this, &FITSViewer::toggleStars);
 
-#ifdef HAVE_DATAVISUALIZATION
+#ifdef HAVE_QTGRAPHS
     action = actionCollection()->addAction("toggle_3D_graph");
     action->setIcon(QIcon::fromTheme("star_profile", QIcon(":/icons/star_profile.svg")));
     action->setText(i18n("View 3D Graph"));
@@ -348,7 +368,7 @@ FITSViewer::FITSViewer(QWidget *parent, Mode mode) : KXmlGuiWindow(parent), m_Mo
     createGUI("fitsviewerui.rc");
 
     QString title = (m_Mode == Mode::LiveStacking) ? i18nc("@title:window", "KStars Live Stacker") :
-                                                     i18nc("@title:window", "KStars FITS Viewer");
+                    i18nc("@title:window", "KStars FITS Viewer");
     setWindowTitle(title);
 
     /* initially resize in accord with KDE rules */
@@ -445,7 +465,7 @@ void FITSViewer::closeEvent(QCloseEvent * /*event*/)
         }
     }
 
-    emit terminated();
+    Q_EMIT terminated();
 
     if (m_Mode == Mode::LiveStacking)
         qApp->quit();
@@ -635,7 +655,7 @@ void FITSViewer::loadFiles()
         QApplication::restoreOverrideCursor();
         led.setColor(Qt::red);
         m_Tabs.removeLast();
-        emit failed(errorMessage);
+        Q_EMIT failed(errorMessage);
         if (m_Tabs.size() == 0)
         {
             // Close FITS Viewer and let KStars know it is no longer needed in memory.
@@ -649,7 +669,10 @@ void FITSViewer::loadFiles()
     connect(tab, &FITSTab::loaded, this, [ = ]()
     {
         if (addFITSCommon(m_Tabs.last(), imageName, FITS_NORMAL, ""))
-            emit loaded(fitsID++);
+        {
+            Q_EMIT loaded(fitsID++);
+            Q_EMIT fileLoaded(imageName);
+        }
         else
             m_Tabs.removeLast();
 
@@ -658,6 +681,12 @@ void FITSViewer::loadFiles()
     });
 
     tab->loadFile(imageName, FITS_NORMAL, FITS_NONE);
+}
+
+void FITSViewer::openFiles(const QList<QUrl> &urls)
+{
+    m_urls = m_urls + urls;
+    loadFiles();
 }
 
 int FITSViewer::loadFile(const QUrl &imageName, FITSMode mode, FITSScale filter, const QString &previewText)
@@ -675,7 +704,7 @@ int FITSViewer::loadFile(const QUrl &imageName, FITSMode mode, FITSScale filter,
         QApplication::restoreOverrideCursor();
         led.setColor(Qt::red);
         m_Tabs.removeLast();
-        emit failed(errorMessage);
+        Q_EMIT failed(errorMessage);
         if (m_Tabs.size() == 0)
         {
             // Close FITS Viewer and let KStars know it is no longer needed in memory.
@@ -686,7 +715,10 @@ int FITSViewer::loadFile(const QUrl &imageName, FITSMode mode, FITSScale filter,
     connect(tab, &FITSTab::loaded, this, [ = ]()
     {
         if (addFITSCommon(m_Tabs.last(), imageName, mode, previewText))
-            emit loaded(fitsID++);
+        {
+            Q_EMIT loaded(fitsID++);
+            Q_EMIT fileLoaded(imageName);
+        }
         else
             m_Tabs.removeLast();
     });
@@ -711,7 +743,7 @@ bool FITSViewer::loadData(const QSharedPointer<FITSData> &data, const QUrl &imag
         QApplication::restoreOverrideCursor();
         led.setColor(Qt::red);
         m_Tabs.removeLast();
-        emit failed(errorMessage);
+        Q_EMIT failed(errorMessage);
         if (m_Tabs.size() == 0)
         {
             // Close FITS Viewer and let KStars know it is no longer needed in memory.
@@ -763,7 +795,7 @@ void FITSViewer::updateFile(const QUrl &imageName, int fitsUID, FITSScale filter
     if (tab.isNull())
     {
         QString message = i18n("Cannot find tab with UID %1 in the FITS Viewer", fitsUID);
-        emit failed(message);
+        Q_EMIT failed(message);
         updateBusy = false;
         return;
     }
@@ -778,7 +810,7 @@ void FITSViewer::updateFile(const QUrl &imageName, int fitsUID, FITSScale filter
         if (updateFITSCommon(tab, imageName))
         {
             QObject::disconnect(*conn);
-            emit loaded(tab->getUID());
+            Q_EMIT loaded(tab->getUID());
             updateBusy = false;
         }
     });
@@ -886,7 +918,7 @@ void FITSViewer::tabFocusUpdated(int currentIndex)
 
         if (debayerDialog)
         {
-            BayerParams param;
+            BayerParameters param;
             view->imageData()->getBayerParams(&param);
             debayerDialog->setBayerParams(&param);
         }
@@ -936,7 +968,7 @@ QList<QString> findAllImagesBelowDir(const QDir &topDir)
         auto dir = dirs.back();
         dirs.removeLast();
         auto list = dir.entryInfoList( nameFilter, filter );
-        foreach( const QFileInfo &entry,  list)
+        for (auto entry : list)
         {
             if( entry.isDir() )
                 dirs.push_back(entry.filePath());
@@ -972,8 +1004,21 @@ void FITSViewer::blink()
         m_BlinkBusy = false;
         return;
     }
-    QString topDir = selected[0];
 
+    loadBlinkDirectory(selected[0]);
+}
+
+void FITSViewer::blinkDirectory(const QString &topDirPath)
+{
+    if (m_BlinkBusy)
+        return;
+    m_BlinkBusy = true;
+
+    loadBlinkDirectory(topDirPath);
+}
+
+void FITSViewer::loadBlinkDirectory(const QString &topDir)
+{
     auto allImages = findAllImagesBelowDir(QDir(topDir));
     if (allImages.size() == 0)
     {
@@ -1096,7 +1141,7 @@ void FITSViewer::openFile()
     QFileDialog dialog(KStars::Instance(), i18nc("@title:window", "Open Image"));
     dialog.setFileMode(QFileDialog::ExistingFiles);
     dialog.setDirectoryUrl(lastURL);
-    dialog.setNameFilter("Images (*.fits *.fits.fz *.fit *.fts *.xisf "
+    dialog.setNameFilter("Images (*.fits *.fits.fz *.fits.gz *.fit *.fts *.xisf *.xisf.gz "
                          "*.jpg *.jpeg *.png *.gif *.bmp "
                          "*.cr2 *.cr3 *.crw *.nef *.raf *.dng *.arw *.orf)");
     if (!dialog.exec())
@@ -1116,15 +1161,15 @@ void FITSViewer::openFile()
 // Launch the Live Stacking functionality...
 void FITSViewer::stack()
 {
-#if defined(HAVE_CFITSIO) && defined(HAVE_WCSLIB) && defined(HAVE_OPENCV)
+#if defined(HAVE_CFITSIO)
     if (m_StackBusy)
         return;
     m_StackBusy = true;
 
-    setWindowTitle(i18nc("@title:window", "KStars Live Stacker (BETA)"));
+    setWindowTitle(i18nc("@title:window", "KStars Live Stacker"));
     qCDebug(KSTARS_FITS) << "OpenCV Optimized: " << cv::useOptimized();
     qCDebug(KSTARS_FITS) << QString("Live Stacker running openCV on %1 threads. SIMD Features enabled: %2")
-                                .arg(cv::getNumThreads()).arg(QString::fromStdString(cv::getCPUFeaturesLine()));
+                         .arg(cv::getNumThreads()).arg(QString::fromStdString(cv::getCPUFeaturesLine()));
 
     QString topDir = QDir::homePath();
     QString filePath = lastURL.path();
@@ -1161,8 +1206,9 @@ void FITSViewer::stack()
         }
         m_StackBusy = false;
     });
+
     tab->initStack(topDir, FITS_LIVESTACKING, FITS_NONE);
-#endif // defined(HAVE_CFITSIO) && defined(HAVE_WCSLIB) && defined(HAVE_OPENCV)
+#endif // defined(HAVE_CFITSIO)
 }
 
 // Called when a stacking operation is in motion...
@@ -1214,6 +1260,15 @@ void FITSViewer::stackCancelled(const int tabUID)
     int tabIndex = fitsTabWidget->indexOf(tab);
     if (tabIndex >= 0)
         fitsTabWidget->setTabText(tabIndex, tab->getTabTitle());
+}
+
+// Create singleton webcast object shared amongst all LiveStackers in the FITSViewer
+LiveStackWebcast* FITSViewer::getLiveStackWebcast()
+{
+    if (!m_LiveStackWebcast)
+        m_LiveStackWebcast = new LiveStackWebcast(this);
+
+    return m_LiveStackWebcast;
 }
 
 void FITSViewer::saveFile()
@@ -1294,7 +1349,7 @@ void FITSViewer::debayerFITS()
     QSharedPointer<FITSView> view;
     if (getCurrentView(view))
     {
-        BayerParams param;
+        BayerParameters param;
         view->imageData()->getBayerParams(&param);
         debayerDialog->setBayerParams(&param);
         debayerDialog->show();
@@ -1468,7 +1523,7 @@ void FITSViewer::closeTab(int index)
         saveFileAsAction->setEnabled(false);
     }
 
-    emit closed(UID);
+    Q_EMIT closed(UID);
 }
 
 /**
@@ -1625,7 +1680,7 @@ void FITSViewer::customROIInputWindow()
             botRight.setX((botRight.x() + newwidth / 2));
             botRight.setY((botRight.y() + newheight / 2));
 
-            emit currentView->setRubberBand(QRect(topLeft, botRight));
+            Q_EMIT currentView->setRubberBand(QRect(topLeft, botRight));
             currentView->processRectangle(topLeft, botRight, true);
         }
     }
@@ -1837,7 +1892,7 @@ bool FITSViewer::getView(int fitsUID, QSharedPointer<FITSView> &view)
 
 bool FITSViewer::getCurrentView(QSharedPointer<FITSView> &view)
 {
-    if (m_Tabs.empty() || fitsTabWidget->currentIndex() >= m_Tabs.count())
+    if (m_Tabs.empty() || fitsTabWidget->currentIndex() < 0 || fitsTabWidget->currentIndex() >= m_Tabs.count())
         return false;
 
     view = m_Tabs[fitsTabWidget->currentIndex()]->getView();

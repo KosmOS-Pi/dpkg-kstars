@@ -21,10 +21,10 @@ class KSPlanetBase;
 
 class PlanetViewerUI : public QFrame, public Ui::PlanetViewer
 {
-    Q_OBJECT
+        Q_OBJECT
 
-  public:
-    explicit PlanetViewerUI(QWidget *parent = nullptr);
+    public:
+        explicit PlanetViewerUI(QWidget *parent = nullptr);
 };
 
 /**
@@ -36,41 +36,60 @@ class PlanetViewerUI : public QFrame, public Ui::PlanetViewer
  */
 class PlanetViewer : public QDialog
 {
-    Q_OBJECT
+        Q_OBJECT
 
-  public:
-    explicit PlanetViewer(QWidget *parent = nullptr);
+    public:
+        explicit PlanetViewer(QWidget *parent = nullptr);
 
-    inline QString centerPlanet() const { return CenterPlanet; }
-    inline void setCenterPlanet(const QString &cp) { CenterPlanet = cp; }
+        inline QString centerPlanet() const
+        {
+            return CenterPlanet;
+        }
+        inline void setCenterPlanet(const QString &cp)
+        {
+            CenterPlanet = cp;
+        }
 
-    inline KPlotObject *planetObject(uint i) const { return planet[i]; }
-    QString planetName(uint i) const;
+        /** @return the number of planets shown in the viewer. */
+        inline int planetCount() const
+        {
+            return PlanetList.count();
+        }
 
-  protected:
-    void keyPressEvent(QKeyEvent *e) override;
-    void paintEvent(QPaintEvent *) override;
+        /**
+         * @return the plot object of planet @p i, or nullptr if @p i is out of range or the
+         * plot objects are not created yet.
+         */
+        inline KPlotObject *planetObject(uint i) const
+        {
+            return (i < uint(PlanetList.count())) ? planet[i] : nullptr;
+        }
+        QString planetName(uint i) const;
 
-  private slots:
-    void initPlotObjects();
-    void tick();
-    void setTimeScale(float);
-    void slotChangeDate();
-    void slotRunClock();
-    void slotToday();
-    void slotCloseWindow();
+    protected:
+        void keyPressEvent(QKeyEvent *e) override;
+        void paintEvent(QPaintEvent *) override;
 
-  private:
-    void updatePlanets();
+    private Q_SLOTS:
+        void initPlotObjects();
+        void tick();
+        void setTimeScale(float);
+        void slotChangeDate();
+        void slotRunClock();
+        void slotToday();
+        void slotCloseWindow();
 
-    PlanetViewerUI *pw { nullptr };
-    KStarsDateTime ut;
-    double scale { 0 };
-    bool isClockRunning { false };
-    QTimer tmr;
-    int UpdateInterval[9], LastUpdate[9];
-    QString CenterPlanet;
-    QList<KSPlanetBase *> PlanetList;
-    KPlotObject *ksun { nullptr };
-    KPlotObject *planet[9] { nullptr };
+    private:
+        void updatePlanets();
+
+        PlanetViewerUI *pw { nullptr };
+        KStarsDateTime ut;
+        double scale { 0 };
+        bool isClockRunning { false };
+        QTimer tmr;
+        int UpdateInterval[9], LastUpdate[9];
+        QString CenterPlanet;
+        QList<KSPlanetBase *> PlanetList;
+        KPlotObject *ksun { nullptr };
+        KPlotObject *planet[9] { nullptr };
 };

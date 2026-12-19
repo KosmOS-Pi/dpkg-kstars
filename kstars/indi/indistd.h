@@ -9,11 +9,14 @@
 #pragma once
 
 #include "indicommon.h"
+#include "indiparkstate.h"
 
 #include <indiproperty.h>
 #include <basedevice.h>
 
+#include <QDateTime>
 #include <QObject>
+#include <QPointer>
 #include <QVariant>
 #include <QJsonArray>
 
@@ -35,8 +38,6 @@ using Properties = INDI::BaseDevice::Properties;
 namespace ISD
 {
 
-typedef enum { PARK_UNKNOWN, PARK_PARKED, PARK_PARKING, PARK_UNPARKING, PARK_UNPARKED, PARK_ERROR } ParkStatus;
-
 // Create instances as per driver interface.
 class ConcreteDevice;
 class Mount;
@@ -50,6 +51,7 @@ class Weather;
 class AdaptiveOptics;
 class DustCap;
 class LightBox;
+class PAC;
 class Detector;
 class Rotator;
 class Spectrograph;
@@ -123,7 +125,7 @@ class GenericDevice : public GDInterface
         Q_PROPERTY(bool connected READ isConnected)
 
     public:
-        explicit GenericDevice(DeviceInfo &idv, ClientManager *cm, QObject *parent = nullptr);
+        explicit GenericDevice(const QSharedPointer<DeviceInfo> &idv, ClientManager *cm, QObject *parent = nullptr);
         virtual ~GenericDevice() override;
 
         virtual void registerProperty(INDI::Property prop) override;
@@ -149,7 +151,7 @@ class GenericDevice : public GDInterface
         {
             return m_DriverInfo;
         }
-        virtual DeviceInfo *getDeviceInfo() const
+        virtual QSharedPointer<DeviceInfo> getDeviceInfo() const
         {
             return m_DeviceInfo;
         }
@@ -166,6 +168,14 @@ class GenericDevice : public GDInterface
             return m_DriverVersion;
         }
 
+        /**
+         * @brief reportedTime The last time the driver reported in TIME_UTC, and when it arrived, by the clock of
+         * this computer. Most drivers report their time once, e.g. when KStars sends it, so compare the two
+         * rather than the reported time with the current time.
+         * @return false if the driver has not reported a valid time
+         */
+        bool reportedTime(QDateTime &reported, QDateTime &received) const;
+
         virtual bool setConfig(INDIConfig tConfig);
         virtual bool wasConfigLoaded() const;
         virtual bool isConnected() const
@@ -180,10 +190,7 @@ class GenericDevice : public GDInterface
         {
             return m_BaseDevice;
         }
-        ClientManager *getClientManager() const
-        {
-            return m_ClientManager;
-        }
+        ClientManager *getClientManager() const;
         virtual bool getMinMaxStep(const QString &propName, const QString &elementName, double *min, double *max,
                                    double *step);
         virtual IPState getState(const QString &propName);
@@ -215,6 +222,7 @@ class GenericDevice : public GDInterface
         ISD::AdaptiveOptics *getAdaptiveOptics();
         ISD::DustCap *getDustCap();
         ISD::LightBox *getLightBox();
+        ISD::PAC *getPAC();
         ISD::Detector *getDetector();
         ISD::Rotator *getRotator();
         ISD::Spectrograph *getSpectrograph();
@@ -225,7 +233,7 @@ class GenericDevice : public GDInterface
         Q_SCRIPTABLE Q_NOREPLY void Disconnect();
         bool setProperty(QObject *);
 
-    protected slots:
+    protected Q_SLOTS:
         virtual void resetWatchdog();
 
     protected:
@@ -240,18 +248,19 @@ class GenericDevice : public GDInterface
         void handleTimeout();
         void checkTimeUpdate();
         void checkLocationUpdate();
+        void syncTimeLocation();
 
     protected:
         uint32_t m_DriverInterface { 0 };
         QString m_DriverVersion;
         QMap<uint32_t, QSharedPointer<ConcreteDevice >> m_ConcreteDevices;
 
-    signals:
+    Q_SIGNALS:
         void Connected();
         void Disconnected();
 
         void propertyUpdated(INDI::Property prop);
-        void messageUpdated(int messageID);
+        void messageUpdated(const QString &messageText);
 
         void interfaceDefined();
         void systemPortDetected();
@@ -271,6 +280,7 @@ class GenericDevice : public GDInterface
         void newAdaptiveOptics(AdaptiveOptics *device);
         void newDustCap(DustCap *device);
         void newLightBox(LightBox *device);
+        void newPAC(PAC *device);
         void newDetector(Detector *device);
         void newRotator(Rotator *device);
         void newSpectrograph(Spectrograph *device);
@@ -291,11 +301,19 @@ class GenericDevice : public GDInterface
         static void registerDBusType();
         bool m_Connected { false };
         bool m_Ready {false};
+        bool m_TimeSynced {false};
+        bool m_LocationSynced {false};
+        uint8_t m_TimeSyncRetries {0};
+        /// Last valid TIME_UTC from the driver, and when it arrived (UTC of this computer)
+        QDateTime m_ReportedUTC;
+        QDateTime m_ReportedUTCReceived;
+        void recordReportedTime(const INDI::PropertyText &tvp);
+        uint8_t m_LocationSyncRetries {0};
         QString m_Name;
         QSharedPointer<DriverInfo> m_DriverInfo;
-        DeviceInfo *m_DeviceInfo { nullptr };
+        QSharedPointer<DeviceInfo> m_DeviceInfo;
         INDI::BaseDevice m_BaseDevice;
-        ClientManager *m_ClientManager { nullptr };
+        QPointer<ClientManager> m_ClientManager;
         QTimer *watchDogTimer { nullptr };
         QTimer *m_ReadyTimer {nullptr};
         QTimer *m_TimeUpdateTimer {nullptr};

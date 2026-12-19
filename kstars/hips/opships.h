@@ -15,18 +15,18 @@ class FileDownloader;
 
 class OpsHIPSDisplay : public QFrame, public Ui::OpsHIPSDisplay
 {
-    Q_OBJECT
+        Q_OBJECT
 
-  public:
-    explicit OpsHIPSDisplay();
+    public:
+        explicit OpsHIPSDisplay();
 };
 
 class OpsHIPSCache : public QFrame, public Ui::OpsHIPSCache
 {
-    Q_OBJECT
+        Q_OBJECT
 
-  public:
-    explicit OpsHIPSCache();
+    public:
+        explicit OpsHIPSCache();
 };
 
 /**
@@ -38,30 +38,36 @@ class OpsHIPSCache : public QFrame, public Ui::OpsHIPSCache
  */
 class OpsHIPS : public QFrame, public Ui::OpsHIPS
 {
-    Q_OBJECT
+        Q_OBJECT
 
-  public:
-    explicit OpsHIPS();
-    virtual ~OpsHIPS() override = default;
+    public:
+        explicit OpsHIPS();
+        virtual ~OpsHIPS() override = default;
 
-  public slots:
-    void slotRefresh();    
+    public Q_SLOTS:
+        void slotRefresh();
 
-  protected slots:
-    void downloadReady();
-    void downloadError(const QString &errorString);
-    void previewReady();
-    void slotItemUpdated(QListWidgetItem *item);
-    void slotItemClicked(QListWidgetItem *item);
+    protected Q_SLOTS:
+        void downloadReady();
+        void downloadError(const QString &errorString);
+        void previewReady();
+        void slotItemUpdated(QListWidgetItem *item);
+        void slotItemClicked(QListWidgetItem *item);
+        void slotFilterChanged(const QString &text);
 
-  private:
+    private:
 
-    void setPreview(const QString &id, const QString &url);
+        void setPreview(const QString &id, const QString &url);
+        /** @brief requestSources Download the HiPS source list from the current MocServer. */
+        void requestSources();
 
-    KConfigDialog *m_ConfigDialog { nullptr };
-    FileDownloader *downloadJob { nullptr };
-    FileDownloader *previewJob { nullptr };
+        KConfigDialog *m_ConfigDialog { nullptr };
+        FileDownloader *downloadJob { nullptr };
+        FileDownloader *previewJob { nullptr };
 
-    QList<QMap<QString,QString>> sources;
-    bool dirty { false };
+        QList<QMap<QString, QString>> sources;
+        // MocServer base URLs and the one being tried
+        QStringList m_MocServerUrls;
+        int m_MocServerIndex { 0 };
+        bool dirty { false };
 };

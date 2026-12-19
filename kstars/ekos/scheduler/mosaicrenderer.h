@@ -21,15 +21,15 @@ class MosaicRenderer : public QObject
         explicit MosaicRenderer();
         bool render(uint16_t w, uint16_t h, QImage *image, const Projector *m_proj);
 
-    signals:
+    Q_SIGNALS:
 
-    public slots:
+    public Q_SLOTS:
 
     private:
 
-      Projector *m_Projecter {nullptr};
-      MosaicTilesManager *m_TilesManager {nullptr};
+        Projector *m_Projecter {nullptr};
+        MosaicTilesManager *m_TilesManager {nullptr};
 
-      QGraphicsScene m_TilesScene;
+        QGraphicsScene m_TilesScene;
 };
 }

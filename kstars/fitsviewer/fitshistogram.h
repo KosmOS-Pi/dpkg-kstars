@@ -64,7 +64,7 @@ class FITSHistogram : public QDialog
         void showEvent(QShowEvent * event) override;
         void driftMouseOverLine(QMouseEvent * event);
 
-    public slots:
+    public Q_SLOTS:
         void applyScale();
         void resizePlot();
 
@@ -104,7 +104,8 @@ class FITSHistogram : public QDialog
 class FITSHistogramCommand : public QUndoCommand
 {
     public:
-        FITSHistogramCommand(QWidget * parent, FITSHistogram * inHisto, FITSScale newType, const QVector<double> &lmin, const QVector<double> &lmax);
+        FITSHistogramCommand(QWidget * parent, FITSHistogram * inHisto, FITSScale newType, const QVector<double> &lmin,
+                             const QVector<double> &lmax);
         virtual ~FITSHistogramCommand();
 
         virtual void redo() override;

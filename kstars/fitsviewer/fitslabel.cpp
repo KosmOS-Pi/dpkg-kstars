@@ -6,6 +6,7 @@
 */
 
 #include "fitslabel.h"
+#include "qtcompat.h"
 
 #include "config-kstars.h"
 
@@ -95,8 +96,8 @@ void FITSLabel::mouseReleaseEvent(QMouseEvent *e)
 {
     float scale = (view->getCurrentZoom() / ZOOM_DEFAULT);
 
-    double x = round(e->x() / scale);
-    double y = round(e->y() / scale);
+    double x = round(QtCompat::mouseX(e) / scale);
+    double y = round(QtCompat::mouseY(e) / scale);
 
     m_p2.setX(x);//record second point for selection Rectangle
     m_p2.setY(y);
@@ -108,21 +109,21 @@ void FITSLabel::mouseReleaseEvent(QMouseEvent *e)
         if( isRoiSelected && view->isSelectionRectShown())
         {
             QRect roiRaw = roiRB->geometry();
-            emit rectangleSelected(roiRaw.topLeft() / prevscale, roiRaw.bottomRight() / prevscale, true);
-            // updateROIToolTip(e->globalPos());
+            Q_EMIT rectangleSelected(roiRaw.topLeft() / prevscale, roiRaw.bottomRight() / prevscale, true);
+            // updateROIToolTip(e->globalPosition().toPoint());
             updatePersistentRoiLabel(roiRB->geometry());
         }
         if( e->modifiers () == Qt::ShiftModifier && view->isSelectionRectShown())
         {
             QRect roiRaw = roiRB->geometry();
-            emit rectangleSelected(roiRaw.topLeft() / prevscale, roiRaw.bottomRight() / prevscale, true);
-            // updateROIToolTip(e->globalPos());
+            Q_EMIT rectangleSelected(roiRaw.topLeft() / prevscale, roiRaw.bottomRight() / prevscale, true);
+            // updateROIToolTip(e->globalPosition().toPoint());
             updatePersistentRoiLabel(roiRB->geometry());
         }
         isRoiSelected = false;
         // Only process the circle if relevant to Catalog Objects and a query is not already in progress
         if (view->showObjects && !view->m_ImageData->getCatQueryInProgress() && e->modifiers () == Qt::ShiftModifier)
-            emit circleSelected(m_p1, m_p2);
+            Q_EMIT circleSelected(m_p1, m_p2);
     }
 
 }
@@ -131,7 +132,7 @@ void FITSLabel::leaveEvent(QEvent *e)
 {
     Q_UNUSED(e)
     view->updateMagnifyingGlass(-1, -1);
-    emit mouseOverPixel(-1, -1);
+    Q_EMIT mouseOverPixel(-1, -1);
 }
 
 /**
@@ -140,6 +141,8 @@ If you are in the dragMouse mode and the mousebutton is pressed, The method chec
 between the location of the last point stored and the current event point to see how the mouse has moved.
 Then it moves the scrollbars and thus the view to the right location.
 Then it stores the current point so next time it can do it again.
+
+*** MAKE SURE ANY CHANGES TO THIS FUNCTION CONSISTENTLY UNLOCK THE MUTEX
  */
 void FITSLabel::mouseMoveEvent(QMouseEvent *e)
 {
@@ -147,15 +150,20 @@ void FITSLabel::mouseMoveEvent(QMouseEvent *e)
     if (imageData.isNull())
         return;
 
+    // For LiveStacker there is a mutex on the image buffer. Don't access whilst the buffer is being updated to
+    // prevent SEGV. Just ignore the mouse event to prevent GUI lag.
+    if (!imageData->mutex()->tryLock())
+        return;
+
     float scale = (view->getCurrentZoom() / ZOOM_DEFAULT);
 
-    double x = round(e->x() / scale);
-    double y = round(e->y() / scale);
+    double x = round(QtCompat::mouseX(e) / scale);
+    double y = round(QtCompat::mouseY(e) / scale);
 
     //Panning
     if (e->modifiers() != Qt::ShiftModifier  && view->getCursorMode() == FITSView::dragCursor && mouseButtonDown  )
     {
-        QPoint newPoint = e->globalPos();
+        QPoint newPoint = QtCompat::mouseGlobalPos(e).toPoint();
         int dx          = newPoint.x() - lastMousePoint.x();
         int dy          = newPoint.y() - lastMousePoint.y();
         view->horizontalScrollBar()->setValue(view->horizontalScrollBar()->value() - dx);
@@ -178,7 +186,7 @@ void FITSLabel::mouseMoveEvent(QMouseEvent *e)
             // Opting to update stats on the go is extremely laggy for large images, only update if small image
             if(!view->isLargeImage())
             {
-                emit rectangleSelected(roiRaw.topLeft() / prevscale, roiRaw.bottomRight() / prevscale, true);
+                Q_EMIT rectangleSelected(roiRaw.topLeft() / prevscale, roiRaw.bottomRight() / prevscale, true);
                 updatePersistentRoiLabel(roiRB->geometry());
             }
         }
@@ -191,7 +199,7 @@ void FITSLabel::mouseMoveEvent(QMouseEvent *e)
             // Opting to update stats on the go is extremely laggy for large images, only update if small image
             if(!view->isLargeImage())
             {
-                emit rectangleSelected(roiRaw.topLeft() / prevscale, roiRaw.bottomRight() / prevscale, true);
+                Q_EMIT rectangleSelected(roiRaw.topLeft() / prevscale, roiRaw.bottomRight() / prevscale, true);
                 updatePersistentRoiLabel(roiRB->geometry());
             }
         }
@@ -200,10 +208,13 @@ void FITSLabel::mouseMoveEvent(QMouseEvent *e)
     uint8_t const *buffer = imageData->getImageBuffer();
 
     if (buffer == nullptr)
+    {
+        imageData->mutex()->unlock();
         return;
+    }
 
-    x = round(e->x() / scale);
-    y = round(e->y() / scale);
+    x = round(QtCompat::mouseX(e) / scale);
+    y = round(QtCompat::mouseY(e) / scale);
 
     if(QGuiApplication::queryKeyboardModifiers().testFlag(Qt::ControlModifier))
         view->updateMagnifyingGlass(x, y);
@@ -213,13 +224,13 @@ void FITSLabel::mouseMoveEvent(QMouseEvent *e)
     x = KSUtils::clamp(x, 1.0, m_Width);
     y = KSUtils::clamp(y, 1.0, m_Height);
 
-    emit newStatus(QString("X:%1 Y:%2").arg(static_cast<int>(x)).arg(static_cast<int>(y)), FITS_POSITION);
+    Q_EMIT newStatus(QString("X:%1 Y:%2").arg(static_cast<int>(x)).arg(static_cast<int>(y)), FITS_POSITION);
 
     // Range is 0 to dim-1 when accessing array
     x -= 1;
     y -= 1;
 
-    emit mouseOverPixel(x, y);
+    Q_EMIT mouseOverPixel(x, y);
 
     int index = y * m_Width + x;
     QString stringValue;
@@ -266,11 +277,15 @@ void FITSLabel::mouseMoveEvent(QMouseEvent *e)
 
     if(view->isSelectionRectShown())
     {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        if (roiRB->geometry().contains(e->position().toPoint()))
+#else
         if (roiRB->geometry().contains(e->pos()))
+#endif
             updatePersistentRoiLabel(roiRB->geometry());
     }
 
-    emit newStatus(stringValue, FITS_VALUE);
+    Q_EMIT newStatus(stringValue, FITS_VALUE);
 
     if (imageData->hasWCS() &&
             !view->isSelectionRectShown() &&
@@ -282,7 +297,7 @@ void FITSLabel::mouseMoveEvent(QMouseEvent *e)
         {
             m_RA = wcsCoord.ra0();
             m_DE = wcsCoord.dec0();
-            emit newStatus(QString("%1 , %2").arg(m_RA.toHMSString(), m_DE.toDMSString()), FITS_WCS);
+            Q_EMIT newStatus(QString("%1 , %2").arg(m_RA.toHMSString(), m_DE.toDMSString()), FITS_WCS);
         }
 
         bool objFound = false;
@@ -290,8 +305,15 @@ void FITSLabel::mouseMoveEvent(QMouseEvent *e)
         {
             if ((std::abs(listObject->x() - x) < 5 / scale) && (std::abs(listObject->y() - y) < 5 / scale))
             {
-                QToolTip::showText(e->globalPos(),
-                                   QToolTip::text() + '\n' + listObject->skyObject()->name() + '\n' + listObject->skyObject()->longname(), this);
+                // Build a fresh tooltip rather than appending to QToolTip::text() --
+                // that returns whatever tooltip is currently on screen, so appending
+                // to it on every mouse-move tick over the same object made the text
+                // grow without bound.
+                SkyObject * hoveredObject = listObject->skyObject();
+                QString objTip = hoveredObject->name();
+                if (hoveredObject->hasLongName() && hoveredObject->longname() != hoveredObject->name())
+                    objTip += '\n' + hoveredObject->longname();
+                QToolTip::showText(QtCompat::mouseGlobalPos(e).toPoint(), objTip, this);
                 objFound = true;
                 break;
             }
@@ -309,17 +331,18 @@ void FITSLabel::mouseMoveEvent(QMouseEvent *e)
         // Don't i18n away HFR: because the RegExp below checks for HFR: to make sure there aren't duplicate strings added.
         QString hfrStr = QString("HFR: %1").arg(HFR, 4, 'f', 2);
         if (tip.isEmpty() || tip == hfrStr)
-            QToolTip::showText(e->globalPos(), hfrStr, this);
+            QToolTip::showText(QtCompat::mouseGlobalPos(e).toPoint(), hfrStr, this);
         else
         {
             QRegularExpression hfrRegEx("HFR\\: \\d+\\.\\d\\d");
             if (tip.contains(hfrRegEx))
-                QToolTip::showText(e->globalPos(), tip.replace(hfrRegEx, hfrStr), this);
+                QToolTip::showText(QtCompat::mouseGlobalPos(e).toPoint(), tip.replace(hfrRegEx, hfrStr), this);
             else
-                QToolTip::showText(e->globalPos(), QToolTip::text() + '\n' + hfrStr, this);
+                QToolTip::showText(QtCompat::mouseGlobalPos(e).toPoint(), QToolTip::text() + '\n' + hfrStr, this);
         }
     }
 
+    imageData->mutex()->unlock();
     e->accept();
 }
 
@@ -335,8 +358,8 @@ void FITSLabel::mousePressEvent(QMouseEvent *e)
 {
     float scale = (view->getCurrentZoom() / ZOOM_DEFAULT);
 
-    double x = round(e->x() / scale);
-    double y = round(e->y() / scale);
+    double x = round(QtCompat::mouseX(e) / scale);
+    double y = round(QtCompat::mouseY(e) / scale);
 
     m_p1.setX(x);//record first point for selection Rectangle
     m_p1.setY(y);
@@ -354,7 +377,7 @@ void FITSLabel::mousePressEvent(QMouseEvent *e)
     if (view->getCursorMode() == FITSView::dragCursor && !isRoiSelected)
     {
         mouseButtonDown = true;
-        lastMousePoint  = e->globalPos();
+        lastMousePoint  = QtCompat::mouseGlobalPos(e).toPoint();
         view->updateMouseCursor();
     }
     else if (e->buttons() & Qt::LeftButton && view->getCursorMode() == FITSView::scopeCursor)
@@ -414,26 +437,26 @@ void FITSLabel::mousePressEvent(QMouseEvent *e)
                         if (action->text().left(12) == "Attach Label")
                             pmenu->removeAction(action);
                     }
-                    pmenu->popup(e->globalPos());
+                    pmenu->popup(QtCompat::mouseGlobalPos(e).toPoint());
                     KStars::Instance()->map()->setClickedObject(object);
                     break;
                 }
             }
         }
 
-        if (fabs(view->markerCrosshair.x() - x) <= 15 && fabs(view->markerCrosshair.y() - y) <= 15)
-            emit markerSelected(0, 0);
+        if (std::abs(view->markerCrosshair.x() - x) <= 15 && std::abs(view->markerCrosshair.y() - y) <= 15)
+            Q_EMIT markerSelected(0, 0);
     }
 #endif
 
     if  (e->buttons() & Qt::LeftButton)
     {
         if (view->getCursorMode() == FITSView::selectCursor)
-            emit pointSelected(x, y);
+            Q_EMIT pointSelected(x, y);
         else if (view->getCursorMode() == FITSView::crosshairCursor)
-            emit pointSelected(x + 5 / scale, y + 5 / scale);
+            Q_EMIT pointSelected(x + 5 / scale, y + 5 / scale);
         else if (view->showObjects)
-            emit highlightSelected(x, y);
+            Q_EMIT highlightSelected(x, y);
     }
 }
 
@@ -441,13 +464,13 @@ void FITSLabel::mouseDoubleClickEvent(QMouseEvent *e)
 {
     double x, y;
 
-    x = round(e->x() / (view->getCurrentZoom() / ZOOM_DEFAULT));
-    y = round(e->y() / (view->getCurrentZoom() / ZOOM_DEFAULT));
+    x = round(QtCompat::mouseX(e) / (view->getCurrentZoom() / ZOOM_DEFAULT));
+    y = round(QtCompat::mouseY(e) / (view->getCurrentZoom() / ZOOM_DEFAULT));
 
     x = KSUtils::clamp(x, 1.0, m_Width);
     y = KSUtils::clamp(y, 1.0, m_Height);
 
-    emit markerSelected(x, y);
+    Q_EMIT markerSelected(x, y);
 
     return;
 }
@@ -564,7 +587,8 @@ void FITSLabel::setRubberBand(QRect rect)
 
 void FITSLabel::updatePersistentRoiLabel(const QRect &roiGeometry)
 {
-    if (!view || !view->imageData() || !view->isSelectionRectShown() || !m_roiStatsLabel || roiGeometry.isNull() || roiGeometry.isEmpty())
+    if (!view || !view->imageData() || !view->isSelectionRectShown() || !m_roiStatsLabel || roiGeometry.isNull()
+            || roiGeometry.isEmpty())
     {
         if (m_roiStatsLabel)
             m_roiStatsLabel->hide();
@@ -653,7 +677,7 @@ void FITSLabel::handleImageDataUpdated()
                 // FITSView::processRectangle will call FITSData::calculateROIStatistics()
                 // and then emit FITSView::rectangleUpdated() or FITSView::updated() again.
                 // The third parameter must be true to ensure statistics are calculated.
-                emit rectangleSelected(rawRoiRect.topLeft(), rawRoiRect.bottomRight(), true);
+                Q_EMIT rectangleSelected(rawRoiRect.topLeft(), rawRoiRect.bottomRight(), true);
 
                 // It's expected that after FITSView processes this, it will emit a signal
                 // (like `updated` or `rectangleUpdated`) which will lead to

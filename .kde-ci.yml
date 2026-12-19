@@ -2,24 +2,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 Dependencies:
-- 'on': ['Linux/Qt5', 'FreeBSD/Qt5', 'Windows/Qt5', 'macOS/Qt5']
-  'require':
-    'frameworks/extra-cmake-modules': '@stable'
-    'frameworks/kconfig': '@stable'
-    'frameworks/kguiaddons': '@stable'
-    'frameworks/ki18n': '@stable'
-    'frameworks/kinit': '@stable'
-    'frameworks/kplotting': '@stable'
-
-- 'on': ['Linux/Qt5','Windows/Qt5']
-  'require':
-    'frameworks/breeze-icons': '@stable'
-    'frameworks/kcrash': '@stable'
-    'frameworks/knewstuff': '@stable'
-    'frameworks/knotifications': '@stable'
-    'frameworks/knotifyconfig': '@stable'
-    'frameworks/kxmlgui': '@stable'
-
 - 'on': ['Linux/Qt6', 'FreeBSD/Qt6', 'Windows/Qt6', 'macOS/Qt6']
   'require':
     'frameworks/extra-cmake-modules': '@stable-kf6'
@@ -37,6 +19,10 @@ Dependencies:
     'frameworks/knotifyconfig': '@stable-kf6'
     'frameworks/kxmlgui': '@stable-kf6'
 
+- 'on': ['Linux/Qt6', 'FreeBSD/Qt6', 'macOS/Qt6']
+  'require':
+    'frameworks/kdbusaddons': '@stable-kf6'
+
 #- 'on': ['Android']
 #  'require':
 
@@ -46,5 +32,5 @@ Options:
   allow-failing-tests-on: ['@all']
   setup-dbus-session: True
   setup-x-environment: True
-  cmake-options: '--trace'
   use-ccache: True
+  force-inject-asan: True

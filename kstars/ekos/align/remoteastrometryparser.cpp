@@ -48,7 +48,7 @@ bool RemoteAstrometryParser::startSolver(const QString &filename, const QStringL
     if (fp.open(QIODevice::ReadOnly) == false)
     {
         align->appendLogText(i18n("Cannot open file %1 for reading.", filename));
-        emit solverFailed();
+        Q_EMIT solverFailed();
         return false;
     }
 
@@ -59,7 +59,7 @@ bool RemoteAstrometryParser::startSolver(const QString &filename, const QStringL
     {
         align->appendLogText(i18n("Failed to find solver properties."));
         fp.close();
-        emit solverFailed();
+        Q_EMIT solverFailed();
         return false;
     }
 
@@ -84,7 +84,7 @@ bool RemoteAstrometryParser::startSolver(const QString &filename, const QStringL
     {
         align->appendLogText(i18n("Not enough memory for file %1.", filename));
         fp.close();
-        emit solverFailed();
+        Q_EMIT solverFailed();
         return false;
     }
 
@@ -92,12 +92,24 @@ bool RemoteAstrometryParser::startSolver(const QString &filename, const QStringL
 
     solverRunning = true;
 
-    m_RemoteAstrometry->getDriverInfo()->getClientManager()->startBlob(solverBLOB->getDeviceName(), solverBLOB->getName(),
-            QDateTime::currentDateTimeUtc().toString(Qt::ISODate).remove("Z").toLatin1().constData());
+    // The remote astrometry driver's ClientManager can go null if it was disconnected
+    // concurrently with this solve request; fetch it once and skip the whole BLOB
+    // transfer rather than risk a partially-sent BLOB against a stale pointer.
+    auto clientManager = m_RemoteAstrometry->getDriverInfo()->getClientManager();
+    if (clientManager == nullptr)
+    {
+        align->appendLogText(i18n("Remote astrometry driver is no longer connected."));
+        fp.close();
+        Q_EMIT solverFailed();
+        return false;
+    }
 
-    m_RemoteAstrometry->getDriverInfo()->getClientManager()->sendOneBlob(bp);
+    clientManager->startBlob(solverBLOB->getDeviceName(), solverBLOB->getName(),
+                             QDateTime::currentDateTimeUtc().toString(Qt::ISODate).remove("Z").toLatin1().constData());
 
-    m_RemoteAstrometry->getDriverInfo()->getClientManager()->finishBlob();
+    clientManager->sendOneBlob(bp);
+
+    clientManager->finishBlob();
 
     align->appendLogText(i18n("Starting remote solver..."));
     return true;
@@ -110,7 +122,7 @@ bool RemoteAstrometryParser::sendArgs(const QStringList &args)
     if (!solverSettings)
     {
         align->appendLogText(i18n("Failed to find solver settings."));
-        emit solverFailed();
+        Q_EMIT solverFailed();
         return false;
     }
 
@@ -246,7 +258,7 @@ void RemoteAstrometryParser::checkStatus(INDI::Property prop)
     {
         stopSolver();
         align->appendLogText(i18n("Solver failed. Try again."));
-        emit solverFailed();
+        Q_EMIT solverFailed();
         return;
     }
 }
@@ -284,7 +296,7 @@ void RemoteAstrometryParser::checkResults(INDI::Property prop)
     if (pixscale != -1000 && ra != -1000 && de != -1000 && orientation != -1000)
     {
         stopSolver();
-        emit solverFinished(orientation, ra, de, pixscale, parity != FITSImage::POSITIVE);
+        Q_EMIT solverFinished(orientation, ra, de, pixscale, parity != FITSImage::POSITIVE);
     }
 }
 }

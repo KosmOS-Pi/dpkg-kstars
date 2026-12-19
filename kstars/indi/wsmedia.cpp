@@ -19,8 +19,12 @@ WSMedia::WSMedia(Camera *manager): m_Manager(manager)
 {
     connect(&m_WebSocket, &QWebSocket::connected, this, &WSMedia::onConnected);
     connect(&m_WebSocket, &QWebSocket::disconnected, this, &WSMedia::onDisconnected);
-    connect(&m_WebSocket, static_cast<void(QWebSocket::*)(QAbstractSocket::SocketError)>(&QWebSocket::error), this, &WSMedia::onError);
-
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    connect(&m_WebSocket, &QWebSocket::errorOccurred, this, &WSMedia::onError);
+#else
+    connect(&m_WebSocket, static_cast<void(QWebSocket::*)(QAbstractSocket::SocketError)>(&QWebSocket::error), this,
+            &WSMedia::onError);
+#endif
 }
 
 void WSMedia::connectServer()
@@ -46,7 +50,7 @@ void WSMedia::onConnected()
     m_isConnected = true;
     m_ReconnectTries = 0;
 
-    emit connected();
+    Q_EMIT connected();
 }
 
 void WSMedia::onDisconnected()
@@ -59,7 +63,7 @@ void WSMedia::onDisconnected()
 
     m_sendBlobs = true;
 
-    emit disconnected();
+    Q_EMIT disconnected();
 }
 
 void WSMedia::onError(QAbstractSocket::SocketError error)
@@ -80,7 +84,7 @@ void WSMedia::onTextReceived(const QString &message)
 
 void WSMedia::onBinaryReceived(const QByteArray &message)
 {
-    emit newFile(message, extension);
+    Q_EMIT newFile(message, extension);
 }
 
 }

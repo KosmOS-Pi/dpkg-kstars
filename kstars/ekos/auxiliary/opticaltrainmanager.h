@@ -12,6 +12,7 @@
 #include <indi/indifocuser.h>
 
 #include <QDialog>
+#include <QMap>
 #include <QSqlDatabase>
 #include <QQueue>
 #include <QPointer>
@@ -26,6 +27,8 @@ class ProfileInfo;
 
 namespace Ekos
 {
+
+class OpticalTrainDBusInterface;
 
 class OpticalTrainManager : public QDialog, public Ui::OpticalTrain
 {
@@ -52,14 +55,15 @@ class OpticalTrainManager : public QDialog, public Ui::OpticalTrain
             // Non-train specific
             Dome,
             Weather,
-            GPS
+            GPS,
+            PAC
         } Role;
 
         void setProfile(const QSharedPointer<ProfileInfo> &profile);
         void checkOpticalTrains();
 
-        bool exists(uint8_t id) const;
-        const QVariantMap getOpticalTrain(uint8_t id) const;
+        bool exists(uint32_t id) const;
+        const QVariantMap getOpticalTrain(uint32_t id) const;
         const QVariantMap getOpticalTrain(const QString &name) const;
         const QList<QVariantMap> &getOpticalTrains() const
         {
@@ -193,7 +197,48 @@ class OpticalTrainManager : public QDialog, public Ui::OpticalTrain
         ISD::Guider *getGuider(const QString &name);
         ISD::AdaptiveOptics *getAdaptiveOptics(const QString &name);
 
-    signals:
+        /**
+         * @brief getOpticalTrainObjectPaths Return the DBus object paths of all registered optical trains.
+         *
+         * Each path has the form /KStars/Ekos/OpticalTrain/{id} and corresponds to a
+         * live org.kde.kstars.Ekos.OpticalTrain object on the session bus.
+         *
+         * @return List of DBus object paths, one per optical train.
+         */
+        QStringList getOpticalTrainObjectPaths() const;
+
+        /**
+         * @brief A stored train device reference that is not currently connected. May be a
+         * device that is only temporarily unavailable, or one that is gone for good - this
+         * cannot be determined from stored data alone, so it is left to the user to decide.
+         */
+        struct UnusedDevice
+        {
+            QString displayName;
+            QString subtitle;
+            QString trainName;
+            QString fieldName;
+        };
+
+        /**
+         * @brief getUnusedDevices Collect stored device references in the current profile's
+         * optical trains that match no currently-connected device.
+         */
+        QList<UnusedDevice> getUnusedDevices() const;
+
+        /**
+         * @brief removeUnusedDevice Clear a stale train field back to "--".
+         * @return True if the removal succeeded.
+         */
+        bool removeUnusedDevice(const UnusedDevice &device);
+
+        /**
+         * @brief cleanupUnusedDevices Remove all currently unused device references.
+         * @return The number of entries removed.
+         */
+        int cleanupUnusedDevices();
+
+    Q_SIGNALS:
         void updated();
         void configurationRequested(bool show);
 
@@ -201,7 +246,9 @@ class OpticalTrainManager : public QDialog, public Ui::OpticalTrain
         void initModel();
         QStringList getMissingDevices() const;
 
-    private slots:
+    private Q_SLOTS:
+        void refreshCleanupButtonState();
+        void openCleanupDialog();
         /**
          * @brief Update an element value in the currently selected optical train
          * @param cb combo box holding the new value
@@ -253,6 +300,18 @@ class OpticalTrainManager : public QDialog, public Ui::OpticalTrain
          * @brief Export INDI properties of devices in the optical trains to the user database.
          */
         void exportTrainINDIProperties();
+
+        /**
+         * @brief syncDBusInterfaces Keep the set of per-train DBus objects in sync with m_OpticalTrains.
+         *
+         * Called at the end of refreshTrains(). Creates a new OpticalTrainDBusInterface for
+         * every train that does not yet have one, notifies existing interfaces of any update,
+         * and destroys interfaces whose train has been removed.
+         */
+        void syncDBusInterfaces();
+
+        // Per-train DBus objects, keyed by database train ID.
+        QMap<int, OpticalTrainDBusInterface *> m_DBusInterfaces;
 
         QSharedPointer<ProfileInfo> m_Profile;
         QList<QVariantMap> m_OpticalTrains;

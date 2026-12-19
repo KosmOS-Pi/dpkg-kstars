@@ -17,9 +17,40 @@
 #include <QtConcurrent>
 #include <QFutureWatcher>
 #include <KFormat>
+#include <zlib.h>
 
 namespace EkosLive
 {
+
+///////////////////////////////////////////////////////////////////////////////////////////
+/// Compress data using standard RFC 1952 gzip format (level 1 = Z_BEST_SPEED).
+/// Unlike Qt's qCompress(), the result can be decompressed by any standard tool.
+///////////////////////////////////////////////////////////////////////////////////////////
+static QByteArray gzipCompress(const QByteArray &input)
+{
+    z_stream zs{};
+    // windowBits = 15 + 16 → produce gzip format; level 1 = Z_BEST_SPEED
+    if (deflateInit2(&zs, Z_BEST_SPEED, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+        return input; // fallback: send uncompressed
+
+    const uLongf bound = deflateBound(&zs, static_cast<uLong>(input.size()));
+    QByteArray output(static_cast<int>(bound), Qt::Uninitialized);
+
+    zs.next_in   = reinterpret_cast<Bytef *>(const_cast<char *>(input.data()));
+    zs.avail_in  = static_cast<uInt>(input.size());
+    zs.next_out  = reinterpret_cast<Bytef *>(output.data());
+    zs.avail_out = static_cast<uInt>(output.size());
+
+    const int ret = deflate(&zs, Z_FINISH);
+    deflateEnd(&zs);
+
+    if (ret != Z_STREAM_END)
+        return input; // fallback
+
+    output.resize(static_cast<int>(zs.total_out));
+    return output;
+}
+
 
 Cloud::Cloud(Ekos::Manager * manager, QVector<QSharedPointer<NodeManager >> &nodeManagers):
     m_Manager(manager), m_NodeManagers(nodeManagers)
@@ -60,7 +91,7 @@ void Cloud::onConnected()
 
     qCInfo(KSTARS_EKOS) << "Connected to Cloud Websocket server at" << node->url().toDisplayString();
 
-    emit connected();
+    Q_EMIT connected();
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////
@@ -75,7 +106,7 @@ void Cloud::onDisconnected()
         QFile::remove(oneFile);
     temporaryFiles.clear();
 
-    emit disconnected();
+    Q_EMIT disconnected();
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////
@@ -116,7 +147,7 @@ void Cloud::onTextReceived(const QString &message)
         {
             qCInfo(KSTARS_EKOS) << "Cloud: Received" << command << "from node" << node->url().toDisplayString()
                                 << ". Emitting globalLogoutTriggered signal with URL.";
-            emit globalLogoutTriggered(node->url());
+            Q_EMIT globalLogoutTriggered(node->url());
         }
         else
         {
@@ -124,7 +155,7 @@ void Cloud::onTextReceived(const QString &message)
             // Fallback: if sender node can't be identified, emit without URL,
             // which might trigger a broader logout in the client if not handled carefully.
             // Or, decide to do nothing if URL is essential. For now, let's emit.
-            emit globalLogoutTriggered(QUrl());
+            Q_EMIT globalLogoutTriggered(QUrl());
         }
         // Do not return here, let other processing for LOGOUT/SESSION_EXPIRED happen if any.
         // However, typically, after emitting logout, further processing for this command might not be needed.
@@ -141,7 +172,7 @@ void Cloud::sendData(const QSharedPointer<FITSData> &data, const QString &uuid)
         return;
 
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-    QtConcurrent::run(&Cloud::dispatch, this, data, uuid);
+    (void)QtConcurrent::run(&Cloud::dispatch, this, data, uuid);
 #else
     QtConcurrent::run(this, &Cloud::dispatch, data, uuid);
 #endif
@@ -166,6 +197,11 @@ void Cloud::dispatch(const QSharedPointer<FITSData> &data, const QString &uuid)
         data->loadFromFile(filepath).waitForFinished();
     }
 
+    // Determine file extension for compression decision
+    QString ext = QFileInfo(filenameOnly).suffix().toLower();
+    // FITS and XISF files get qCompress (zlib/deflate) compression
+    bool useCompression = (ext == "fits" || ext == "fit" || ext == "fts" || ext == "xisf");
+
     // Send complete metadata
     // Add file name and size
     QJsonObject metadata;
@@ -175,34 +211,36 @@ void Cloud::dispatch(const QSharedPointer<FITSData> &data, const QString &uuid)
         if (oneRecord.key.isEmpty() || oneRecord.value.toString().isEmpty())
             continue;
         metadata.insert(oneRecord.key.toLower(), QJsonValue::fromVariant(oneRecord.value));
-    }    
+    }
 
     // Add filename and size as wells
     metadata.insert("uuid", uuid);
     metadata.insert("filename", filenameOnly);
     metadata.insert("filesize", static_cast<int>(data->size()));
     // Must set Content-Disposition so
-    metadata.insert("Content-Disposition", QString("attachment;filename=%1.fz").arg(filenameOnly));
+    if (useCompression)
+        metadata.insert("Content-Disposition", QString("attachment;filename=%1.gz").arg(filenameOnly));
+    else
+        metadata.insert("Content-Disposition", QString("attachment;filename=%1").arg(filenameOnly));
 
     QByteArray image;
     QByteArray meta = QJsonDocument(metadata).toJson(QJsonDocument::Compact);
     meta = meta.leftJustified(METADATA_PACKET, 0);
     image += meta;
 
-    QString compressedFile = QDir::tempPath() + QString("/ekoslivecloud%1").arg(uuid);
-    data->saveImage(compressedFile + QStringLiteral("[compress R]"));
-    // Upload the compressed image
-    QFile compressedImage(compressedFile);
-    if (compressedImage.open(QIODevice::ReadOnly))
+    // All sequence images are already saved to disk — read directly from the file.
+    // For FITS/XISF we compress the raw bytes; for other formats we send as-is.
+    QFile sourceFile(filepath);
+    if (sourceFile.open(QIODevice::ReadOnly))
     {
-        image += compressedImage.readAll();
-        emit newImage(image);
-        qCInfo(KSTARS_EKOS) << "Uploaded" << compressedFile << " to the cloud";
+        QByteArray rawData = sourceFile.readAll();
+        // gzipCompress produces standard RFC 1952 gzip.
+        image += useCompression ? gzipCompress(rawData) : rawData;
+        Q_EMIT newImage(image);
+        qCInfo(KSTARS_EKOS) << (useCompression ? "Uploaded compressed" : "Uploaded") << filenameOnly << " to the cloud";
     }
-
-    // Remove from disk if temporary
-    if (compressedFile != filepath && compressedFile.startsWith(QDir::tempPath()))
-        QFile::remove(compressedFile);
+    else
+        qCWarning(KSTARS_EKOS) << "Failed to open file for upload:" << filepath;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////

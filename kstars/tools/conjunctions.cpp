@@ -70,13 +70,14 @@ ConjunctionsTool::ConjunctionsTool(QWidget *parentSplit) : QFrame(parentSplit)
     connect(Obj1FindButton, SIGNAL(clicked()), this, SLOT(slotFindObject()));
 
     // Mode Change
-    connect(ModeSelector, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this, &ConjunctionsTool::setMode);
+    connect(ModeSelector, static_cast<void (QComboBox::*)(int)>(&QComboBox::currentIndexChanged), this,
+            &ConjunctionsTool::setMode);
 
     //connect(ComputeButton, SIGNAL(clicked()), this, SLOT(slotCompute()));
     connect(ComputeButton, &QPushButton::clicked, [this]()
     {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-        QtConcurrent::run(&ConjunctionsTool::slotCompute, this);
+        (void)QtConcurrent::run(&ConjunctionsTool::slotCompute, this);
 #else
         QtConcurrent::run(this, &ConjunctionsTool::slotCompute);
 #endif
@@ -207,9 +208,11 @@ void ConjunctionsTool::slotExport()
     QByteArray line;
 
     //QFile file( KFileDialog::getSaveFileName( QDir::homePath(), "*|All files", this, "Save Conjunctions" ) );
-    QFile file(QFileDialog::getSaveFileName(nullptr, i18nc("@title:window", "Save Conjunctions"), QDir::homePath(), "*|All files"));
+    QFile file(QFileDialog::getSaveFileName(nullptr, i18nc("@title:window", "Save Conjunctions"), QDir::homePath(),
+                                            "*|All files"));
 
-    file.open(QIODevice::WriteOnly | QIODevice::Text);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text))
+        return;
 
     for (i = 0; i < m_Model->rowCount(); ++i)
     {
@@ -262,7 +265,8 @@ void ConjunctionsTool::slotCompute(void)
     // Check if Object1 and Object2 are set
     if (FilterTypeComboBox->currentIndex() == 0 && Object1 == nullptr)
     {
-        KSNotification::sorry(i18n("Please select an object to check conjunctions with, by clicking on the \'Find Object\' button."));
+        KSNotification::sorry(
+            i18n("Please select an object to check conjunctions with, by clicking on the \'Find Object\' button."));
         return;
     }
     Object2.reset(KSPlanetBase::createPlanet(Obj2ComboBox->currentIndex()));
@@ -281,7 +285,7 @@ void ConjunctionsTool::slotCompute(void)
     switch (FilterTypeComboBox->currentIndex())
     {
         case 1: // All object types
-            foreach (int type, data->skyComposite()->objectNames().keys())
+            for (auto type : data->skyComposite()->objectNames().keys())
                 objects += data->skyComposite()->objectNames(type);
             break;
         case 2: // Stars

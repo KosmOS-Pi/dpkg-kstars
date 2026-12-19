@@ -139,7 +139,13 @@ StellarSolverProfileEditor::StellarSolverProfileEditor(QWidget *parent, ProfileG
 
     QList<QCheckBox *> checks = this->findChildren<QCheckBox *>();
     for(QCheckBox *check : checks)
+    {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+        connect(check, &QCheckBox::checkStateChanged, this, &StellarSolverProfileEditor::settingJustChanged);
+#else
         connect(check, &QCheckBox::stateChanged, this, &StellarSolverProfileEditor::settingJustChanged);
+#endif
+    }
 
     QList<QComboBox *> combos = this->findChildren<QComboBox *>();
     for(QComboBox *combo : combos)
@@ -388,7 +394,9 @@ void StellarSolverProfileEditor::loadProfiles(bool warn)
     }
     disconnectOptionsProfileComboBox();
     optionsProfile->clear();
-    if(QFile(savedOptionsProfiles).exists())
+    if (selectedProfileGroup == AlignProfiles)
+        optionsList = loadAlignOptionsProfiles();
+    else if(QFile(savedOptionsProfiles).exists())
         optionsList = StellarSolver::loadSavedOptionsProfiles(savedOptionsProfiles);
     else
         optionsList = getDefaultProfiles();
@@ -587,7 +595,7 @@ void StellarSolverProfileEditor::slotApply()
     optionsAreSaved = true;
 
     saveProfiles();
-    emit optionsProfilesUpdated();
+    Q_EMIT optionsProfilesUpdated();
 }
 
 }

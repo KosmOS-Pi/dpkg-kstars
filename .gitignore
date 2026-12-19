@@ -5,6 +5,10 @@
 
 # Compiled Dynamic libraries
 *.so
+__pycache__/
+
+# Claude
+.claude
 
 # Sentry
 .sentryclirc
@@ -37,6 +41,7 @@ CMakeLists.txt.user
 **/.sentry-native/
 .flatpak-builder
 build
+build-testing
 repo
 moc_*.cpp
 kstars/ui_*.h
@@ -93,3 +98,7 @@ unitybuild_*.cpp
 .cache
 .idea
 /cmake-build*
+
+# Test folder
+/Testing/
+kstars/data/citydb.sqlite

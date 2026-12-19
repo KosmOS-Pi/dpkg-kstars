@@ -24,7 +24,7 @@ class TestFitsData : public QObject
     private:
         void initGenericDataFixture();
 
-    private slots:
+    private Q_SLOTS:
         void initTestCase();
         void cleanupTestCase();
 
@@ -33,6 +33,9 @@ class TestFitsData : public QObject
 
         void testLoadFits_data();
         void testLoadFits();
+        void testLoadCompressedFits_data();
+        void testLoadCompressedFits();
+        void testHeaderWithSlashes();
 
         void testCentroidAlgorithmBenchmark_data();
         void testCentroidAlgorithmBenchmark();
@@ -53,7 +56,40 @@ class TestFitsData : public QObject
         void testBahtinovFocusHFR();
 
         void testParallelSolvers();
+        void testParallelSolversMultiScales();
+        void testParallelSolversMultiDepths();
+
+        void testStackController();
+        void testStackControllerSolverProfile_data();
+        void testStackControllerSolverProfile();
+        void testBatchStackSmallFirstBatch();
+        void testBatchStackEviction();
+        void testMasterBuilder();
+        void testCropOperation();
+        void testAutoStretch();
+        void testCurveOperation();
+        void testSaturationOperation();
+        void testContrastOperation();
+        void testChannelBlendOperation();
+        void testChannelBlendRegistration_data();
+        void testChannelBlendRegistration();
+        void testDetectStarTrailing();
+
+        // How captured raw colour frames are debayered for display
+        void testPreviewDebayerMode_data();
+        void testPreviewDebayerMode();
+        void testSuperpixelDebayer_data();
+        void testSuperpixelDebayer();
+        void testSuperpixelDebayer8bit();
+        void testCapturedFramePreview_data();
+        void testCapturedFramePreview();
+        void testSuperpixelFlatKeepsADU();
+
+        // FITSData's per-channel median estimate
+        void testMedian_data();
+        void testMedian();
     private:
+        void runParallelSolvers(int multiAlgoOverride);
         void startGuideDetect(const QString &filename);
         void guideLoadFinished();
         void guideDetectFinished();

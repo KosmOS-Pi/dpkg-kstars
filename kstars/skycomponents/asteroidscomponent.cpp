@@ -212,7 +212,7 @@ void AsteroidsComponent::draw(SkyPainter *skyp)
     // It is however assured that labelMagLimit <= showMagLimit.
     labelMagLimit = showMagLimit - 20.0 / densityLabelFactor + std::max(zoomLimit, labelMagLimit);
 
-    foreach (SkyObject *so, m_ObjectList)
+    for (auto so : m_ObjectList)
     {
         KSAsteroid *ast = dynamic_cast<KSAsteroid *>(so);
 
@@ -241,7 +241,7 @@ SkyObject *AsteroidsComponent::objectNearest(SkyPoint *p, double &maxrad)
 
     for (auto o : m_ObjectList)
     {
-        if (!((dynamic_cast<KSAsteroid*>(o)->toDraw())))
+        if (!((dynamic_cast<KSAsteroid * >(o)->toDraw())))
             continue;
 
         double r = o->angularDistanceTo(p).Degrees();

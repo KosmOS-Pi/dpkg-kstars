@@ -15,6 +15,7 @@
 // Qt version calming
 #include <qtendl.h>
 #include <QToolTip>
+#include "qtcompat.h"
 #include <QFileDialog>
 
 GuideDriftGraph::GuideDriftGraph(QWidget *parent)
@@ -87,7 +88,7 @@ GuideDriftGraph::GuideDriftGraph(QWidget *parent)
     yAxis2->setRange(-3, 3);
     yAxis2->setRangeReversed(true);
     // Make DEC-axis transfer its range to RA-axis maintaining reversed range
-    connect(yAxis, static_cast<void (QCPAxis::*)(const QCPRange&)>(&QCPAxis::rangeChanged),
+    connect(yAxis, static_cast<void (QCPAxis::*)(const QCPRange &)>(&QCPAxis::rangeChanged),
             this, [ = ](QCPRange newRange)
     {
         yAxis2->setRangeLower(-newRange.upper);
@@ -122,7 +123,7 @@ GuideDriftGraph::GuideDriftGraph(QWidget *parent)
     addGraph(xAxis, yAxis2);
     graph(GuideGraph::G_RA_HIGHLIGHT)->setLineStyle(QCPGraph::lsNone);
     graph(GuideGraph::G_RA_HIGHLIGHT)->setPen(QPen(KStarsData::Instance()
-                                                   ->colorScheme()->colorNamed("RAGuideError")));
+            ->colorScheme()->colorNamed("RAGuideError")));
     graph(GuideGraph::G_RA_HIGHLIGHT)->setScatterStyle(QCPScatterStyle(QCPScatterStyle::ssPlusCircle,
             QPen(KStarsData::Instance()->colorScheme()->colorNamed("RAGuideError"), 2), QBrush(), 10));
 
@@ -130,7 +131,7 @@ GuideDriftGraph::GuideDriftGraph(QWidget *parent)
     addGraph(xAxis, yAxis);
     graph(GuideGraph::G_DEC_HIGHLIGHT)->setLineStyle(QCPGraph::lsNone);
     graph(GuideGraph::G_DEC_HIGHLIGHT)->setPen(QPen(KStarsData::Instance()
-                                                    ->colorScheme()->colorNamed("DEGuideError")));
+            ->colorScheme()->colorNamed("DEGuideError")));
     graph(GuideGraph::G_DEC_HIGHLIGHT)->setScatterStyle(QCPScatterStyle(QCPScatterStyle::ssPlusCircle,
             QPen(KStarsData::Instance()->colorScheme()->colorNamed("DEGuideError"), 2), QBrush(), 10));
 
@@ -373,9 +374,9 @@ void GuideDriftGraph::zoomOutX()
 void GuideDriftGraph::setCorrectionGraphScale(int value)
 {
     RApulseAxis->setRange(yAxis->range().lower * value,
-                   yAxis->range().upper * value);
+                          yAxis->range().upper * value);
     DECpulseAxis->setRange(yAxis->range().lower * value,
-                   yAxis->range().upper * value);
+                           yAxis->range().upper * value);
     replot();
 }
 
@@ -489,7 +490,7 @@ void GuideDriftGraph::exportGuideData()
     {
         int r = KMessageBox::warningContinueCancel(nullptr,
                 i18n("A file named \"%1\" already exists. "
-                     "Overwrite it?",
+             "Overwrite it?",
                      exportFile.fileName()),
                 i18n("Overwrite File?"), KStandardGuiItem::overwrite());
         if (r == KMessageBox::Cancel)
@@ -515,7 +516,7 @@ void GuideDriftGraph::exportGuideData()
     QTextStream outstream(&file);
 
     outstream <<
-              "Frame #, Time Elapsed (sec), Local Time (HMS), RA Error (arcsec), DE Error (arcsec), RA Pulse  (ms), DE Pulse (ms)" <<
+    "Frame #, Time Elapsed (sec), Local Time (HMS), RA Error (arcsec), DE Error (arcsec), RA Pulse  (ms), DE Pulse (ms)" <<
               Qt::endl;
 
     for (int i = 0; i < numPoints; i++)
@@ -567,6 +568,13 @@ void GuideDriftGraph::setAxisDelta(double ra, double de)
         graph(GuideGraph::G_RA_HIGHLIGHT)->addData(key, ra); //Set highlighted RA point to latest point
         graph(GuideGraph::G_DEC_HIGHLIGHT)->addData(key, de); //Set highlighted DEC point to latest point
     }
+
+    // Guard: QCustomPlot crashes with qRound(inf) when the axis rect has zero pixel span.
+    // The widget width/height may be non-zero while the axis rect is still 0 (not yet
+    // painted), so check axisRect() directly rather than width()/height().
+    if (axisRect()->width() <= 0 || axisRect()->height() <= 0)
+        return;
+
     replot();
 }
 
@@ -610,7 +618,7 @@ void GuideDriftGraph::updateCorrectionsScaleVisibility()
 
 void GuideDriftGraph::mouseOverLine(QMouseEvent *event)
 {
-    double key = xAxis->pixelToCoord(event->localPos().x());
+    double key = xAxis->pixelToCoord(QtCompat::mousePos(event).x());
 
     if (xAxis->range().contains(key))
     {
@@ -643,7 +651,7 @@ void GuideDriftGraph::mouseOverLine(QMouseEvent *event)
             if(raPulse == 0 && dePulse == 0)
             {
                 QToolTip::showText(
-                    event->globalPos(),
+                    QtCompat::mouseGlobalPos(event).toPoint(),
                     i18nc("Drift graphics tooltip; %1 is local time; %2 is RA deviation; %3 is DE deviation in arcseconds; %4 is the RMS error in arcseconds; %5 is the SNR",
                           "<table>"
                           "<tr><td>LT:   </td><td>%1</td></tr>"
@@ -659,7 +667,7 @@ void GuideDriftGraph::mouseOverLine(QMouseEvent *event)
             else
             {
                 QToolTip::showText(
-                    event->globalPos(),
+                    QtCompat::mouseGlobalPos(event).toPoint(),
                     i18nc("Drift graphics tooltip; %1 is local time; %2 is RA deviation; %3 is DE deviation in arcseconds; %4 is the RMS error in arcseconds; %5 is the SNR; %6 is RA Pulse in ms; %7 is DE Pulse in ms",
                           "<table>"
                           "<tr><td>LT:   </td><td>%1</td></tr>"
@@ -718,7 +726,7 @@ void GuideDriftGraph::mouseOverLine(QMouseEvent *event)
             if(raPulse == 0 && dePulse == 0)
             {
                 QToolTip::showText(
-                    event->globalPos(),
+                    QtCompat::mouseGlobalPos(event).toPoint(),
                     i18nc("Drift graphics tooltip; %1 is local time; %2 is RA deviation; %3 is DE deviation in arcseconds; %4 is the RMS error in arcseconds; %5 is the SNR",
                           "<table>"
                           "<tr><td>LT:   </td><td>%1</td></tr>"
@@ -734,7 +742,7 @@ void GuideDriftGraph::mouseOverLine(QMouseEvent *event)
             else
             {
                 QToolTip::showText(
-                    event->globalPos(),
+                    QtCompat::mouseGlobalPos(event).toPoint(),
                     i18nc("Drift graphics tooltip; %1 is local time; %2 is RA deviation; %3 is DE deviation in arcseconds; %4 is the RMS error in arcseconds; %5 is the SNR; %6 is RA Pulse in ms; %7 is DE Pulse in ms",
                           "<table>"
                           "<tr><td>LT:   </td><td>%1</td></tr>"

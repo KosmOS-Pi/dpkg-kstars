@@ -449,15 +449,15 @@ void PolarAlign::calculateAzAltErrorFromAzAlt(double *azError, double *altError,
     *altError = northernHemisphere() ?
                 alt - latitudeDegrees : alt + latitudeDegrees;
     *azError = northernHemisphere() ? az : az + 180.0;
-    while (*azError > 180.0)
-        *azError -= 360;
+    while (*azError >  180.0) *azError -= 360.0;
+    while (*azError < -180.0) *azError += 360.0;
 }
 
 void PolarAlign::setMaxPixelSearchRange(double degrees)
 {
     // Suggestion for how far pixelError() below searches.
     // Don't allow the search to be modified too much.
-    const double d = fabs(degrees);
+    const double d = std::abs(degrees);
     if (d < 2)
         maxPixelSearchRange = 2.0;
     else if (d > 10)
@@ -490,19 +490,43 @@ bool PolarAlign::pixelError(const QSharedPointer<FITSData> &image, const QPointF
     QPointF pix;
     double azE = 0, altE = 0;
 
-    pixelError(image, pixel, pixel2,
-               -maxPixelSearchRange, maxPixelSearchRange, 0.2,
-               -maxPixelSearchRange, maxPixelSearchRange, 0.2, &azE, &altE, &pix);
-    pixelError(image, pixel, pixel2, azE - .2, azE + .2, 0.02,
-               altE - .2, altE + .2, 0.02, &azE, &altE, &pix);
-    pixelError(image, pixel, pixel2, azE - .02, azE + .02, 0.002,
-               altE - .02, altE + .02, 0.002, &azE, &altE, &pix);
+    if (!pixelError(image, pixel, pixel2,
+                    -maxPixelSearchRange, maxPixelSearchRange, 0.2,
+                    -maxPixelSearchRange, maxPixelSearchRange, 0.2, &azE, &altE, &pix))
+        return false;
+
+    QPointF refinedPix = pix;
+    double refinedAzE = azE;
+    double refinedAltE = altE;
+    if (pixelError(image, pixel, pixel2, azE - .2, azE + .2, 0.02,
+                   altE - .2, altE + .2, 0.02, &refinedAzE, &refinedAltE, &refinedPix))
+    {
+        azE = refinedAzE;
+        altE = refinedAltE;
+        pix = refinedPix;
+    }
+
+    refinedPix = pix;
+    refinedAzE = azE;
+    refinedAltE = altE;
+    if (pixelError(image, pixel, pixel2, azE - .02, azE + .02, 0.002,
+                   altE - .02, altE + .02, 0.002, &refinedAzE, &refinedAltE, &refinedPix))
+    {
+        azE = refinedAzE;
+        altE = refinedAltE;
+        pix = refinedPix;
+    }
 
     const double pixDist = hypot(pix.x() - pixel2.x(), pix.y() - pixel2.y());
     if (pixDist > 10)
         return false;
 
-    azE = KSUtils::range360(azE);
+    // Normalize azimuth error to a signed angle in (-180, 180] so that e.g. -5°
+    // is not incorrectly wrapped to 355° by range360().  Polar-alignment errors are
+    // always small (typically within ±10°), so the sign matters both for the magnitude
+    // display and for the direction arrows shown to the user.
+    while (azE >  180.0) azE -= 360.0;
+    while (azE < -180.0) azE += 360.0;
     altE = KSUtils::rangeAlt(altE);
 
     *azError = azE;
@@ -510,12 +534,13 @@ bool PolarAlign::pixelError(const QSharedPointer<FITSData> &image, const QPointF
     return true;
 }
 
-void PolarAlign::pixelError(const QSharedPointer<FITSData> &image, const QPointF &pixel, const QPointF &pixel2,
+bool PolarAlign::pixelError(const QSharedPointer<FITSData> &image, const QPointF &pixel, const QPointF &pixel2,
                             double minAz, double maxAz, double azInc,
                             double minAlt, double maxAlt, double altInc,
                             double *azError, double *altError, QPointF *actualPixel)
 {
     double minDistSq = 1e9;
+    bool found = false;
     for (double eAz = minAz; eAz < maxAz; eAz += azInc)
     {
         for (double eAlt = minAlt; eAlt < maxAlt; eAlt += altInc)
@@ -532,10 +557,13 @@ void PolarAlign::pixelError(const QSharedPointer<FITSData> &image, const QPointF
                     *actualPixel = pix;
                     *azError = eAz;
                     *altError = eAlt;
+                    found = true;
                 }
             }
         }
     }
+
+    return found;
 }
 
 // Given a pixel, find its RA/DEC, then its alt/az, and then solve for another pixel

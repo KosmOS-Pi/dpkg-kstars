@@ -233,7 +233,7 @@ void FindDialog::filterByType()
         case 0: // All object types
         {
             QVector<QPair<QString, const SkyObject *>> allObjects;
-            foreach (int type, data->skyComposite()->objectLists().keys())
+            for (auto type : data->skyComposite()->objectLists().keys())
             {
                 allObjects.append(data->skyComposite()->objectLists(SkyObject::TYPE(type)));
             }
@@ -489,9 +489,11 @@ void FindDialog::finishProcessing(SkyObject *selObj, bool resolve)
     if (!selObj && resolve)
     {
         QString message = i18n("Searching the internet for \"%1\"", ui->SearchBox->text());
-        QSharedPointer<QMessageBox> popup = KSNotification::closeableMessage(message, "");
+        // The user may close the popup while the online lookup runs; the QPointer is then null.
+        QPointer<QMessageBox> popup = KSNotification::closeableMessage(message, "");
         selObj = resolveAndAdd(m_dbManager, processSearchText());
-        if (popup) popup->close();
+        if (popup)
+            popup->close();
     }
     m_targetObject = selObj;
     if (selObj == nullptr)
@@ -581,7 +583,7 @@ void FindDialog::slotDetails()
     if (selectedObject())
     {
         QPointer<DetailDialog> dd = new DetailDialog(selectedObject(), KStarsData::Instance()->ut(),
-                KStarsData::Instance()->geo(), KStars::Instance());
+            KStarsData::Instance()->geo(), KStars::Instance());
         dd->exec();
         delete dd;
     }
@@ -617,4 +619,3 @@ int FindDialog::execWithoutDetails()
     m_DetailsB->setEnabled(true);
     return result;
 }
-

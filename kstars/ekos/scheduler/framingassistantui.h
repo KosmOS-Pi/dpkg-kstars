@@ -64,6 +64,15 @@ class FramingAssistantUI : public QDialog
         // Import Mosaic JSON Data
         bool importMosaic(const QJsonObject &payload);
 
+        /**
+         * @brief completionSettings Map a mosaic completion condition to scheduler job settings.
+         * @param condition FinishSequence, FinishRepeat or FinishLoop.
+         * @param conditionArg number of repeats for FinishRepeat.
+         * @return Scheduler widget settings, to be passed to Scheduler::setAllSettings(). Empty for an
+         * unknown condition.
+         */
+        static QVariantMap completionSettings(const QString &condition, const QString &conditionArg);
+
     public:
         Q_INVOKABLE void setGridSize(const QSize &value);
         const QSize &gridSize() const
@@ -195,7 +204,7 @@ class FramingAssistantUI : public QDialog
         // Sanitize target name
         void sanitizeTarget();
 
-    public slots:
+    public Q_SLOTS:
         void updateTargetFOVFromGrid();
         void updateGridFromTargetFOV();
         void constructMosaic();
@@ -206,7 +215,7 @@ class FramingAssistantUI : public QDialog
         void setMountState(ISD::Mount::Status value);
         void setAlignState(AlignState value);
 
-    signals:
+    Q_SIGNALS:
         void gridSizeChanged(const QSize &value);
         void overlapChanged(double value);
         void positionAngleChanged(double value);

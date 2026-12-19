@@ -14,11 +14,11 @@
 #include <kstars_debug.h>
 
 QList<StarObject *> *StarHopper::computePath(const SkyPoint &src, const SkyPoint &dest, float fov__, float maglim__,
-                                             QStringList *metadata_)
+        QStringList *metadata_)
 {
     QList<const StarObject *> starHopList_const = computePath_const(src, dest, fov__, maglim__, metadata_);
     QList<StarObject *> *starHopList_unconst    = new QList<StarObject *>();
-    foreach (const StarObject *so, starHopList_const)
+    for (auto so : starHopList_const)
     {
         starHopList_unconst->append(const_cast<StarObject *>(so));
     }
@@ -26,7 +26,7 @@ QList<StarObject *> *StarHopper::computePath(const SkyPoint &src, const SkyPoint
 }
 
 QList<const StarObject *> StarHopper::computePath_const(const SkyPoint &src, const SkyPoint &dest, float fov_,
-                                                        float maglim_, QStringList *metadata)
+        float maglim_, QStringList *metadata)
 {
     fov    = fov_;
     maglim = maglim_;
@@ -45,8 +45,8 @@ QList<const StarObject *> StarHopper::computePath_const(const SkyPoint &src, con
     QHash<SkyPoint const *, double> h_score;
 
     qCDebug(KSTARS) << "StarHopper is trying to compute a path from source: " << src.ra().toHMSString()
-             << src.dec().toDMSString() << " to destination: " << dest.ra().toHMSString() << dest.dec().toDMSString()
-             << "; a starhop of " << src.angularDistanceTo(&dest).Degrees() << " degrees!";
+                    << src.dec().toDMSString() << " to destination: " << dest.ra().toHMSString() << dest.dec().toDMSString()
+                    << "; a starhop of " << src.angularDistanceTo(&dest).Degrees() << " degrees!";
 
     oSet.append(&src);
     g_score[&src] = 0;
@@ -60,7 +60,7 @@ QList<const StarObject *> StarHopper::computePath_const(const SkyPoint &src, con
         SkyPoint const *curr_node = nullptr;
         double lowfscore          = 1.0e8;
 
-        foreach (const SkyPoint *sp, oSet)
+        for (auto sp : oSet)
         {
             if (f_score[sp] < lowfscore)
             {
@@ -72,8 +72,8 @@ QList<const StarObject *> StarHopper::computePath_const(const SkyPoint &src, con
             continue;
 
         qCDebug(KSTARS) << "Lowest fscore (vertex distance-plus-cost score) is " << lowfscore
-                 << " with coords: " << curr_node->ra().toHMSString() << curr_node->dec().toDMSString()
-                 << ". Considering this node now.";
+                        << " with coords: " << curr_node->ra().toHMSString() << curr_node->dec().toDMSString()
+                        << ". Considering this node now.";
         if (curr_node == &dest || (curr_node != &src && h_score[curr_node] < 0.5))
         {
             // We are at destination
@@ -108,7 +108,7 @@ QList<const StarObject *> StarHopper::computePath_const(const SkyPoint &src, con
                     else
                     {
                         starHopDirections = i18n(" Slew %1 degrees %2 to find a(n) %3", QString::number(angDist.Degrees(), 'f', 2), direction,
-                                                     patternNames.value(hopStar));
+                                                 patternNames.value(hopStar));
                         qCDebug(KSTARS) << starHopDirections;
                     }
                     metadata->append(starHopDirections);
@@ -131,7 +131,7 @@ QList<const StarObject *> StarHopper::computePath_const(const SkyPoint &src, con
         if (h_score[curr_node] > h_score[&src] * 1.2)
         {
             qCDebug(KSTARS) << "Node under consideration has larger distance to destination (h-score) than start node! "
-                        "Ignoring it.";
+                               "Ignoring it.";
             continue;
         }
 
@@ -221,7 +221,7 @@ float StarHopper::cost(const SkyPoint *curr, const SkyPoint *next)
         magcost =
             nextstar->mag() - 7.0 +
             5 * log10(
-                    fov); // The brighter, the better. FIXME: 8.0 is now an arbitrary reference to the average faint star. Should actually depend on FOV, something like log( FOV ).
+                fov); // The brighter, the better. FIXME: 8.0 is now an arbitrary reference to the average faint star. Should actually depend on FOV, something like log( FOV ).
 
         // Test 2: Is the star strikingly red / yellow coloured?
         QString SpType = nextstar->sptype();
@@ -260,7 +260,7 @@ float StarHopper::cost(const SkyPoint *curr, const SkyPoint *next)
     StarComponent::Instance()->starsInAperture(localNeighbors, *next, fov / 10, maglim + 1.0);
     double stardensitycost = 1 - localNeighbors.count(); // -1 "magnitude" for every neighbouring star
 
-// Test 7: Identify star patterns
+    // Test 7: Identify star patterns
 
 #define RIGHT_ANGLE_THRESHOLD 0.05
 #define EQUAL_EDGE_THRESHOLD  0.025
@@ -280,11 +280,11 @@ float StarHopper::cost(const SkyPoint *curr, const SkyPoint *next)
             StarComponent::Instance()->starsInAperture(
                 localNeighbors, *next, fov / factor,
                 nextstar->mag() + 1.0); // Use a larger aperture for pattern identification; max 1.0 mag difference
-            foreach (StarObject *star, localNeighbors)
+            for (auto star : localNeighbors)
             {
                 if (star == nextstar)
                     localNeighbors.removeOne(star);
-                else if (fabs(star->mag() - nextstar->mag()) > 1.0)
+                else if (std::abs(star->mag() - nextstar->mag()) > 1.0)
                     localNeighbors.removeOne(star);
             } // Now, we should have a pruned list
             factor += 1.0;
@@ -307,7 +307,7 @@ float StarHopper::cost(const SkyPoint *curr, const SkyPoint *next)
             double dist2sqr   = dRA2 * dRA2 + dDec2 * dDec2;
 
             // Check for right-angled triangles (without loss of generality, right angle is at this vertex)
-            if (fabs((dRA1 * dRA2 - dDec1 * dDec2) / sqrt(dist1sqr * dist2sqr)) < RIGHT_ANGLE_THRESHOLD)
+            if (std::abs((dRA1 * dRA2 - dDec1 * dDec2) / sqrt(dist1sqr * dist2sqr)) < RIGHT_ANGLE_THRESHOLD)
             {
                 // We have a right angled triangle! Give -3 magnitudes!
                 patterncost += -3;
@@ -315,11 +315,11 @@ float StarHopper::cost(const SkyPoint *curr, const SkyPoint *next)
             }
 
             // Check for isosceles triangles (without loss of generality, this is the vertex)
-            if (fabs((dist1sqr - dist2sqr) / (dist1sqr)) < EQUAL_EDGE_THRESHOLD)
+            if (std::abs((dist1sqr - dist2sqr) / (dist1sqr)) < EQUAL_EDGE_THRESHOLD)
             {
                 patterncost += -1;
                 patternName = i18n("isosceles triangle");
-                if (fabs((dRA2 * dDec1 - dRA1 * dDec2) / sqrt(dist1sqr * dist2sqr)) < RIGHT_ANGLE_THRESHOLD)
+                if (std::abs((dRA2 * dDec1 - dRA1 * dDec2) / sqrt(dist1sqr * dist2sqr)) < RIGHT_ANGLE_THRESHOLD)
                 {
                     patterncost += -1;
                     patternName = i18n("straight line of 3 stars");
@@ -327,7 +327,7 @@ float StarHopper::cost(const SkyPoint *curr, const SkyPoint *next)
                 // Check for equilateral triangles
                 double dist3    = star1->angularDistanceTo(star2).radians();
                 double dist3sqr = dist3 * dist3;
-                if (fabs((dist3sqr - dist1sqr) / dist1sqr) < EQUAL_EDGE_THRESHOLD)
+                if (std::abs((dist3sqr - dist1sqr) / dist1sqr) < EQUAL_EDGE_THRESHOLD)
                 {
                     patterncost += -1;
                     patternName = i18n("equilateral triangle");
@@ -346,7 +346,7 @@ float StarHopper::cost(const SkyPoint *curr, const SkyPoint *next)
     if (netcost < 0)
         netcost = 0.1; // FIXME: Heuristics aren't supposed to be entirely random. This one is.
     qCDebug(KSTARS) << "Mag cost: " << magcost << "; Spec Cost: " << speccost << "; Dist Cost: " << distcost
-             << "; Density cost: " << stardensitycost << "; Pattern cost: " << patterncost << "; Net cost: " << netcost
-             << "; Pattern: " << patternName;
+                    << "; Density cost: " << stardensitycost << "; Pattern cost: " << patterncost << "; Net cost: " << netcost
+                    << "; Pattern: " << patternName;
     return netcost;
 }

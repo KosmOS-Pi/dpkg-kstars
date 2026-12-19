@@ -16,14 +16,18 @@
 
 KSDssDownloader::KSDssDownloader(QObject *parent) : QObject(parent)
 {
-    connect(this, &KSDssDownloader::downloadCanceled, this, [&]() { deleteLater(); });
+    connect(this, &KSDssDownloader::downloadCanceled, this, [&]()
+    {
+        deleteLater();
+    });
     m_VersionPreference << "poss2ukstu_blue"
                         << "poss2ukstu_red"
                         << "poss1_blue"
                         << "poss1_red"
                         << "quickv"
                         << "poss2ukstu_ir";
-    m_TempFile.open();
+    if (!m_TempFile.open())
+        qWarning() << "Failed to create temporary file";
 }
 
 KSDssDownloader::KSDssDownloader(const SkyPoint *const p, const QString &destFileName,
@@ -33,7 +37,10 @@ KSDssDownloader::KSDssDownloader(const SkyPoint *const p, const QString &destFil
     // Initialize version preferences. FIXME: This must be made a
     // user-changeable option just in case someone likes red
 
-    connect(this, &KSDssDownloader::downloadCanceled, this, [&]() { deleteLater(); });
+    connect(this, &KSDssDownloader::downloadCanceled, this, [&]()
+    {
+        deleteLater();
+    });
 
     m_VersionPreference << "poss2ukstu_blue"
                         << "poss2ukstu_red"
@@ -41,7 +48,8 @@ KSDssDownloader::KSDssDownloader(const SkyPoint *const p, const QString &destFil
                         << "poss1_red"
                         << "quickv"
                         << "poss2ukstu_ir";
-    m_TempFile.open();
+    if (!m_TempFile.open())
+        qWarning() << "Failed to create temporary file";
     connect(this, &KSDssDownloader::downloadComplete, slotDownloadReady);
     startDownload(p, destFileName);
 }
@@ -73,8 +81,8 @@ QString KSDssDownloader::getDSSURL(const SkyPoint *const p, const QString &versi
         // height and width -- i.e. a dRA and dDec.
         // DSS uses dDec for height and dRA for width. (i.e. "top" is north in the DSS images, AFAICT)
         // From some trigonometry, assuming we have a rectangular object (worst case), we need:
-        width  = a * sin(pa) + b * fabs(cos(pa));
-        height = a * fabs(cos(pa)) + b * sin(pa);
+        width  = a * sin(pa) + b * std::abs(cos(pa));
+        height = a * std::abs(cos(pa)) + b * sin(pa);
         // 'a' and 'b' are in arcminutes, so height and width are in arcminutes
 
         // Pad the RA and Dec, so that we show more of the sky than just the object.
@@ -128,9 +136,9 @@ QString KSDssDownloader::getDSSURL(const dms &ra, const dms &dec, float width, f
     QString URLsuffix = QString("&e=J2000&f=%1&c=none&fov=NONE").arg(type);
 
     char decsgn = (dec.Degrees() < 0.0) ? '-' : '+';
-    int dd      = abs(dec.degree());
-    int dm      = abs(dec.arcmin());
-    int ds      = abs(dec.arcsec());
+    int dd      = std::abs(dec.degree());
+    int dm      = std::abs(dec.arcmin());
+    int ds      = std::abs(dec.arcsec());
 
     // Infinite and NaN sizes are replaced by the default size and tiny DSS images are resized to default size
     if (!qIsFinite(height) || height <= 0.0)
@@ -239,13 +247,19 @@ void KSDssDownloader::startSingleDownload(const QUrl srcUrl, const QString &dest
 void KSDssDownloader::downloadError(const QString &errorString)
 {
     qDebug() << Q_FUNC_INFO << "Error " << errorString << " downloading DSS images!";
-    emit downloadComplete(false);
+    Q_EMIT downloadComplete(false);
     downloadJob->deleteLater();
 }
 
 void KSDssDownloader::singleDownloadFinished()
 {
-    m_TempFile.open();
+    if (!m_TempFile.open())
+    {
+        qWarning() << "Failed to open temporary file";
+        Q_EMIT downloadComplete(false);
+        downloadJob->deleteLater();
+        return;
+    }
     m_TempFile.write(downloadJob->downloadedData());
     m_TempFile.close();
     downloadJob->deleteLater();
@@ -256,11 +270,11 @@ void KSDssDownloader::singleDownloadFinished()
     if (mt.name().contains("image", Qt::CaseInsensitive))
     {
         qDebug() << Q_FUNC_INFO << "DSS download was successful";
-        emit downloadComplete(writeImageWithMetadata(m_TempFile.fileName(), m_FileName, m_AttemptData));
+        Q_EMIT downloadComplete(writeImageWithMetadata(m_TempFile.fileName(), m_FileName, m_AttemptData));
         return;
     }
     else
-        emit downloadComplete(false);
+        Q_EMIT downloadComplete(false);
 }
 
 void KSDssDownloader::downloadAttemptFinished()
@@ -268,14 +282,21 @@ void KSDssDownloader::downloadAttemptFinished()
     if (m_AttemptData.src == KSDssImage::Metadata::SDSS)
     {
         // FIXME: do SDSS-y things
-        emit downloadComplete(false);
+        Q_EMIT downloadComplete(false);
         deleteLater();
         downloadJob->deleteLater();
         return;
     }
     else
     {
-        m_TempFile.open();
+        if (!m_TempFile.open())
+        {
+            qWarning() << "Failed to open temporary file";
+            Q_EMIT downloadComplete(false);
+            deleteLater();
+            downloadJob->deleteLater();
+            return;
+        }
         m_TempFile.write(downloadJob->downloadedData());
         m_TempFile.close();
         downloadJob->deleteLater();
@@ -286,7 +307,7 @@ void KSDssDownloader::downloadAttemptFinished()
         if (mt.name().contains("image", Qt::CaseInsensitive))
         {
             qDebug() << Q_FUNC_INFO << "DSS download was successful";
-            emit downloadComplete(writeImageFile());
+            Q_EMIT downloadComplete(writeImageFile());
             deleteLater();
             return;
         }
@@ -298,7 +319,7 @@ void KSDssDownloader::downloadAttemptFinished()
         {
             // Nothing downloaded... very strange. Fail.
             qDebug() << Q_FUNC_INFO << "Error downloading DSS images: All alternatives failed!";
-            emit downloadComplete(false);
+            Q_EMIT downloadComplete(false);
             deleteLater();
             return;
         }
@@ -315,7 +336,7 @@ bool KSDssDownloader::writeImageFile()
 }
 
 bool KSDssDownloader::writeImageWithMetadata(const QString &srcFile, const QString &destFile,
-                                             const KSDssImage::Metadata &md)
+        const KSDssImage::Metadata &md)
 {
     // Write the temporary file into an image file with metadata
     QImage img(srcFile);

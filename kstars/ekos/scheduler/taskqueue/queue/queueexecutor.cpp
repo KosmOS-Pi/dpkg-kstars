@@ -6,10 +6,12 @@
 
 #include "queueexecutor.h"
 #include "../actions/taskaction.h"
+#include "../actions/evaluateaction.h"
 #include "../templatemanager.h"
 #include "ekos/manager.h"
 #include "indi/indilistener.h"
 #include <ekos_scheduler_debug.h>
+#include <QPointer>
 
 namespace Ekos
 {
@@ -28,7 +30,7 @@ QueueExecutor::~QueueExecutor()
 
 bool QueueExecutor::start()
 {
-    if (m_running)
+    if (m_running || m_stopping)
     {
         qCWarning(KSTARS_EKOS_SCHEDULER) << "Queue already running, cannot start";
         return false;
@@ -93,10 +95,10 @@ bool QueueExecutor::start()
     m_paused = false;
     m_abortRequested = false;
 
-    emit newLog(i18n("Starting task queue with %1 items", m_manager->count()));
+    Q_EMIT newLog(i18n("Starting task queue with %1 items", m_manager->count()));
 
     m_manager->setState(QueueManager::RUNNING);
-    emit started();
+    Q_EMIT started();
 
     // Start executing from first pending item
     executeNext();
@@ -111,7 +113,7 @@ void QueueExecutor::pause()
 
     m_paused = true;
     m_manager->setState(QueueManager::PAUSED);
-    emit paused();
+    Q_EMIT paused();
 }
 
 void QueueExecutor::resume()
@@ -121,7 +123,7 @@ void QueueExecutor::resume()
 
     m_paused = false;
     m_manager->setState(QueueManager::RUNNING);
-    emit resumed();
+    Q_EMIT resumed();
 
     // Continue execution
     if (!m_currentItem)
@@ -135,14 +137,31 @@ void QueueExecutor::stop()
     if (!m_running)
         return;
 
+    // Invalidate callbacks before abort(): script termination can deliver signals synchronously.
+    m_stopping = true;
     m_running = false;
     m_paused = false;
+    ++m_actionGeneration;
+    QPointer<QueueItem> item = m_currentItem;
+    QPointer<TaskAction> action = m_currentAction;
+    // Preserve master's disconnect-before-abort, including for synchronous script completion.
+    if (action)
+        disconnect(action, nullptr, this, nullptr);
+    if (item)
+        disconnect(item, nullptr, this, nullptr);
     m_currentItem = nullptr;
     m_currentAction = nullptr;
     m_currentActionIndex = -1;
 
+    if (action && action->status() == TaskAction::RUNNING)
+        action->abort();
+    if (item && item->status() == QueueItem::RUNNING)
+        item->setStatus(QueueItem::ABORTED);
+
+    m_manager->setCurrentItem(nullptr);
     m_manager->setState(QueueManager::IDLE);
-    emit stopped();
+    m_stopping = false;
+    Q_EMIT stopped();
 }
 
 void QueueExecutor::abort()
@@ -152,15 +171,10 @@ void QueueExecutor::abort()
 
     m_abortRequested = true;
 
-    // Stop current action if running
-    if (m_currentAction && m_currentAction->status() == TaskAction::Status::RUNNING)
-    {
-        // Action will handle abort in its own way
-        // We'll catch it in onActionStatusChanged
-    }
+    // stop() below aborts the running action
 
     m_manager->setState(QueueManager::ABORTED);
-    emit aborted();
+    Q_EMIT aborted();
 
     stop();
 }
@@ -187,7 +201,7 @@ void QueueExecutor::executeNext()
         // Queue completed
         m_running = false;
         m_manager->setState(QueueManager::COMPLETED);
-        emit completed();
+        Q_EMIT completed();
         return;
     }
 
@@ -286,7 +300,7 @@ void QueueExecutor::executeItem(QueueItem *item)
                             qCWarning(KSTARS_EKOS_SCHEDULER) << "Aborting queue due to missing device (failure_action: abort_queue)";
                             item->setErrorMessage(errorMsg);
                             item->setStatus(QueueItem::FAILED);
-                            emit itemFailed(item, errorMsg);
+                            Q_EMIT itemFailed(item, errorMsg);
                             m_currentItem = nullptr;
                             executeNext();
                             return;
@@ -296,12 +310,42 @@ void QueueExecutor::executeItem(QueueItem *item)
         }
     }
 
+    // Skip tasks for optional capabilities the device lacks (e.g. a dome without a shutter).
+    // Only skip when the device is connected and has reported its properties; otherwise let the
+    // actions run so that a missing or disconnected device fails according to its failure policy.
+    TemplateManager *templateMgr = TemplateManager::Instance();
+    TaskTemplate *tmpl = templateMgr ? templateMgr->getTemplate(task->templateId()) : nullptr;
+    if (tmpl && !tmpl->requiredProperties().isEmpty() && !task->device().isEmpty())
+    {
+        QSharedPointer<ISD::GenericDevice> device;
+        if (INDIListener::findDevice(task->device(), device) && device && device->isConnected())
+        {
+            const QStringList missing = tmpl->missingRequiredProperties([&device](const QString & name)
+            {
+                return device->getProperty(name.toUtf8().constData()).isValid();
+            });
+
+            if (!missing.isEmpty())
+            {
+                QString message = i18n("Skipping %1: %2 does not support %3", task->name(), task->device(),
+                                       missing.join(", "));
+                qCInfo(KSTARS_EKOS_SCHEDULER) << message;
+                Q_EMIT newLog(message);
+                item->setErrorMessage(message);
+                item->setStatus(QueueItem::SKIPPED);
+                m_currentItem = nullptr;
+                executeNext();
+                return;
+            }
+        }
+    }
+
     item->setStatus(QueueItem::RUNNING);
 
     qCInfo(KSTARS_EKOS_SCHEDULER) << "Starting task:" << item->task()->name()
                                   << "with" << item->task()->actions().size() << "actions";
 
-    emit itemStarted(item);
+    Q_EMIT itemStarted(item);
 
     // Start executing actions
     if (task->actions().isEmpty())
@@ -319,25 +363,51 @@ void QueueExecutor::executeItem(QueueItem *item)
 
 void QueueExecutor::executeAction(TaskAction *action)
 {
-    if (!action || m_paused || m_abortRequested)
+    if (!m_running || !m_currentItem || !action || m_paused || m_abortRequested)
         return;
 
     m_currentAction = action;
 
-    // Connect to action signals
-    connect(action, &TaskAction::statusChanged,
-            this, &QueueExecutor::onActionStatusChanged);
-    connect(action, &TaskAction::progress,
-            this, &QueueExecutor::onActionProgress);
+    // A queued callback from a stopped execution must not affect a restarted action.
+    const auto generation = ++m_actionGeneration;
+    connect(action, &TaskAction::statusChanged, this, [this, generation](TaskAction::Status status)
+    {
+        if (generation == m_actionGeneration)
+            onActionStatusChanged(status);
+    });
+    connect(action, &TaskAction::progress, this, [this, generation](const QString & message)
+    {
+        if (generation == m_actionGeneration)
+            onActionProgress(message);
+    });
 
     qCInfo(KSTARS_EKOS_SCHEDULER) << "Executing action" << (m_currentActionIndex + 1)
                                   << "of" << m_currentItem->task()->actions().size()
                                   << "- Type:" << action->type();
 
-    emit actionStarted(action);
+    Q_EMIT actionStarted(action);
+    if (!m_running || generation != m_actionGeneration)
+        return;
 
     // Reset retry counter before first execution
     action->resetRetryCounter();
+
+    // For EVALUATE actions, check if the previous SET action was skipped
+    // If so, configure the EVALUATE to accept IDLE state since the property
+    // state may not have been updated if the value was already correct
+    if (action->type() == TaskAction::EVALUATE && m_currentActionIndex > 0)
+    {
+        TaskAction *prevAction = m_currentItem->task()->actions().at(m_currentActionIndex - 1);
+        if (prevAction && prevAction->type() == TaskAction::SET && prevAction->wasSkipped())
+        {
+            auto *evaluateAction = qobject_cast<EvaluateAction *>(action);
+            if (evaluateAction)
+            {
+                qCInfo(KSTARS_EKOS_SCHEDULER) << "Previous SET action was skipped, configuring EVALUATE to accept IDLE state";
+                evaluateAction->setAcceptIdleOnSkippedPredecessor(true);
+            }
+        }
+    }
 
     // Execute the action
     action->start();
@@ -352,13 +422,14 @@ void QueueExecutor::onItemStatusChanged(QueueItem::Status status)
 
 void QueueExecutor::onActionStatusChanged(TaskAction::Status status)
 {
-    if (!m_currentAction || !m_currentItem)
+    if (!m_running || !m_currentAction || !m_currentItem)
         return;
 
     TaskAction *action = qobject_cast<TaskAction *>(sender());
     if (!action || action != m_currentAction)
         return;
 
+    const auto generation = m_actionGeneration;
     switch (status)
     {
         case TaskAction::Status::COMPLETED:
@@ -366,7 +437,9 @@ void QueueExecutor::onActionStatusChanged(TaskAction::Status status)
             disconnect(action, nullptr, this, nullptr);
 
             qCInfo(KSTARS_EKOS_SCHEDULER) << "Action" << (m_currentActionIndex + 1) << "completed successfully";
-            emit actionCompleted(action);
+            Q_EMIT actionCompleted(action);
+            if (!m_running || generation != m_actionGeneration)
+                return;
             updateProgress();
 
             // Move to next action
@@ -388,7 +461,9 @@ void QueueExecutor::onActionStatusChanged(TaskAction::Status status)
             disconnect(action, nullptr, this, nullptr);
 
             qCWarning(KSTARS_EKOS_SCHEDULER) << "Action" << (m_currentActionIndex + 1) << "failed:" << action->errorMessage();
-            emit actionFailed(action, action->errorMessage());
+            Q_EMIT actionFailed(action, action->errorMessage());
+            if (!m_running || generation != m_actionGeneration)
+                return;
             handleActionFailure(action);
             break;
 
@@ -410,8 +485,11 @@ void QueueExecutor::onActionStatusChanged(TaskAction::Status status)
 
 void QueueExecutor::onActionProgress(const QString &message)
 {
+    if (!m_running || !m_currentItem || sender() != m_currentAction)
+        return;
+
     updateProgress();
-    emit progress(m_currentItem->progress(), message);
+    Q_EMIT progress(m_currentItem->progress(), message);
 }
 
 void QueueExecutor::handleItemCompletion(QueueItem *item)
@@ -425,7 +503,7 @@ void QueueExecutor::handleItemCompletion(QueueItem *item)
     item->setProgress(100);
 
     item->setStatus(QueueItem::COMPLETED);
-    emit itemCompleted(item);
+    Q_EMIT itemCompleted(item);
 
     m_currentItem = nullptr;
     m_currentAction = nullptr;
@@ -444,7 +522,7 @@ void QueueExecutor::handleItemFailure(QueueItem *item)
                                      << "- Error:" << item->errorMessage();
 
     item->setStatus(QueueItem::FAILED);
-    emit itemFailed(item, item->errorMessage());
+    Q_EMIT itemFailed(item, item->errorMessage());
 
     m_currentItem = nullptr;
     m_currentAction = nullptr;

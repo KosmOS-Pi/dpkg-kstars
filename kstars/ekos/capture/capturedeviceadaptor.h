@@ -14,11 +14,16 @@
 #include "indi/indidome.h"
 #include "indi/indicamerachip.h"
 #include "indi/indidustcap.h"
+#include "indi/indilightbox.h"
 #include "indi/indimount.h"
+#include "indi/indirotator.h"
 
 #include "ekos/auxiliary/filtermanager.h"
 
-namespace {
+#include <QPointer>
+
+namespace
+{
 class Camera;
 class LightBox;
 class Rotator;
@@ -33,8 +38,8 @@ class CaptureDeviceAdaptor: public QObject
 {
         Q_OBJECT
 
-public:
-    CaptureDeviceAdaptor() {}
+    public:
+        CaptureDeviceAdaptor() {}
 
         //////////////////////////////////////////////////////////////////////
         // current sequence job's state machine
@@ -94,7 +99,8 @@ public:
         }
         ISD::CameraChip *getActiveChip()
         {
-            return m_ActiveChip;
+            // The chip belongs to the active camera and is deleted along with it
+            return m_ActiveCamera.isNull() ? nullptr : m_ActiveChip;
         }
 
         // FIXME add support for guide head, not implemented yet
@@ -268,7 +274,7 @@ public:
          */
         void queryHasShutter();
 
-signals:
+    Q_SIGNALS:
         /**
          * @brief filterIdChanged Update of the currently selected filter ID
          */
@@ -323,6 +329,10 @@ signals:
          */
         void dustCapStatusChanged(ISD::DustCap::Status status);
         /**
+         * @brief light box status change
+         */
+        void lightBoxStatusChanged(ISD::LightBox::LightStatus status);
+        /**
          * @brief telescope status change
          */
         void scopeStatusChanged(ISD::Mount::Status status);
@@ -347,7 +357,7 @@ signals:
          */
         void hasShutter(bool present);
 
-public slots:
+    public Q_SLOTS:
         /**
          * @brief Slot that reads the requested device state and publishes the corresponding event
          * @param state device state that needs to be read directly
@@ -358,25 +368,25 @@ public slots:
          */
         void readCurrentMountParkState();
 
-private:
+    private:
         // the state machine for the current sequence job
         QSharedPointer<SequenceJobState> currentSequenceJobState;
         // the light box device
-        ISD::LightBox *m_ActiveLightBox { nullptr };
+        QPointer<ISD::LightBox> m_ActiveLightBox;
         // the dust cap
-        ISD::DustCap *m_ActiveDustCap { nullptr };
+        QPointer<ISD::DustCap> m_ActiveDustCap;
         // the current mount
-        ISD::Mount *m_ActiveMount { nullptr };
+        QPointer<ISD::Mount> m_ActiveMount;
         // the current dome
-        ISD::Dome *m_ActiveDome { nullptr };
+        QPointer<ISD::Dome> m_ActiveDome;
         // active rotator device
-        ISD::Rotator * m_ActiveRotator { nullptr };
+        QPointer<ISD::Rotator> m_ActiveRotator;
         // active camera device
-        ISD::Camera * m_ActiveCamera { nullptr };
-        // active CCD chip
+        QPointer<ISD::Camera> m_ActiveCamera;
+        // active CCD chip, owned by the active camera
         ISD::CameraChip * m_ActiveChip { nullptr };
         // currently active filter wheel device
-        ISD::FilterWheel * m_ActiveFilterWheel { nullptr };
+        QPointer<ISD::FilterWheel> m_ActiveFilterWheel;
         // currently active filter manager
         QSharedPointer<FilterManager> m_FilterManager;
 

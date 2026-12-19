@@ -15,6 +15,7 @@
 #include "indiapi.h"
 #include "indi/indistd.h"
 #include "indi/indidustcap.h"
+#include "indi/indilightbox.h"
 #include "indi/indicamera.h"
 #include "indi/indimount.h"
 #include "indi/indidome.h"
@@ -57,18 +58,18 @@ class CameraState: public QObject
         // ////////////////////////////////////////////////////////////////////
         // sequence jobs
         // ////////////////////////////////////////////////////////////////////
-        QList<QSharedPointer<SequenceJob> > &allJobs();
+        QList < QSharedPointer < SequenceJob> > &allJobs();
 
-        QSharedPointer<SequenceQueue> getSequenceQueue()
+        QSharedPointer < SequenceQueue > getSequenceQueue()
         {
             return m_sequenceQueue;
         }
 
-        const QSharedPointer<SequenceJob> &getActiveJob()
+        const QSharedPointer < SequenceJob > &getActiveJob()
         {
             return m_activeJob;
         }
-        void setActiveJob(const QSharedPointer<SequenceJob> &value);
+        void setActiveJob(const QSharedPointer < SequenceJob > &value);
 
         const QUrl &sequenceURL() const;
         void setSequenceURL(const QUrl &newSequenceURL);
@@ -76,11 +77,11 @@ class CameraState: public QObject
         // ////////////////////////////////////////////////////////////////////
         // pointer to last captured frame
         // ////////////////////////////////////////////////////////////////////
-        QSharedPointer<FITSData> imageData()
+        QSharedPointer < FITSData > imageData()
         {
             return m_ImageData;
         }
-        void setImageData(QSharedPointer<FITSData> newImageData)
+        void setImageData(QSharedPointer < FITSData > newImageData)
         {
             m_ImageData = newImageData;
         }
@@ -94,7 +95,7 @@ class CameraState: public QObject
         // With this construct we could do a lazy initialization of current values if setCurrent...()
         // sets this flag to true. This is necessary since we listen to the events, but as long as
         // the value does not change, there won't be an event.
-        QMap<CaptureWorkflowActionType, bool> isInitialized;
+        QMap < CaptureWorkflowActionType, bool > isInitialized;
 
         // ////////////////////////////////////////////////////////////////////
         // flat preparation attributes
@@ -258,15 +259,19 @@ class CameraState: public QObject
 
         void setCurrentFilterPosition(int position, const QString &name, const QString &focusFilterName);
 
-        LightState getLightBoxLightState() const
+        ISD::LightBox::LightStatus getLightBoxLightState() const
         {
             return m_lightBoxLightState;
         }
-        void setLightBoxLightState(LightState value)
+        void setLightBoxLightState(ISD::LightBox::LightStatus value)
         {
             m_lightBoxLightState = value;
         }
 
+        /**
+         * @brief lightBoxLightEnabled true if Capture has turned on the light box light, which
+         * is then turned off again when capturing ends.
+         */
         bool lightBoxLightEnabled() const
         {
             return m_lightBoxLightEnabled;
@@ -281,11 +286,11 @@ class CameraState: public QObject
          */
         void dustCapStateChanged(ISD::DustCap::Status status);
 
-        CapState getDustCapState() const
+        ISD::DustCap::Status getDustCapState() const
         {
             return m_dustCapState;
         }
-        void setDustCapState(CapState value)
+        void setDustCapState(ISD::DustCap::Status value)
         {
             m_dustCapState = value;
         }
@@ -326,10 +331,10 @@ class CameraState: public QObject
             m_domeState = value;
         }
 
-        QSharedPointer<MeridianFlipState> getMeridianFlipState();
-        void setMeridianFlipState(QSharedPointer<MeridianFlipState> state);
+        QSharedPointer < MeridianFlipState > getMeridianFlipState();
+        void setMeridianFlipState(QSharedPointer < MeridianFlipState > state);
 
-        QSharedPointer<RefocusState> getRefocusState() const
+        QSharedPointer < RefocusState > getRefocusState() const
         {
             return m_refocusState;
         }
@@ -699,7 +704,7 @@ class CameraState: public QObject
          * calculation results are discarded since Ekos does not save this information to the sequence file.
          * Possible solution is to write to a local config file to keep this information persist between sessions.
          */
-        bool setDarkFlatExposure(const QSharedPointer<SequenceJob> &job);
+        bool setDarkFlatExposure(const QSharedPointer < SequenceJob > &job);
 
         /**
          * @brief checkSeqBoundary Determine the next file number sequence.
@@ -832,13 +837,26 @@ class CameraState: public QObject
 
         bool isCaptureRunning()
         {
-            return (m_CaptureState == CAPTURE_PROGRESS || m_CaptureState == CAPTURE_CAPTURING || m_CaptureState == CAPTURE_PAUSE_PLANNED ||
-                    m_CaptureState == CAPTURE_IMAGE_RECEIVED || m_CaptureState == CAPTURE_CHANGING_FILTER || m_CaptureState == CAPTURE_CALIBRATING);
+            return (m_CaptureState == CAPTURE_PROGRESS || m_CaptureState == CAPTURE_CAPTURING
+                    || m_CaptureState == CAPTURE_PAUSE_PLANNED ||
+                    m_CaptureState == CAPTURE_IMAGE_RECEIVED || m_CaptureState == CAPTURE_CHANGING_FILTER
+                    || m_CaptureState == CAPTURE_CALIBRATING);
         }
 
         bool isCaptureStopped()
         {
             return (m_CaptureState == CAPTURE_IDLE || m_CaptureState == CAPTURE_ABORTED || m_CaptureState == CAPTURE_SUSPENDED);
+        }
+
+        /**
+         * @brief isCaptureSuspended Capturing has been stopped temporarily and is
+         *        expected to be resumed. In contrast to {@see #isCaptureStopped()}, this
+         *        excludes capturing that has been aborted, which must never be restarted
+         *        automatically.
+         */
+        bool isCaptureSuspended()
+        {
+            return (m_CaptureState == CAPTURE_SUSPENDED);
         }
 
         bool isCapturePausing()
@@ -896,11 +914,11 @@ class CameraState: public QObject
             m_ExposureRange.max = max;
         }
 
-        QMap<ISD::CameraChip *, QVariantMap> &frameSettings()
+        QMap < ISD::CameraChip *, QVariantMap > &frameSettings()
         {
             return m_frameSettings;
         }
-        void setFrameSettings(const QMap<ISD::CameraChip *, QVariantMap> &value)
+        void setFrameSettings(const QMap < ISD::CameraChip *, QVariantMap > &value)
         {
             m_frameSettings = value;
         }
@@ -923,7 +941,7 @@ class CameraState: public QObject
             m_CalibrationPreAction = value;
         }
 
-        QList<QMap<QString, QVariant> > &DSLRInfos()
+        QList < QMap < QString, QVariant> > &DSLRInfos()
         {
             return m_DSLRInfos;
         }
@@ -939,7 +957,7 @@ class CameraState: public QObject
 
         void setPrepareComplete(bool success);
 
-signals:
+    Q_SIGNALS:
         // controls for capture execution
         void captureBusy(bool busy);
         void startCapture();
@@ -989,16 +1007,26 @@ signals:
         // initialize the class
         void init();
 
+        /**
+         * @brief Set the filter of the active job before in-sequence focusing.
+         * Another module may have changed the filter since the last frame, e.g. Align after a meridian flip or after
+         * the scheduler's alignment check. The job's own filter is only set when its next exposure starts, which is
+         * after focusing, so focusing would otherwise run on that other filter.
+         * @param reason why focusing is required
+         * @return true while the filter change is in progress, false when focusing may start
+         */
+        bool prepareFocusFilter(RefocusState::RefocusReason reason);
+
         // Container for the list of SequenceJobs.
-        QSharedPointer<SequenceQueue> m_sequenceQueue;
+        QSharedPointer < SequenceQueue > m_sequenceQueue;
         // Currently active sequence job.
-        QSharedPointer<SequenceJob> m_activeJob;
+        QSharedPointer < SequenceJob > m_activeJob;
         // pointer to the image data
-        QSharedPointer<FITSData> m_ImageData;
+        QSharedPointer < FITSData > m_ImageData;
         // CCD Chip frame settings
-        QMap<ISD::CameraChip *, QVariantMap> m_frameSettings;
+        QMap < ISD::CameraChip *, QVariantMap > m_frameSettings;
         // DSLR Infos
-        QList<QMap<QString, QVariant>> m_DSLRInfos;
+        QList < QMap < QString, QVariant>> m_DSLRInfos;
 
         // current optical train
         QString m_opticalTrain;
@@ -1009,6 +1037,8 @@ signals:
         QString m_CurrentFilterName { "--" };
         // holds the filter name used for focusing or "--" if the current one is used
         QString m_CurrentFocusFilterName { "--" };
+        // filter position requested by prepareFocusFilter(), INVALID_VALUE if none is pending
+        int m_FocusFilterRequest { INVALID_VALUE };
         // Captured Frames Map
         CapturedFramesMap m_capturedFramesMap;
         // are we in the starting phase of capturing?
@@ -1087,8 +1117,8 @@ signals:
         IPState m_DitheringState {IPS_IDLE};
         AlignState m_AlignState { ALIGN_IDLE };
         FilterState m_FilterManagerState { FILTER_IDLE };
-        LightState m_lightBoxLightState { CAP_LIGHT_UNKNOWN };
-        CapState m_dustCapState { CAP_UNKNOWN };
+        ISD::LightBox::LightStatus m_lightBoxLightState { ISD::LightBox::LIGHT_UNKNOWN };
+        ISD::DustCap::Status m_dustCapState { ISD::DustCap::CAP_UNKNOWN };
         ISD::Mount::Status m_scopeState { ISD::Mount::MOUNT_IDLE };
         ISD::Mount::PierSide m_pierSide { ISD::Mount::PIER_UNKNOWN };
         ISD::ParkStatus m_scopeParkState { ISD::PARK_UNKNOWN };
@@ -1103,9 +1133,9 @@ signals:
         uint m_ditherCounter { 0 };
 
         /* Refocusing */
-        QSharedPointer<RefocusState> m_refocusState;
+        QSharedPointer < RefocusState > m_refocusState;
         /* Meridian Flip */
-        QSharedPointer<MeridianFlipState> mf_state;
+        QSharedPointer < MeridianFlipState > mf_state;
 
         /**
          * @brief Add log message

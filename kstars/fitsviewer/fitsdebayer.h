@@ -6,34 +6,35 @@
 
 #pragma once
 
-#include "bayer.h"
+#include "bayerparameters.h"
 #include "ui_fitsdebayer.h"
 
 class FITSViewer;
 
 class debayerUI : public QDialog, public Ui::FITSDebayerDialog
 {
-    Q_OBJECT
+        Q_OBJECT
 
-  public:
-    explicit debayerUI(QDialog *parent = 0);
+    public:
+        explicit debayerUI(QDialog *parent = 0);
 };
 
 class FITSDebayer : public QDialog
 {
-    Q_OBJECT
+        Q_OBJECT
 
-  public:
-    explicit FITSDebayer(FITSViewer *parent);
+    public:
+        explicit FITSDebayer(FITSViewer *parent);
 
-    virtual ~FITSDebayer() override = default;
+        virtual ~FITSDebayer() override = default;
 
-    void setBayerParams(BayerParams *param);
+        void setBayerParams(BayerParameters *param);
 
-  public slots:
-    void applyDebayer();
+    public Q_SLOTS:
+        void applyDebayer();
 
-  private:
-    FITSViewer *viewer { nullptr };
-    debayerUI *ui { nullptr };
+    private:
+        void updateMethodList();
+        FITSViewer *viewer { nullptr };
+        debayerUI *ui { nullptr };
 };

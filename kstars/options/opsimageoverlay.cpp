@@ -33,20 +33,20 @@ OpsImageOverlay::OpsImageOverlay() : QFrame(KStars::Instance())
     connect(m_ConfigDialog->button(QDialogButtonBox::Ok), SIGNAL(clicked()), SLOT(slotApply()));
 
     ImageOverlayComponent *overlayComponent = dynamic_cast<ImageOverlayComponent*>(
-                KStarsData::Instance()->skyComposite()->imageOverlay());
+            KStarsData::Instance()->skyComposite()->imageOverlay());
     connect(solveButton, &QPushButton::clicked, overlayComponent, &ImageOverlayComponent::startSolving,
             Qt::UniqueConnection);
     connect(refreshB, &QPushButton::clicked, overlayComponent, &ImageOverlayComponent::reload,
             Qt::UniqueConnection);
-    connect(kcfg_ShowImageOverlays, &QCheckBox::stateChanged, [](int state)
+    connect(kcfg_ShowImageOverlays, &QCheckBox::toggled, [](bool state)
     {
         Options::setShowImageOverlays(state);
     });
-    connect(kcfg_ShowSelectedImageOverlay, &QCheckBox::stateChanged, [](int state)
+    connect(kcfg_ShowSelectedImageOverlay, &QCheckBox::toggled, [](bool state)
     {
         Options::setShowSelectedImageOverlay(state);
     });
-    connect(kcfg_ShowImageOverlaysBelowCatalogs, &QCheckBox::stateChanged, [](int state)
+    connect(kcfg_ShowImageOverlaysBelowCatalogs, &QCheckBox::toggled, [](bool state)
     {
         Options::setShowImageOverlaysBelowCatalogs(state);
     });

@@ -11,7 +11,6 @@
 #include "Options.h"
 #include "scheduler.h"
 #include "schedulermodulestate.h"
-#include "ekos/ekos.h"
 #include "ui_scheduler.h"
 #include "schedulerjob.h"
 #include "schedulerutils.h"
@@ -23,6 +22,11 @@ constexpr int SCHEDULE_RESOLUTION_MINUTES = 2;
 
 namespace Ekos
 {
+
+namespace
+{
+bool allowJob(const SchedulerJob *job, bool rescheduleAbortsImmediate, bool rescheduleAbortsQueue, bool rescheduleErrors);
+}  // namespace
 
 GreedyScheduler::GreedyScheduler()
 {
@@ -99,7 +103,6 @@ void GreedyScheduler::scheduleJobs(const QList<SchedulerJob *> &jobs,
                 }
                 else
                 {
-                    QString reason;
                     for (int offset = 20; offset >= 0; offset -= 4)
                     {
                         auto now = SchedulerModuleState::getLocalTime().addSecs(offset * 3600);
@@ -109,10 +112,24 @@ void GreedyScheduler::scheduleJobs(const QList<SchedulerJob *> &jobs,
                             const auto &job = jobs[i - 1];
                             if (job->getState() == SCHEDJOB_COMPLETE)
                                 logger->appendLogText(i18n("(%1) Job %2: has completed.", i, job->getName()));
+                            // Aborted or failed jobs that the error handling settings do not allow to
+                            // reschedule are never considered, whatever their constraints.
+                            else if ((job->getState() == SCHEDJOB_ABORTED || job->getState() == SCHEDJOB_ERROR) &&
+                                     !allowJob(job, rescheduleAbortsImmediate, rescheduleAbortsQueue, rescheduleErrors))
+                                logger->appendLogText(job->getState() == SCHEDJOB_ERROR ?
+                                                      i18n("(%1) Job %2: cannot run because: it failed and errors are not rescheduled", i,
+                                                           job->getName()) :
+                                                      i18n("(%1) Job %2: cannot run because: it was aborted and aborted jobs are not rescheduled", i,
+                                                           job->getName()));
                             else
                             {
+                                // getNextEndTime() only sets the reason when a constraint is violated.
+                                QString reason;
                                 job->getNextEndTime(now, SCHEDULE_RESOLUTION_MINUTES, &reason, soon);
-                                logger->appendLogText(i18n("(%1) Job %2: cannot run because: %3", i, job->getName(), reason));
+                                if (reason.isEmpty())
+                                    logger->appendLogText(i18n("(%1) Job %2: no constraint violated", i, job->getName()));
+                                else
+                                    logger->appendLogText(i18n("(%1) Job %2: cannot run because: %3", i, job->getName(), reason));
                             }
                         }
                         if (offset == 0)
@@ -195,7 +212,7 @@ void GreedyScheduler::prepareJobsForEvaluation(
     const QMap<QString, uint16_t> &capturedFramesCount, ModuleLogger *logger, bool reestimateJobTimes) const
 {
     // Remove some finished jobs from eval.
-    foreach (SchedulerJob *job, jobs)
+    for (auto job : jobs)
     {
         job->clearSimulatedSchedule();
         switch (job->getCompletionCondition())
@@ -227,7 +244,7 @@ void GreedyScheduler::prepareJobsForEvaluation(
     }
 
     // Change the state to eval or ERROR/ABORTED for all jobs that will be evaluated.
-    foreach (SchedulerJob *job, jobs)
+    for (auto job : jobs)
     {
         switch (job->getState())
         {
@@ -251,7 +268,7 @@ void GreedyScheduler::prepareJobsForEvaluation(
     }
 
     // Estimate the job times
-    foreach (SchedulerJob *job, jobs)
+    for (auto job : jobs)
     {
         if (job->getState() == SCHEDJOB_INVALID || job->getState() == SCHEDJOB_COMPLETE)
             continue;
@@ -365,6 +382,16 @@ SchedulerJob *GreedyScheduler::selectNextJob(const QList<SchedulerJob *> &jobs, 
     SchedulerJob * nextJob = nullptr;
     QString interruptStr;
 
+    // The first time a job may start: an aborted job or a job with an error may have to wait. Not the job that is
+    // running: it is marked aborted while it recovers within its run, e.g. when the scheduler restarts its guiding
+    // after a lost guide star, and its own abort must not stop that run.
+    auto searchStart = [&](const SchedulerJob * job) -> QDateTime
+    {
+        if (currentJob && job == currentJob && job->getState() == SCHEDJOB_BUSY)
+            return now;
+        return firstPossibleStart(job, now, rescheduleAbortsQueue, abortDelaySeconds, rescheduleErrors, errorDelaySeconds);
+    };
+
     for (int i = 0; i < jobs.size(); ++i)
     {
         SchedulerJob * const job = jobs[i];
@@ -379,8 +406,7 @@ SchedulerJob *GreedyScheduler::selectNextJob(const QList<SchedulerJob *> &jobs, 
         }
 
         // If the job state is abort or error, might have to delay the first possible start time.
-        QDateTime startSearchingtAt = firstPossibleStart(
-                                          job, now, rescheduleAbortsQueue, abortDelaySeconds, rescheduleErrors, errorDelaySeconds);
+        QDateTime startSearchingtAt = searchStart(job);
 
         TEST_PRINT(stderr, "  start searching at %s\n", startSearchingtAt.toString().toLatin1().data());
         // Find the first time this job can meet all its constraints.
@@ -456,9 +482,7 @@ SchedulerJob *GreedyScheduler::selectNextJob(const QList<SchedulerJob *> &jobs, 
                 if (!allowJob(atJob, rescheduleAbortsImmediate, rescheduleAbortsQueue, rescheduleErrors))
                     continue;
                 // If the job state is abort or error, might have to delay the first possible start time.
-                QDateTime startSearchingtAt = firstPossibleStart(
-                                                  atJob, now, rescheduleAbortsQueue, abortDelaySeconds, rescheduleErrors,
-                                                  errorDelaySeconds);
+                QDateTime startSearchingtAt = searchStart(atJob);
                 // atTime above is the user-specified start time. atJobStartTime is the time it can
                 // actually start, given all the constraints (altitude, twilight, etc).
                 const QDateTime atJobStartTime = atJob->getNextPossibleStartTime(startSearchingtAt, SCHEDULE_RESOLUTION_MINUTES, currentJob
@@ -467,7 +491,7 @@ SchedulerJob *GreedyScheduler::selectNextJob(const QList<SchedulerJob *> &jobs, 
                 {
                     // This difference between the user-specified start time, and the time it can really start.
                     const double startDelta = atJobStartTime.secsTo(atTime);
-                    if (fabs(startDelta) < 20 * 60)
+                    if (std::abs(startDelta) < 20 * 60)
                     {
                         // If we're looking for a new job to start, then give the START_AT priority
                         // if it's within 10 minutes of its user-specified time.
@@ -532,8 +556,7 @@ SchedulerJob *GreedyScheduler::selectNextJob(const QList<SchedulerJob *> &jobs, 
                 const bool evaluatingCurrentJob = (currentJob && (job == currentJob));
 
                 // If the job state is abort or error, might have to delay the first possible start time.
-                QDateTime startSearchingtAt = firstPossibleStart(
-                                                  job, now, rescheduleAbortsQueue, abortDelaySeconds, rescheduleErrors, errorDelaySeconds);
+                QDateTime startSearchingtAt = searchStart(job);
 
                 // Find the first time this job can meet all its constraints.
                 const QDateTime startTime = job->getNextPossibleStartTime(startSearchingtAt, SCHEDULE_RESOLUTION_MINUTES,
@@ -608,7 +631,7 @@ QDateTime GreedyScheduler::simulate(const QList<SchedulerJob *> &jobs, const QDa
     QList<SchedulerJob *> scheduledJobs;
     QDateTime simEndTime;
 
-    foreach (SchedulerJob *job, jobs)
+    for (auto job : jobs)
     {
         SchedulerJob *newJob = new SchedulerJob();
         // Make sure the copied class pointers aren't affected!
@@ -624,7 +647,7 @@ QDateTime GreedyScheduler::simulate(const QList<SchedulerJob *> &jobs, const QDa
     // and the number of them where a simulated start has been scheduled.
     int numStartupCandidates = 0, numStartups = 0;
     // Reset the start times.
-    foreach (SchedulerJob *job, copiedJobs)
+    for (auto job : copiedJobs)
     {
         job->setStartupTime(QDateTime());
         const auto state = job->getState();
@@ -671,7 +694,7 @@ QDateTime GreedyScheduler::simulate(const QList<SchedulerJob *> &jobs, const QDa
         // Find the next start_at time, and use that as an end constraint to getNextEndTime
         // if it's before jobInterruptTime.
         QDateTime nextStartAtTime;
-        foreach (SchedulerJob *job, simJobs)
+        for (auto job : simJobs)
         {
             if (job != selectedJob &&
                     job->getStartupCondition() == START_AT &&
@@ -926,7 +949,7 @@ QString GreedyScheduler::jobScheduleString(const JobSchedule &jobSchedule)
 
 void GreedyScheduler::printSchedule(const QList<JobSchedule> &schedule)
 {
-    foreach (auto &line, schedule)
+    for (auto line : schedule)
     {
         fprintf(stderr, "%s\n", QString("%1 %2 --> %3 (%4)")
                 .arg(jobScheduleString(line)).toLatin1().data());

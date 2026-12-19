@@ -91,7 +91,7 @@ bool NOMADStarDataWriter::createTable()
  *of years
  */
 void NOMADStarDataWriter::calculatePMCoords(double startRA, double startDec, double dRA, double dDec, double *endRA,
-                                            double *endDec, float years)
+        double *endDec, float years)
 {
     // (Translated from Perl)
     double theta0 = hour2rad(startRA);
@@ -100,7 +100,7 @@ void NOMADStarDataWriter::calculatePMCoords(double startRA, double startDec, dou
     double PMperyear = sqrt(dRA * dRA + dDec * dDec);
 
     double dir0 = (years > 0.0) ? atan2(dRA, dDec) : atan2(-dRA, -dDec); // If years < 0, we're precessing backwards
-    double PM   = PMperyear * fabs(years);
+    double PM   = PMperyear * std::abs(years);
 
     double dst = deg2rad(arcsec2deg(PM / 1000.0)); // Milliarcsecond -> radian
 
@@ -370,7 +370,7 @@ bool NOMADStarDataWriter::writeStarDataToDB()
                 double separationsqr = (RA1deg - RA2deg) * (RA1deg - RA2deg) +
                                        (Dec1 - Dec2) * (Dec1 - Dec2); // Separation in degrees // ugly.
                 if (separationsqr >
-                    0.69) // 50 arcminutes converted to degrees, squared and rounded below = 0.69. (This has nothing to do with sex positions.)
+                        0.69) // 50 arcminutes converted to degrees, squared and rounded below = 0.69. (This has nothing to do with sex positions.)
                 {
                     m_Mesh->intersect(RA1deg, Dec1, RA2deg, Dec2);
                     MeshIterator trixels(m_Mesh);

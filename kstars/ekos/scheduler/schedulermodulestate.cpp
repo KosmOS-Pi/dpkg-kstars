@@ -20,7 +20,11 @@ namespace Ekos
 QDateTime SchedulerModuleState::m_Dawn, SchedulerModuleState::m_Dusk, SchedulerModuleState::m_PreDawnDateTime;
 GeoLocation *SchedulerModuleState::storedGeo = nullptr;
 
-SchedulerModuleState::SchedulerModuleState() {}
+SchedulerModuleState::SchedulerModuleState()
+{
+    m_currentPositionDebouncer.setInterval(300);
+    connect(&m_currentPositionDebouncer, &QTimer::timeout, this, &SchedulerModuleState::emitCurrentPosition);
+}
 
 void SchedulerModuleState::init()
 {
@@ -35,6 +39,9 @@ void SchedulerModuleState::init()
 
 void SchedulerModuleState::setCurrentProfile(const QString &newName, bool signal)
 {
+    if (m_profiles.isEmpty())
+        return;
+
     bool changed = (newName != m_currentProfile);
 
     if (m_profiles.contains(newName))
@@ -46,7 +53,7 @@ void SchedulerModuleState::setCurrentProfile(const QString &newName, bool signal
     }
     // update the UI
     if (signal && changed)
-        emit currentProfileChanged();
+        Q_EMIT currentProfileChanged();
 }
 
 void SchedulerModuleState::updateProfiles(const QStringList &newProfiles)
@@ -59,7 +66,7 @@ void SchedulerModuleState::updateProfiles(const QStringList &newProfiles)
     m_profiles = allProfiles;
     // ensure that the selected profile still exists
     setCurrentProfile(selected, false);
-    emit profilesChanged();
+    Q_EMIT profilesChanged();
 }
 
 SchedulerJob *SchedulerModuleState::activeJob(const QString &trainname) const
@@ -69,7 +76,7 @@ SchedulerJob *SchedulerModuleState::activeJob(const QString &trainname) const
         return m_activeJob;
     else
     {
-        foreach (auto follower, m_activeJob->followerJobs())
+        for (auto follower : m_activeJob->followerJobs())
         {
             if (follower->getOpticalTrain() == trainname)
                 return follower;
@@ -82,6 +89,9 @@ SchedulerJob *SchedulerModuleState::activeJob(const QString &trainname) const
 
 void SchedulerModuleState::setActiveJob(SchedulerJob *newActiveJob)
 {
+    // A pending capture restart belongs to the run of the previous job
+    if (newActiveJob != m_activeJob)
+        m_captureRestartPending = false;
     m_activeJob = newActiveJob;
 }
 
@@ -107,14 +117,18 @@ QList<SchedulerJob *> SchedulerModuleState::followerJobs()
 
 void SchedulerModuleState::updateJobStage(SchedulerJobStage stage)
 {
+    // A job run that ends or starts over loads its sequence again
+    if (stage == SCHEDSTAGE_IDLE)
+        m_captureRestartPending = false;
+
     if (activeJob() == nullptr)
     {
-        emit jobStageChanged(SCHEDSTAGE_IDLE);
+        Q_EMIT jobStageChanged(SCHEDSTAGE_IDLE);
     }
     else
     {
         activeJob()->setStage(stage);
-        emit jobStageChanged(stage);
+        Q_EMIT jobStageChanged(stage);
     }
 }
 
@@ -131,13 +145,28 @@ QJsonArray SchedulerModuleState::getJSONJobs()
 void SchedulerModuleState::setSchedulerState(const SchedulerState &newState)
 {
     m_schedulerState = newState;
-    emit schedulerStateChanged(newState);
+    Q_EMIT schedulerStateChanged(newState);
 }
 
 void SchedulerModuleState::setCurrentPosition(int newCurrentPosition)
 {
     m_currentPosition = newCurrentPosition;
-    emit currentPositionChanged(newCurrentPosition);
+    m_currentPositionDebouncer.stop();
+    m_currentPositionDebouncer.start();
+}
+
+void SchedulerModuleState::emitCurrentPosition()
+{
+    Q_EMIT currentPositionChanged(m_currentPosition);
+}
+
+void SchedulerModuleState::flushCurrentPosition()
+{
+    if (m_currentPositionDebouncer.isActive())
+    {
+        m_currentPositionDebouncer.stop();
+        emitCurrentPosition();
+    }
 }
 
 void SchedulerModuleState::setStartupState(StartupState state)
@@ -145,7 +174,7 @@ void SchedulerModuleState::setStartupState(StartupState state)
     if (m_startupState != state)
     {
         m_startupState = state;
-        emit startupStateChanged(state);
+        Q_EMIT startupStateChanged(state);
     }
 }
 
@@ -154,7 +183,7 @@ void SchedulerModuleState::setShutdownState(ShutdownState state)
     if (m_shutdownState != state)
     {
         m_shutdownState = state;
-        emit shutdownStateChanged(state);
+        Q_EMIT shutdownStateChanged(state);
     }
 }
 
@@ -163,7 +192,7 @@ void SchedulerModuleState::setParkWaitState(ParkWaitState state)
     if (m_parkWaitState != state)
     {
         m_parkWaitState = state;
-        emit parkWaitStateChanged(state);
+        Q_EMIT parkWaitStateChanged(state);
     }
 }
 
@@ -179,14 +208,14 @@ bool SchedulerModuleState::removeJob(const int currentRow)
     // Can't delete the currently running job
     if (job == m_activeJob)
     {
-        emit newLog(i18n("Cannot delete currently running job '%1'.", job->getName()));
+        Q_EMIT newLog(i18n("Cannot delete currently running job '%1'.", job->getName()));
         return false;
     }
     else if (job == nullptr || (activeJob() == nullptr && schedulerState() != SCHEDULER_IDLE))
     {
         // Don't allow delete--worried that we're about to schedule job that's being deleted.
-        emit newLog(i18n("Cannot delete job. Scheduler state: %1",
-                         getSchedulerStatusString(schedulerState(), true)));
+        Q_EMIT newLog(i18n("Cannot delete job. Scheduler state: %1",
+                           getSchedulerStatusString(schedulerState(), true)));
         return false;
     }
 
@@ -291,7 +320,7 @@ void SchedulerModuleState::setEkosState(EkosState state)
     {
         qCDebug(KSTARS_EKOS_SCHEDULER) << "EKOS state changed from" << m_ekosState << "to" << state;
         m_ekosState = state;
-        emit ekosStateChanged(state);
+        Q_EMIT ekosStateChanged(state);
     }
 }
 
@@ -323,6 +352,7 @@ void SchedulerModuleState::resetFailureCounters()
     resetGuideFailureCount();
     resetAlignFailureCount();
     resetCaptureFailureCount();
+    resetSlewFailureCount();
 }
 
 bool SchedulerModuleState::increaseIndiConnectFailureCount()
@@ -391,13 +421,18 @@ bool SchedulerModuleState::increaseAlignFailureCount()
     return (++m_alignFailureCount <= MAX_FAILURE_ATTEMPTS);
 }
 
+bool SchedulerModuleState::increaseSlewFailureCount()
+{
+    return (++m_slewFailureCount <= MAX_FAILURE_ATTEMPTS);
+}
+
 void SchedulerModuleState::setIndiState(INDIState state)
 {
     if (m_indiState != state)
     {
         qCDebug(KSTARS_EKOS_SCHEDULER) << "INDI state changed from" << m_indiState << "to" << state;
         m_indiState = state;
-        emit indiStateChanged(state);
+        Q_EMIT indiStateChanged(state);
     }
 }
 
@@ -431,6 +466,28 @@ void SchedulerModuleState::startGuidingTimer(int milliseconds)
     m_restartGuidingTime = KStarsData::Instance()->ut();
 }
 
+void SchedulerModuleState::startGuidingStageTimer()
+{
+    if (!m_guidingStageStarted)
+    {
+        m_guidingStageStartTime = KStarsData::Instance()->ut();
+        m_guidingStageStarted = true;
+    }
+}
+
+void SchedulerModuleState::resetGuidingStageTimer()
+{
+    m_guidingStageStarted = false;
+    m_guidingStageStartTime = KStarsDateTime();
+}
+
+qint64 SchedulerModuleState::guidingStageTotalMsec() const
+{
+    if (!m_guidingStageStarted)
+        return 0;
+    return m_guidingStageStartTime.msecsTo(KStarsData::Instance()->ut());
+}
+
 // Allows for unit testing of static Scheduler methods,
 // as can't call KStarsData::Instance() during unit testing.
 KStarsDateTime *SchedulerModuleState::storedLocalTime = nullptr;
@@ -450,7 +507,10 @@ void SchedulerModuleState::calculateDawnDusk(const QDateTime &when, QDateTime &n
 
     // Our local midnight - the KStarsDateTime date+time constructor is safe for local times
     // Exact midnight seems unreliable--offset it by a minute.
-    KStarsDateTime midnight(startup.date(), QTime(0, 1), Qt::LocalTime);
+    // Use the geo's fixed UTC offset rather than the system timezone so this function
+    // produces the same result regardless of which timezone the machine is running in.
+    const QTimeZone geoTZ = QTimeZone(static_cast<int>(getGeo()->TZ() * 3600));
+    KStarsDateTime midnight(startup.date(), QTime(0, 1), geoTZ);
 
     QDateTime dawn = startup, dusk = startup;
 
@@ -504,14 +564,29 @@ void SchedulerModuleState::calculateDawnDusk(const QDateTime &when, QDateTime &n
     // - if dusk comes first, observation runs during the day
     nDawn = dawn;
     nDusk = dusk;
+
+    // Fix for overnight queries (e.g. shortly after local midnight):
+    // The loop above searches independently for the next future dawn and the next future dusk.
+    // When called near midnight the first almanac iteration sometimes places the computed dawn
+    // *before* midnight in the UTC comparison (due to timezone handling in UTtoLT), so the loop
+    // advances dawn to the following calendar day while dusk is correctly found for the current
+    // day.  The result is nDawn > nDusk even though we are in the middle of tonight's astronomical
+    // night.  Detect and correct this by checking whether the previous day's dawn falls between
+    // startup and nDusk (i.e. it is still in the future and precedes tonight's dusk).
+    if (nDawn > nDusk)
+    {
+        const QDateTime candidateDawn = nDawn.addDays(-1);
+        if (candidateDawn < nDusk)
+            nDawn = candidateDawn;
+    }
 }
 
 void SchedulerModuleState::calculateDawnDusk()
 {
     calculateDawnDusk(QDateTime(), m_Dawn, m_Dusk);
 
-    m_PreDawnDateTime = m_Dawn.addSecs(-60.0 * abs(Options::preDawnTime()));
-    emit updateNightTime();
+    m_PreDawnDateTime = m_Dawn.addSecs(-60.0 * std::abs(Options::preDawnTime()));
+    Q_EMIT updateNightTime();
 }
 
 const GeoLocation *SchedulerModuleState::getGeo()
@@ -566,7 +641,7 @@ uint SchedulerModuleState::maxFailureAttempts()
 void SchedulerModuleState::clearLog()
 {
     logText().clear();
-    emit newLog(QString());
+    Q_EMIT newLog(QString());
 }
 
 bool SchedulerModuleState::checkRepeatSequence()

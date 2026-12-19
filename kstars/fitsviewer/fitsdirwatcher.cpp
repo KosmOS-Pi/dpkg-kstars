@@ -7,6 +7,7 @@
 #include "fitsdirwatcher.h"
 #include <fits_debug.h>
 #include <QTimer>
+#include <QFileInfo>
 
 FITSDirWatcher::FITSDirWatcher(QObject *parent) : QObject(parent)
 {
@@ -46,8 +47,22 @@ bool FITSDirWatcher::watchDirs(const QVector<QString> &paths)
         QStringList files = dir.entryList(m_NameFilters, m_FilterFlags, m_SortFlags);
         for (const QString &file : files)
         {
+            const QString absolutePath = dir.absoluteFilePath(file);
+            if (m_IgnoreFilesBefore.isValid())
+            {
+                const QDateTime modified = QFileInfo(absolutePath).lastModified();
+                if (modified < m_IgnoreFilesBefore)
+                {
+                    qCInfo(KSTARS_FITS) << "Live stacking skips" << absolutePath << "modified"
+                                        << modified.toString(Qt::ISODate) << "before"
+                                        << m_IgnoreFilesBefore.toString(Qt::ISODate);
+                    m_IgnoredFiles.insert(absolutePath);
+                    continue;
+                }
+            }
+
             LiveStackFile lsFile;
-            lsFile.file = dir.absoluteFilePath(file);
+            lsFile.file = absolutePath;
             lsFile.ID = m_NextID++;
             m_CurrentFiles.push_back(lsFile);
         }
@@ -76,6 +91,7 @@ void FITSDirWatcher::stopWatching()
     m_WatchedPaths.clear();
     m_CurrentFiles.clear();
     m_PendingFiles.clear();
+    m_IgnoredFiles.clear();
 }
 
 // Something happened (e.g. new file) to the watched directory
@@ -97,11 +113,14 @@ void FITSDirWatcher::onDirChanged(const QString &path)
     for (const QString &file : newFileList)
     {
         bool inCurrent = std::any_of(m_CurrentFiles.constBegin(), m_CurrentFiles.constEnd(),
-                                     [&](const LiveStackFile &f){ return f.file == file; });
+                                     [&](const LiveStackFile & f)
+        {
+            return f.file == file;
+        });
 
         bool inPending = m_PendingFiles.contains(file);
 
-        if (!inCurrent && !inPending)
+        if (!inCurrent && !inPending && !m_IgnoredFiles.contains(file))
         {
             // New file detected - start stability check
             QFileInfo fileInfo(file);
@@ -146,7 +165,7 @@ void FITSDirWatcher::checkPendingFile(const QString &filePath)
     if (pending.firstDetected.msecsTo(now) > FILE_STABILITY_TIMEOUT_MS)
     {
         qCWarning(KSTARS_FITS) << QString("File stability check timed out for %1 after %2s. Ignoring file...")
-                                      .arg(filePath).arg(pending.firstDetected.msecsTo(now) / 1000.0);
+                               .arg(filePath).arg(pending.firstDetected.msecsTo(now) / 1000.0);
         m_PendingFiles.remove(filePath);
         return;
     }
@@ -178,8 +197,8 @@ void FITSDirWatcher::checkPendingFile(const QString &filePath)
         m_CurrentFiles.push_back(lsFile);
         QVector<LiveStackFile> lsFiles { lsFile };
         qCDebug(KSTARS_FITS) << QString("File %1 stabilized after %2s").arg(filePath)
-                                    .arg(pending.firstDetected.msecsTo(now) / 1000.0);
-        emit newFilesDetected(QDateTime::currentDateTime(), lsFiles);
+                             .arg(pending.firstDetected.msecsTo(now) / 1000.0);
+        Q_EMIT newFilesDetected(QDateTime::currentDateTime(), lsFiles);
     }
     else
     {

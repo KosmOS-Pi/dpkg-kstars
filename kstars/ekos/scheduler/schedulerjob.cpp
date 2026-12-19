@@ -442,7 +442,9 @@ void SchedulerJob::setEstimatedTime(const int64_t &value)
     /* If startup and completion times are fixed, estimated time cannot change - disregard the argument */
     if (START_ASAP != fileStartupCondition && FINISH_AT == completionCondition)
     {
-        estimatedTime = startupTime.secsTo(finishAtTime);
+        // The scheduler's simulation clears the startup time of its job copies, so fall back to the
+        // configured start time. Otherwise the job would be estimated at 0s and marked complete.
+        estimatedTime = (startupTime.isValid() ? startupTime : startAtTime).secsTo(finishAtTime);
     }
     /* If completion time isn't fixed, estimated time adjusts completion time */
     else if (FINISH_AT != completionCondition && FINISH_LOOP != completionCondition)
@@ -582,8 +584,8 @@ bool SchedulerJob::satisfiesAltitudeConstraint(double azimuth, double altitude, 
     {
         // Check the mount's altitude constraints.
         if (margin)
-            *margin = std::min(fabs(altitude - Options::minimumAltLimit()),
-                               fabs(altitude - Options::maximumAltLimit()));
+            *margin = std::min(std::abs(altitude - Options::minimumAltLimit()),
+                               std::abs(altitude - Options::maximumAltLimit()));
         if (altitude < Options::minimumAltLimit() || altitude > Options::maximumAltLimit())
         {
             if (altitudeReason != nullptr)
@@ -601,7 +603,7 @@ bool SchedulerJob::satisfiesAltitudeConstraint(double azimuth, double altitude, 
 
     const double minAltitude = getMinAltitude();
     if (margin)
-        *margin = std::min(*margin, fabs(minAltitude - altitude));
+        *margin = std::min(*margin, std::abs(minAltitude - altitude));
 
     // Check the global min-altitude constraint.
     if (altitude < minAltitude)
@@ -628,7 +630,12 @@ bool SchedulerJob::moonConstraintsOK(QDateTime const &when, QString *reason, dou
     if (margin)
         *margin = 90;
 
-    if ((moon == nullptr) || ((getMinMoonSeparation() <= 0) && (getMaxMoonAltitude() >= 90)))
+    // No moon data available, skip moon constraints
+    if (moon == nullptr)
+        return true;
+
+    // Moon constraints are effectively disabled (any separation OK, any altitude OK)
+    if (getMinMoonSeparation() <= 0 && getMaxMoonAltitude() >= 90)
         return true;
 
     // Retrieve the argument date/time, or fall back to current time - don't use QDateTime's timezone!
@@ -656,7 +663,7 @@ bool SchedulerJob::moonConstraintsOK(QDateTime const &when, QString *reason, dou
         const double val = moon->angularDistanceTo(&o).Degrees() - getMinMoonSeparation();
         separationOK = val >= 0;
         if (margin)
-            *margin = fabs(val);
+            *margin = std::abs(val);
     }
 
     bool altitudeOK = true;
@@ -665,7 +672,7 @@ bool SchedulerJob::moonConstraintsOK(QDateTime const &when, QString *reason, dou
         const double val = moon->alt().Degrees() - getMaxMoonAltitude();
         altitudeOK = val <= 0;
         if (margin)
-            *margin = std::min(*margin, fabs(val));
+            *margin = std::min(*margin, std::abs(val));
     }
 
     bool result = separationOK && altitudeOK;
@@ -844,7 +851,10 @@ bool SchedulerJob::runsDuringAstronomicalNightTime(const QDateTime &time,
     const std::lock_guard<std::mutex> lock(nightTimeMutex);
 
     // We likely can rely on the previous calculations.
-    if (previousTime.isValid() && previousMinDawnDusk.isValid() &&
+    // Only use the cache when 'time' is a concrete valid timestamp.
+    // When time is invalid the caller means "use startupTime" which depends on
+    // per-job members (nextDawn/nextDusk), not the shared time-range cache.
+    if (time.isValid() && previousTime.isValid() && previousMinDawnDusk.isValid() &&
             time >= previousTime && time < previousMinDawnDusk &&
             SchedulerModuleState::getGeo() == previousGeo &&
             Options::preDawnTime() == previousPreDawnTime)
@@ -856,9 +866,14 @@ bool SchedulerJob::runsDuringAstronomicalNightTime(const QDateTime &time,
     else
     {
         previousAnswer = runsDuringAstronomicalNightTimeInternal(time, &previousMinDawnDusk, &nextSuccess);
-        previousTime = time;
-        previousGeo = SchedulerModuleState::getGeo();
-        previousPreDawnTime = Options::preDawnTime();
+        // Only update the cache for valid times; invalid-time queries rely on per-job
+        // precomputed nextDawn/nextDusk and must not pollute the shared time-range cache.
+        if (time.isValid())
+        {
+            previousTime = time;
+            previousGeo = SchedulerModuleState::getGeo();
+            previousPreDawnTime = Options::preDawnTime();
+        }
         if (!previousAnswer && nextPossibleSuccess != nullptr)
             *nextPossibleSuccess = nextSuccess;
         return previousAnswer;
@@ -882,17 +897,46 @@ bool SchedulerJob::runsDuringAstronomicalNightTimeInternal(const QDateTime &time
     }
     else
     {
-        t = startupTime;
+        // Use the job's startup time; fall back to the module's current local time if
+        // the startup time has not yet been assigned by the scheduler.
+        t = startupTime.isValid() ? startupTime : SchedulerModuleState::getLocalTime();
+        // Always recalculate dawn/dusk for the resolved time so that the result is
+        // independent of whether the per-job nextDawn/nextDusk members are up to date.
+        SchedulerModuleState::calculateDawnDusk(t, nDawn, nDusk);
     }
 
     // Calculate the next astronomical dawn time, adjusted with the Ekos pre-dawn offset
-    QDateTime const earlyDawn = nDawn.addSecs(-60.0 * abs(Options::preDawnTime()));
+    QDateTime const earlyDawn = nDawn.addSecs(-60.0 * std::abs(Options::preDawnTime()));
 
     *minDawnDusk = earlyDawn < nDusk ? earlyDawn : nDusk;
 
-    // Dawn and dusk are ordered as the immediate next events following the observation time
+    // Dawn and dusk are ordered as the immediate next events following the observation time.
     // Thus if dawn comes first, the job startup time occurs during the dusk/dawn interval.
     bool result = nDawn < nDusk && t <= earlyDawn;
+
+    // Fallback: calculateDawnDusk may compute the NEXT night's dusk/dawn pair (nDusk < nDawn)
+    // rather than the current night's remaining interval when the query time is shortly after
+    // local midnight. In that case nDawn is still the correct end of the current night; check
+    // whether t falls in the interval [nDusk - 1 day, nDawn] which corresponds to the overnight
+    // period that started with yesterday's dusk and ends with tonight's dawn.
+    if (!result && nDawn.isValid() && nDusk.isValid() && t <= earlyDawn)
+    {
+        const QDateTime previousDusk = nDusk.addDays(-1);
+        if (t > previousDusk)
+            result = true;
+    }
+
+    qCDebug(KSTARS_EKOS_SCHEDULER) <<
+                                   QString("runsDuringAstronomicalNightTimeInternal: time.isValid=%1 startupTime=%2 t=%3 nDawn=%4 nDusk=%5 earlyDawn=%6 nDawn<nDusk=%7 t<=earlyDawn=%8 result=%9\n")
+                                   .arg(time.isValid() ? 1 : 0)
+                                   .arg(startupTime.toString("yyyy-MM-dd hh:mm:ss").toLocal8Bit().data())
+                                   .arg(t.toString("yyyy-MM-dd hh:mm:ss").toLocal8Bit().data())
+                                   .arg(nDawn.toString("yyyy-MM-dd hh:mm:ss").toLocal8Bit().data())
+                                   .arg(nDusk.toString("yyyy-MM-dd hh:mm:ss").toLocal8Bit().data())
+                                   .arg(earlyDawn.toString("yyyy-MM-dd hh:mm:ss").toLocal8Bit().data())
+                                   .arg((nDawn < nDusk) ? 1 : 0)
+                                   .arg((t <= earlyDawn) ? 1 : 0)
+                                   .arg(result ? 1 : 0);
 
     // Return a hint about when it might succeed.
     if (nextPossibleSuccess != nullptr)
@@ -920,7 +964,7 @@ bool SchedulerJob::StartTimeCache::check(const QDateTime &from, const QDateTime 
     // Look at the cached results from getNextPossibleStartTime.
     // If the desired 'from' time is in one of them, that is, between computation.from and computation.until,
     // then we can re-use that result (as long as the desired until time is < computation.until).
-    foreach (const StartTimeComputation &computation, startComputations)
+    for (auto computation : startComputations)
     {
         if (from >= computation.from &&
                 (!computation.until.isValid() || from < computation.until) &&
@@ -989,8 +1033,16 @@ QDateTime SchedulerJob::getNextPossibleStartTime(const QDateTime &when, int incr
 
     if (!runningJob && START_AT == getFileStartupCondition())
     {
+        constexpr int missedStartSecs = 500;
+        // A job that started on time and was then aborted or stopped by an error did not miss its start.
+        // Whether and when it may restart is decided by the aborted job management settings, and the
+        // constraints below, e.g. its end-at time.
+        auto stoppedAfterStart = [this](const QDateTime & stopTime)
+        {
+            return stopTime.isValid() && stopTime.secsTo(getStartAtTime()) < missedStartSecs;
+        };
         int secondsFromNow = ltWhen.secsTo(getStartAtTime());
-        if (secondsFromNow < -500)
+        if (secondsFromNow < -missedStartSecs && !stoppedAfterStart(lastAbortTime) && !stoppedAfterStart(lastErrorTime))
             // We missed it.
             return QDateTime();
         ltWhen = secondsFromNow > 0 ? getStartAtTime() : ltWhen;
@@ -1077,17 +1129,17 @@ QString progressLineLabel(CCDFrameType frameType, const QMap<SequenceJob::Proper
     QString label;
 
     int precisionRequired = 0;
-    double fraction = exposure - fabs(exposure);
+    double fraction = exposure - std::abs(exposure);
     if (fraction > .0001)
     {
         precisionRequired = 1;
         fraction = fraction * 10;
-        fraction = fraction - fabs(fraction);
+        fraction = fraction - std::abs(fraction);
         if (fraction > .0001)
         {
             precisionRequired = 2;
             fraction = fraction * 10;
-            fraction = fraction - fabs(fraction);
+            fraction = fraction - std::abs(fraction);
             if (fraction > .0001)
                 precisionRequired = 3;
         }

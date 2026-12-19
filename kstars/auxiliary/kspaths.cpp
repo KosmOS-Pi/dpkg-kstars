@@ -6,6 +6,30 @@
 #include "auxiliary/kspaths.h"
 #include <QFileInfo>
 #include <QCoreApplication>
+#include <QDir>
+
+namespace
+{
+// All call sites are behind KSTARS_BUILD_TESTING or Q_OS_MACOS guards, so a
+// plain non-macOS production build does not reference this helper.
+[[maybe_unused]] static bool isDataLocation(QStandardPaths::StandardLocation location)
+{
+    switch (location)
+    {
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+        case QStandardPaths::DataLocation:
+#else
+        case QStandardPaths::AppLocalDataLocation:
+#endif
+        case QStandardPaths::AppDataLocation:
+        case QStandardPaths::GenericDataLocation:
+            return true;
+
+        default:
+            return false;
+    }
+}
+}
 
 QString KSPaths::locate(QStandardPaths::StandardLocation location, const QString &fileName,
                         QStandardPaths::LocateOptions options)
@@ -38,6 +62,19 @@ QString KSPaths::locate(QStandardPaths::StandardLocation location, const QString
             default:
                 break;
         }
+
+#if defined(KSTARS_BUILD_TESTING)
+        if (findings.isEmpty() && isDataLocation(location))
+        {
+            const QByteArray testDataDir = qgetenv("KSTARS_TEST_DATADIR");
+            if (!testDataDir.isEmpty())
+            {
+                const QString candidate = QDir(QString::fromUtf8(testDataDir)).filePath(fileName);
+                if (QFileInfo::exists(candidate))
+                    return candidate;
+            }
+        }
+#endif
     }
 
 #ifdef ANDROID
@@ -47,6 +84,20 @@ QString KSPaths::locate(QStandardPaths::StandardLocation location, const QString
         QFileInfo const rfile("/data/data/org.kde.kstars.lite/qt-reserved-files/share/kstars/" + fileName);
         if (rfile.exists())
             return rfile.filePath();
+    }
+#endif
+
+#ifdef Q_OS_MACOS
+    // Qt's AppLocalDataLocation on macOS includes Contents/Resources/ as a search root
+    // but KStars data is installed into Contents/Resources/kstars/ (one level deeper).
+    // Search that subdirectory explicitly so data files are found in the bundle without
+    // requiring a copy to Application Support.
+    if (findings.isEmpty() && isDataLocation(location))
+    {
+        const QString candidate = QDir(QCoreApplication::applicationDirPath()
+                                       + "/../Resources/kstars/").filePath(fileName);
+        if (QFileInfo::exists(candidate))
+            return candidate;
     }
 #endif
 
@@ -63,6 +114,11 @@ QStringList KSPaths::locateAll(QStandardPaths::StandardLocation location, const 
     {
         switch(location)
         {
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
+            case QStandardPaths::DataLocation:
+#else
+            case QStandardPaths::AppLocalDataLocation:
+#endif
             case QStandardPaths::AppDataLocation:
                 findings = QStandardPaths::locateAll(QStandardPaths::GenericDataLocation, QDir("kstars").filePath(fileName), options);
                 break;
@@ -72,12 +128,26 @@ QStringList KSPaths::locateAll(QStandardPaths::StandardLocation location, const 
                 break;
 
             case QStandardPaths::AppConfigLocation:
+            case QStandardPaths::GenericConfigLocation:
                 findings = QStandardPaths::locateAll(QStandardPaths::GenericConfigLocation, QDir("kstars").filePath(fileName), options);
                 break;
 
             default:
                 break;
         }
+
+#if defined(KSTARS_BUILD_TESTING)
+        if (findings.isEmpty() && isDataLocation(location))
+        {
+            const QByteArray testDataDir = qgetenv("KSTARS_TEST_DATADIR");
+            if (!testDataDir.isEmpty())
+            {
+                const QString candidate = QDir(QString::fromUtf8(testDataDir)).filePath(fileName);
+                if (QFileInfo::exists(candidate))
+                    return { candidate };
+            }
+        }
+#endif
     }
 
 #ifdef ANDROID
@@ -87,6 +157,16 @@ QStringList KSPaths::locateAll(QStandardPaths::StandardLocation location, const 
         QFileInfo const rfile("/data/data/org.kde.kstars.lite/qt-reserved-files/share/kstars/" + fileName);
         if (rfile.exists())
             return { rfile.filePath() };
+    }
+#endif
+
+#ifdef Q_OS_MACOS
+    if (findings.isEmpty() && isDataLocation(location))
+    {
+        const QString candidate = QDir(QCoreApplication::applicationDirPath()
+                                       + "/../Resources/kstars/").filePath(fileName);
+        if (QFileInfo::exists(candidate))
+            return { candidate };
     }
 #endif
 

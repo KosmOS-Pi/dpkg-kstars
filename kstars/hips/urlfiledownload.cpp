@@ -7,7 +7,16 @@
 */
 
 #include "urlfiledownload.h"
+#include "auxiliary/cdsmirrors.h"
+
 #include <QDebug>
+
+namespace
+{
+// Give up on a tile after this time, so that a server that accepts connections but does not answer
+// counts as failed and HIPSManager can switch to a mirror.
+constexpr int TileTimeoutMs = 30000;
+}
 
 UrlFileDownload::UrlFileDownload(QObject *parent, QNetworkDiskCache *cache) : QObject(parent)
 {
@@ -16,7 +25,7 @@ UrlFileDownload::UrlFileDownload(QObject *parent, QNetworkDiskCache *cache) : QO
     m_manager.setCache(cache);
 }
 
-void UrlFileDownload::begin(const QUrl &url, const pixCacheKey_t &key)
+void UrlFileDownload::begin(const QUrl &url, const pixCacheKey_t &key, const QString &mirror)
 {
     QNetworkRequest request(url);
     request.setAttribute(QNetworkRequest::CacheLoadControlAttribute, QNetworkRequest::PreferCache);
@@ -28,16 +37,21 @@ void UrlFileDownload::begin(const QUrl &url, const pixCacheKey_t &key)
     QVariant val;
     val.setValue(key);
     reply->setProperty("user_data0", val);
+    reply->setProperty("hips_mirror", mirror);
+
+    if (!url.isLocalFile())
+        CDSMirrors::abortAfter(reply, TileTimeoutMs);
 }
 
 void UrlFileDownload::abortAll()
 {
-    emit sigAbort();
+    Q_EMIT sigAbort();
 }
 
 void UrlFileDownload::downloadFinished(QNetworkReply *reply)
 {
     pixCacheKey_t key = reply->property("user_data0").value<pixCacheKey_t>();
+    const QString mirror = reply->property("hips_mirror").toString();
 
     //QVariant fromCache = reply->attribute(QNetworkRequest::SourceIsFromCacheAttribute);
 
@@ -45,12 +59,12 @@ void UrlFileDownload::downloadFinished(QNetworkReply *reply)
     {
         QByteArray data = reply->readAll();
 
-        emit sigDownloadDone(reply->error(), data, key);
+        Q_EMIT sigDownloadDone(reply->error(), data, key, mirror);
     }
     else
     {
         QByteArray empty;
-        emit sigDownloadDone(reply->error(), empty, key);
+        Q_EMIT sigDownloadDone(reply->error(), empty, key, mirror);
     }
 
     reply->deleteLater();

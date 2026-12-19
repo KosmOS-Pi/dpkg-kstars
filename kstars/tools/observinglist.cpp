@@ -8,6 +8,7 @@
 */
 
 #include "observinglist.h"
+#include "qtcompat.h"
 
 #include "config-kstars.h"
 
@@ -132,28 +133,28 @@ ObservingList::ObservingList()
     ui->SessionView->installEventFilter(this);
     // setDefaultImage();
     //Connections
-    connect(ui->WishListView, SIGNAL(doubleClicked(QModelIndex)), this, SLOT(slotCenterObject()));
-    connect(ui->WishListView->selectionModel(),
-            SIGNAL(selectionChanged(QItemSelection, QItemSelection)), this, SLOT(slotNewSelection()));
-    connect(ui->SessionView->selectionModel(), SIGNAL(selectionChanged(QItemSelection, QItemSelection)),
-            this, SLOT(slotNewSelection()));
-    connect(ui->WUTButton, SIGNAL(clicked()), this, SLOT(slotWUT()));
-    connect(ui->FindButton, SIGNAL(clicked()), this, SLOT(slotFind()));
-    connect(ui->OpenButton, SIGNAL(clicked()), this, SLOT(slotOpenList()));
-    connect(ui->SaveButton, SIGNAL(clicked()), this, SLOT(slotSaveSession()));
-    connect(ui->SaveAsButton, SIGNAL(clicked()), this, SLOT(slotSaveSessionAs()));
-    connect(ui->WizardButton, SIGNAL(clicked()), this, SLOT(slotWizard()));
-    connect(ui->batchAddButton, SIGNAL(clicked()), this, SLOT(slotBatchAdd()));
-    connect(ui->SetLocation, SIGNAL(clicked()), this, SLOT(slotLocation()));
-    connect(ui->Update, SIGNAL(clicked()), this, SLOT(slotUpdate()));
-    connect(ui->DeleteImage, SIGNAL(clicked()), this, SLOT(slotDeleteCurrentImage()));
-    connect(ui->SearchImage, SIGNAL(clicked()), this, SLOT(slotSearchImage()));
-    connect(ui->SetTime, SIGNAL(clicked()), this, SLOT(slotSetTime()));
-    connect(ui->tabWidget, SIGNAL(currentChanged(int)), this, SLOT(slotChangeTab(int)));
-    connect(ui->saveImages, SIGNAL(clicked()), this, SLOT(slotSaveAllImages()));
-    connect(ui->DeleteAllImages, SIGNAL(clicked()), this, SLOT(slotDeleteAllImages()));
-    connect(ui->OALExport, SIGNAL(clicked()), this, SLOT(slotOALExport()));
-    connect(ui->clearListB, SIGNAL(clicked()), this, SLOT(slotClearList()));
+    connect(ui->WishListView, &QTableView::doubleClicked, this, &ObservingList::slotCenterObject);
+    connect(ui->WishListView->selectionModel(), &QItemSelectionModel::selectionChanged,
+            this, &ObservingList::slotNewSelection);
+    connect(ui->SessionView->selectionModel(), &QItemSelectionModel::selectionChanged,
+            this, &ObservingList::slotNewSelection);
+    connect(ui->WUTButton, &QPushButton::clicked, this, &ObservingList::slotWUT);
+    connect(ui->FindButton, &QPushButton::clicked, this, &ObservingList::slotFind);
+    connect(ui->OpenButton, &QPushButton::clicked, this, &ObservingList::slotOpenList);
+    connect(ui->SaveButton, &QPushButton::clicked, this, &ObservingList::slotSaveSession);
+    connect(ui->SaveAsButton, &QPushButton::clicked, this, &ObservingList::slotSaveSessionAs);
+    connect(ui->WizardButton, &QPushButton::clicked, this, &ObservingList::slotWizard);
+    connect(ui->batchAddButton, &QPushButton::clicked, this, &ObservingList::slotBatchAdd);
+    connect(ui->SetLocation, &QPushButton::clicked, this, &ObservingList::slotLocation);
+    connect(ui->Update, &QPushButton::clicked, this, &ObservingList::slotUpdate);
+    connect(ui->DeleteImage, &QPushButton::clicked, this, &ObservingList::slotDeleteCurrentImage);
+    connect(ui->SearchImage, &QPushButton::clicked, this, &ObservingList::slotSearchImage);
+    connect(ui->SetTime, &QPushButton::clicked, this, &ObservingList::slotSetTime);
+    connect(ui->tabWidget, &QTabWidget::currentChanged, this, &ObservingList::slotChangeTab);
+    connect(ui->saveImages, &QPushButton::clicked, this, &ObservingList::slotSaveAllImages);
+    connect(ui->DeleteAllImages, &QPushButton::clicked, this, &ObservingList::slotDeleteAllImages);
+    connect(ui->OALExport, &QPushButton::clicked, this, &ObservingList::slotOALExport);
+    connect(ui->clearListB, &QPushButton::clicked, this, &ObservingList::slotClearList);
     //Add icons to Push Buttons
     ui->OpenButton->setIcon(QIcon::fromTheme("document-open"));
     ui->OpenButton->setAttribute(Qt::WA_LayoutUsesWidgetRect);
@@ -234,7 +235,7 @@ void ObservingList::showEvent(QShowEvent *)
 
         slotUpdateAltitudes();
         m_altitudeUpdater = new QTimer(this);
-        connect(m_altitudeUpdater, SIGNAL(timeout()), this, SLOT(slotUpdateAltitudes()));
+        connect(m_altitudeUpdater, &QTimer::timeout, this, &ObservingList::slotUpdateAltitudes);
         m_altitudeUpdater->start(120000); // update altitudes every 2 minutes
     }
 }
@@ -412,7 +413,7 @@ void ObservingList::slotRemoveObject(const SkyObject *_o, bool session, bool upd
     QSharedPointer<SkyObject> o = findObject(_o, session);
     if (!o)
     {
-        qWarning() << "Object (name: " << getObjectName(o.data())
+        qWarning() << "Object (name: " << getObjectName(_o)
                    << ") supplied to ObservingList::slotRemoveObject() was not found in the "
                    << QString(session ? "session" : "observing") << " list!";
         return;
@@ -621,8 +622,8 @@ void ObservingList::slotNewSelection()
                     labelText += o->name();
                 if (std::isfinite(o->mag()) && o->mag() <= 30.)
                     labelText += ":</b> " + i18nc("%1 magnitude of object, %2 type of sky object (planet, asteroid "
-                                                  "etc), %3 name of a constellation",
-                                                  "%1 mag %2 in %3", o->mag(), o->typeName().toLower(), cname);
+                                 "etc), %3 name of a constellation",
+                                 "%1 mag %2 in %3", o->mag(), o->typeName().toLower(), cname);
                 else
                     labelText +=
                         ":</b> " + i18nc("%1 type of sky object (planet, asteroid etc), %2 name of a constellation",
@@ -747,9 +748,9 @@ void ObservingList::slotAddToSession()
     Q_ASSERT(!sessionView);
     if (getSelectedItems().size())
     {
-        foreach (const QModelIndex &i, getSelectedItems())
+        for (auto i : getSelectedItems())
         {
-            foreach (QSharedPointer<SkyObject> o, obsList())
+            for (auto o : obsList())
                 if (getObjectName(o.data()) == i.data().toString())
                     slotAddObject(
                         o.data(),
@@ -809,8 +810,8 @@ void ObservingList::slotBatchAdd()
                 QMessageBox::Icon::Warning,
                 i18np("Batch add: %1 object not found", "Batch add: %1 objects not found", failedObjects.size()),
                 i18np("%1 object could not be found in the database or resolved, and hence could not be added. See the details for more.",
-                      "%1 objects could not be found in the database or resolved, and hence could not be added. See the details for more.",
-                      failedObjects.size()),
+                "%1 objects could not be found in the database or resolved, and hence could not be added. See the details for more.",
+                failedObjects.size()),
                 QMessageBox::Ok,
                 this
             };
@@ -833,7 +834,7 @@ void ObservingList::slotAVT()
     if (selectedItems.size())
     {
         QPointer<AltVsTime> avt = new AltVsTime(KStars::Instance());
-        foreach (const QModelIndex &i, selectedItems)
+        for (auto i : selectedItems)
         {
             if (i.column() == 0)
             {
@@ -1023,7 +1024,7 @@ void ObservingList::slotSaveList()
     QString fileContents;
     QTextStream ostream(
         &fileContents); // We first write to a QString to prevent truncating the file in case there is a crash.
-    foreach (const QSharedPointer<SkyObject> o, obsList())
+    for (auto o : obsList())
     {
         if (!o)
         {
@@ -1198,7 +1199,13 @@ void ObservingList::slotWizard()
         addingObjectsProgress->setValue(0);
         addingObjectsProgress->show();
         int counter = 1;
-        foreach (SkyObject *o, wizard->obsList())
+        // Disable event processing on the list views to prevent re-entrant operations
+        // (e.g. Delete key triggering slotRemoveSelectedObjects) while the wizard is adding objects.
+        ui->WishListView->removeEventFilter(this);
+        ui->SessionView->removeEventFilter(this);
+        ui->WishListView->viewport()->removeEventFilter(this);
+        ui->SessionView->viewport()->removeEventFilter(this);
+        for (auto o : wizard->obsList())
         {
             slotAddObject(o);
             addingObjectsProgress->setValue(counter++);
@@ -1206,6 +1213,11 @@ void ObservingList::slotWizard()
                 break;
             qApp->processEvents();
         }
+        // Re-install event filters
+        ui->WishListView->viewport()->installEventFilter(this);
+        ui->WishListView->installEventFilter(this);
+        ui->SessionView->viewport()->installEventFilter(this);
+        ui->SessionView->installEventFilter(this);
         delete addingObjectsProgress;
     }
 
@@ -1360,7 +1372,7 @@ void ObservingList::slotCustomDSS()
 
     delete m_dl;
     m_dl = new KSDssDownloader();
-    connect(m_dl, SIGNAL(downloadComplete(bool)), SLOT(downloadReady(bool)));
+    connect(m_dl, &KSDssDownloader::downloadComplete, this, &ObservingList::downloadReady);
     m_dl->startSingleDownload(srcUrl, getCurrentImagePath(), md);
 }
 
@@ -1478,7 +1490,7 @@ void ObservingList::slotSaveAllImages()
     ui->WishListView->clearSelection();
     ui->SessionView->clearSelection();
 
-    foreach (QSharedPointer<SkyObject> o, getActiveList())
+    for (auto o : getActiveList())
     {
         if (!o)
             continue; // FIXME: Why would we have null objects? But appears that we do.
@@ -1585,7 +1597,7 @@ bool ObservingList::eventFilter(QObject *obj, QEvent *event)
         if (event->type() == QEvent::MouseButtonRelease) // Mouse button release event
         {
             QMouseEvent *mouseEvent = static_cast<QMouseEvent *>(event);
-            QPoint pos(mouseEvent->globalX(), mouseEvent->globalY());
+            QPoint pos(QtCompat::mouseGlobalX(mouseEvent), QtCompat::mouseGlobalY(mouseEvent));
 
             if (mouseEvent->button() == Qt::RightButton)
             {
@@ -1690,9 +1702,9 @@ void ObservingList::slotAddVisibleObj()
         m_WishListSortModel->mapSelectionToSource(ui->WishListView->selectionModel()->selection()).indexes();
     if (selectedItems.size())
     {
-        foreach (const QModelIndex &i, selectedItems)
+        for (auto i : selectedItems)
         {
-            foreach (QSharedPointer<SkyObject> o, obsList())
+            for (auto o : obsList())
                 if (getObjectName(o.data()) == i.data().toString() && w->checkVisibility(o.data()))
                     slotAddObject(
                         o.data(),
@@ -1704,7 +1716,7 @@ void ObservingList::slotAddVisibleObj()
 
 SkyObject *ObservingList::findObjectByName(QString name)
 {
-    foreach (QSharedPointer<SkyObject> o, sessionList())
+    for (auto o : sessionList())
     {
         if (getObjectName(o.data(), false) == name)
             return o.data();
@@ -1768,7 +1780,7 @@ void ObservingList::slotUpdateAltitudes()
         m_WishListModel->setData(idx, replacement->data(Qt::UserRole), Qt::UserRole);
         delete replacement;
     }
-    emit m_WishListModel->dataChanged(
+    Q_EMIT m_WishListModel->dataChanged(
         m_WishListModel->index(0, m_WishListModel->columnCount() - 1),
         m_WishListModel->index(m_WishListModel->rowCount() - 1, m_WishListModel->columnCount() - 1));
 }
@@ -1777,7 +1789,7 @@ QSharedPointer<SkyObject> ObservingList::findObject(const SkyObject *o, bool ses
 {
     const QList<QSharedPointer<SkyObject>> &list = (session ? sessionList() : obsList());
     const QString &target                        = getObjectName(o);
-    foreach (QSharedPointer<SkyObject> obj, list)
+    for (auto obj : list)
     {
         if (getObjectName(obj.data()) == target)
             return obj;

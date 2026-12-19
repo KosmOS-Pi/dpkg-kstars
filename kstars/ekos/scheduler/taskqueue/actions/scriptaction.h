@@ -48,7 +48,7 @@ class ScriptAction : public TaskAction
         QJsonObject toJson() const override;
         static ScriptAction* fromJson(const QJsonObject &json, QObject *parent = nullptr);
 
-    private slots:
+    private Q_SLOTS:
         void processFinished(int exitCode, QProcess::ExitStatus exitStatus);
         void processError(QProcess::ProcessError error);
         void readStandardOutput();
@@ -62,7 +62,10 @@ class ScriptAction : public TaskAction
          */
         bool validateScript();
 
+        bool m_abortRequested = false;
         QString m_scriptPath;
+        QString m_stdoutBuffer;
+        QString m_stderrBuffer;
         QProcess *m_process = nullptr;
         QTimer *m_timeoutTimer = nullptr;
 };

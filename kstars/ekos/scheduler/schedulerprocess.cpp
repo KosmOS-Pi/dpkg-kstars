@@ -22,6 +22,7 @@
 #include "indi/indistd.h"
 #include "indi/indimount.h"
 #include "ekos/analyze/analyze.h"
+#include "ekos/manager/meridianflipstate.h"
 #include "skymapcomposite.h"
 #include "mosaiccomponent.h"
 #include "mosaictiles.h"
@@ -31,6 +32,9 @@
 
 #include <QtDBus/QDBusReply>
 #include <QtDBus/QDBusInterface>
+#include <QCoreApplication>
+#include <QEventLoop>
+#include <QScopeGuard>
 
 #define RESTART_GUIDING_DELAY_MS  5000
 
@@ -40,7 +44,6 @@
 
 namespace Ekos
 {
-
 SchedulerProcess::SchedulerProcess(QSharedPointer<SchedulerModuleState> state, const QString &ekosPathStr,
                                    const QString &ekosInterfaceStr, QueueManager *queueManager, QueueExecutor *queueExecutor)
     : QObject(KStars::Instance()), m_queueManager(queueManager), m_queueExecutor(queueExecutor)
@@ -168,12 +171,14 @@ void SchedulerProcess::findNextJob()
     // Reset failed count
     moduleState()->resetAlignFailureCount();
     moduleState()->resetGuideFailureCount();
+    moduleState()->resetGuidingStageTimer();
     moduleState()->resetFocusFailureCount();
     moduleState()->resetCaptureFailureCount();
+    moduleState()->resetSlewFailureCount();
 
     if (activeJob()->getState() == SCHEDJOB_ERROR || activeJob()->getState() == SCHEDJOB_ABORTED)
     {
-        emit jobEnded(activeJob()->getName(), activeJob()->getStopReason());
+        Q_EMIT jobEnded(activeJob()->getName(), activeJob()->getStopReason());
         moduleState()->resetCaptureBatch();
         // Stop Guiding if it was used
         stopGuiding();
@@ -211,7 +216,7 @@ void SchedulerProcess::findNextJob()
             // wait the given delay until the jobs will be evaluated again
             moduleState()->setupNextIteration(RUN_WAKEUP, std::lround((Options::errorHandlingStrategyDelay() * 1000) /
                                               KStarsData::Instance()->clock()->scale()));
-            emit changeSleepLabel(i18n("Scheduler waits for a retry."));
+            Q_EMIT changeSleepLabel(i18n("Scheduler waits for a retry."));
             return;
         }
 
@@ -221,7 +226,7 @@ void SchedulerProcess::findNextJob()
     }
     else if (activeJob()->getState() == SCHEDJOB_IDLE)
     {
-        emit jobEnded(activeJob()->getName(), activeJob()->getStopReason());
+        Q_EMIT jobEnded(activeJob()->getName(), activeJob()->getStopReason());
 
         // job constraints no longer valid, start re-evaluation
         moduleState()->setActiveJob(nullptr);
@@ -231,15 +236,14 @@ void SchedulerProcess::findNextJob()
     // In any case, we're done whether the job completed successfully or not.
     else if (activeJob()->getCompletionCondition() == FINISH_SEQUENCE)
     {
-        emit jobEnded(activeJob()->getName(), activeJob()->getStopReason());
+        Q_EMIT jobEnded(activeJob()->getName(), activeJob()->getStopReason());
 
-        /* If we remember job progress, mark the job idle as well as all its duplicates for re-evaluation */
-        if (Options::rememberJobProgress())
-        {
-            foreach(SchedulerJob *a_job, moduleState()->jobs())
-                if (a_job == activeJob() || a_job->isDuplicateOf(activeJob()))
-                    a_job->setState(SCHEDJOB_IDLE);
-        }
+        // FINISH_SEQUENCE jobs are complete and should not restart
+        // Mark them as COMPLETE (not IDLE) to prevent them from being marked as ABORTED on scheduler stop
+        // GreedyScheduler filters out COMPLETE jobs from re-evaluation anyway
+        for(auto &a_job : moduleState()->jobs())
+            if (a_job == activeJob() || a_job->isDuplicateOf(activeJob()))
+                a_job->setState(SCHEDJOB_COMPLETE);
 
         moduleState()->resetCaptureBatch();
         // Stop Guiding if it was used
@@ -249,11 +253,6 @@ void SchedulerProcess::findNextJob()
 
         // Always reset job stage
         moduleState()->updateJobStage(SCHEDSTAGE_IDLE);
-
-        // If saving remotely, then can't tell later that the job has been completed.
-        // Set it complete now.
-        if (!canCountCaptures(*activeJob()))
-            activeJob()->setState(SCHEDJOB_COMPLETE);
 
         moduleState()->setActiveJob(nullptr);
         moduleState()->setupNextIteration(RUN_SCHEDULER);
@@ -274,7 +273,7 @@ void SchedulerProcess::findNextJob()
         }
 
         /* Mark the job idle as well as all its duplicates for re-evaluation */
-        foreach(SchedulerJob *a_job, moduleState()->jobs())
+        for (auto a_job : moduleState()->jobs())
             if (a_job == activeJob() || a_job->isDuplicateOf(activeJob()))
                 a_job->setState(SCHEDJOB_IDLE);
 
@@ -288,7 +287,7 @@ void SchedulerProcess::findNextJob()
 
             if (activeJob() != nullptr)
             {
-                emit jobEnded(activeJob()->getName(), activeJob()->getStopReason());
+                Q_EMIT jobEnded(activeJob()->getName(), activeJob()->getStopReason());
                 appendLogText(i18np("Job '%1' is complete after #%2 batch.",
                                     "Job '%1' is complete after #%2 batches.",
                                     activeJob()->getName(), activeJob()->getRepeatsRequired()));
@@ -392,10 +391,10 @@ void SchedulerProcess::findNextJob()
     {
         if (SchedulerModuleState::getLocalTime().secsTo(activeJob()->getFinishAtTime()) <= 0)
         {
-            emit jobEnded(activeJob()->getName(), activeJob()->getStopReason());
+            Q_EMIT jobEnded(activeJob()->getName(), activeJob()->getStopReason());
 
             /* Mark the job idle as well as all its duplicates for re-evaluation */
-            foreach(SchedulerJob *a_job, moduleState()->jobs())
+            for (auto a_job : moduleState()->jobs())
                 if (a_job == activeJob() || a_job->isDuplicateOf(activeJob()))
                     a_job->setState(SCHEDJOB_IDLE);
             stopCurrentJobAction();
@@ -542,7 +541,36 @@ void SchedulerProcess::wakeUpScheduler()
             }
             else
             {
-                // Grace period has expired and weather is still bad - complete shutdown
+                // Grace period has expired and weather is still bad
+                if (Options::schedulerWeatherGracePeriod() == 0)
+                {
+                    // With no grace period this wakeup comes one second after the soft shutdown started.
+                    // Let the pre-shutdown tasks (closing the dome, parking...) finish first: their
+                    // completion marks the soft shutdown complete and sets STARTUP_POST_DEVICES, so
+                    // that the post-startup tasks run again before the next job.
+                    if (moduleState()->shutdownState() == SHUTDOWN_PRE_QUEUE_RUNNING)
+                    {
+                        moduleState()->setupNextIteration(RUN_WAKEUP, 1000);
+                        return;
+                    }
+
+                    // Grace period of 0 means "wait indefinitely" - never give up, keep monitoring
+                    // Equipment is already parked/shutdown from the initial soft-shutdown.
+                    // Recovery is event-driven: setWeatherStatus() will trigger RUN_WAKEUP in 10ms when weather improves.
+                    // startupState stays STARTUP_POST_DEVICES, so the post-startup tasks run before a job starts again.
+                    appendLogText(i18n("Weather grace period is set to indefinite wait. Weather is still not OK, continuing to monitor..."));
+                    moduleState()->setWeatherGracePeriodActive(false);
+                    moduleState()->disablePreemptiveShutdown();
+                    moduleState()->setWeatherShutdownMonitoring(true);
+                    moduleState()->setShutdownState(SHUTDOWN_IDLE);
+                    // Each monitoring wakeup re-evaluates the jobs in checkStatus() without starting one,
+                    // and shuts down if none are left to wait for.
+                    moduleState()->setupNextIteration(RUN_WAKEUP, 5 * 60 * 1000);
+                    Q_EMIT schedulerSleeping(false, true);
+                    return;
+                }
+
+                // Grace period > 0 and expired — proceed with full shutdown
                 appendLogText(i18n("Weather grace period has expired with safety status still %1. Proceeding to complete shutdown.",
                                    (weatherStatus == ISD::Weather::WEATHER_WARNING) ? i18n("Warning") : i18n("Alert")));
 
@@ -559,7 +587,10 @@ void SchedulerProcess::wakeUpScheduler()
                 moduleState()->disablePreemptiveShutdown();
                 // Clear job
                 moduleState()->setActiveJob(nullptr);
-                // Set flag to indicate we're entering weather monitoring mode
+                // Arm weather monitoring so that completeShutdown() enters monitoring
+                // mode (instead of calling stop()) after Ekos/INDI are torn down.
+                // Without this flag, completeShutdown() falls through to stop() and
+                // the scheduler fully dies — unable to auto-restart when weather clears.
                 moduleState()->setWeatherShutdownMonitoring(true);
                 // Proceed to remaining shutdown stages
                 checkShutdownState();
@@ -570,35 +601,71 @@ void SchedulerProcess::wakeUpScheduler()
         moduleState()->disablePreemptiveShutdown();
         appendLogText(i18n("Scheduler is awake."));
 
-        // If we're recovering from weather alert soft shutdown, execute post-startup queue
-        // to reverse the parking/shutdown actions (symmetric with pre-shutdown queue execution)
-        if (moduleState()->weatherGracePeriodActive() &&
-                Options::schedulerStartupEnabled() &&
-                m_queueManager &&
-                !moduleState()->postStartupScriptURL().isEmpty())
+        // Recovery from a weather soft-shutdown.
+        //
+        // When startShutdownDueToWeather() runs the pre-shutdown queue and
+        // queueExecutionCompleted() fires with weatherGracePeriodActive == true, it sets:
+        //   startupState  = STARTUP_POST_DEVICES   (skip Ekos/INDI re-start, only unpark)
+        //   shutdownState = SHUTDOWN_COMPLETE       (soft shutdown, Ekos/INDI still running)
+        //
+        // weatherGracePeriodActive() is already false here, whether the grace period timer
+        // expired with weather OK (cleared above) or setWeatherStatus(WEATHER_OK) woke us up
+        // (cleared there), so startupState is the indicator of this recovery.
+        //
+        // Do not run the post-startup queue here. The job may no longer be allowed to run
+        // (end-at time, twilight or altitude passed during the alert). Re-evaluate the jobs
+        // first: if one can run now, checkStatus() runs the post-startup queue through
+        // checkStartupState(STARTUP_POST_DEVICES) before starting it, and if none can, it takes
+        // the normal shutdown or sleep path instead.
+        if (moduleState()->startupState() == STARTUP_POST_DEVICES ||
+                moduleState()->startupState() == STARTUP_POST_DEVICES_RUNNING)
         {
-            QString queueFile = moduleState()->postStartupScriptURL().toLocalFile();
-            if (m_queueManager->loadQueue(queueFile))
+            if (activeJob())
             {
-                if (m_queueManager->count() > 0)
-                {
-                    appendLogText(i18n("Executing post-startup tasks from %1 after safety recovery...", queueFile));
-                    // Set a temporary state to track post-weather-recovery startup
-                    moduleState()->setStartupState(STARTUP_POST_DEVICES_RUNNING);
-                    m_queueExecutor->start();
-                    return; // Don't call execute() yet, wait for queue completion
-                }
+                activeJob()->setState(SCHEDJOB_IDLE);
+                moduleState()->setActiveJob(nullptr);
             }
-            else
-            {
-                appendLogText(i18n("Warning: Failed to load post-startup queue from %1 after safety recovery", queueFile));
-            }
+            moduleState()->setShutdownState(SHUTDOWN_IDLE);
+            moduleState()->setupNextIteration(RUN_SCHEDULER);
+            return;
+        }
+
+        // Reset startup state when waking from preemptive shutdown.
+        // This handles all cases where startup state needs to be reset:
+        // - STARTUP_COMPLETE: pre-shutdown may have parked equipment, need post-startup queue
+        // - STARTUP_ERROR: previous startup failed, need to retry from beginning
+        // - Any intermediate state: need clean restart
+        if (moduleState()->startupState() != STARTUP_IDLE)
+        {
+            qCDebug(KSTARS_EKOS_SCHEDULER) << "wakeUpScheduler: Resetting startup state from"
+                                           << startupStateString(moduleState()->startupState()) << "to STARTUP_IDLE";
+            moduleState()->setStartupState(STARTUP_IDLE);
+            appendLogText(i18n("Resetting startup state."));
+        }
+
+        // Reset shutdown state when waking from preemptive shutdown.
+        // If we don't reset it, checkStatus() will see SHUTDOWN_COMPLETE when the current
+        // job finishes and call completeShutdown() -> stop(), aborting all remaining jobs
+        // and skipping the pre-shutdown queue.
+        if (moduleState()->shutdownState() != SHUTDOWN_IDLE)
+        {
+            qCDebug(KSTARS_EKOS_SCHEDULER) << "wakeUpScheduler: Resetting shutdown state from"
+                                           << shutdownStateString(moduleState()->shutdownState()) << "to SHUTDOWN_IDLE";
+            moduleState()->setShutdownState(SHUTDOWN_IDLE);
         }
 
         execute();
     }
     else
     {
+        // Periodic check while waiting for safety to improve: let checkStatus() re-evaluate
+        // the jobs. It keeps the observatory closed while a job is still waiting.
+        if (moduleState()->weatherShutdownMonitoring())
+        {
+            moduleState()->setupNextIteration(RUN_SCHEDULER);
+            return;
+        }
+
         if (moduleState()->schedulerState() == SCHEDULER_RUNNING)
             appendLogText(i18n("Scheduler is awake. Jobs shall be started when ready..."));
         else
@@ -610,12 +677,46 @@ void SchedulerProcess::wakeUpScheduler()
 
 void SchedulerProcess::start()
 {
+    // Reset latched startup error state for new scheduler session
+    resetLatchedStartupErrorIfQueuesDisabled();
+
+    // Clear the sequence file cache so any edits made while stopped are picked up.
+    SchedulerUtils::clearSequenceQueueCache();
+
     // New scheduler session shouldn't inherit ABORT or ERROR states from the last one.
-    foreach (auto j, moduleState()->jobs())
+    // Exception: when resuming a paused scheduler, keep the state of the active job if it completed
+    // while the scheduler was paused. findNextJob() leaves the end-of-job handling to the resume
+    // (step #8 in checkStatus()). Resetting the job here would run it again with its old stage
+    // instead, waiting for a capture that has already finished.
+    const SchedulerJob *completedWhilePaused = nullptr;
+    if (moduleState()->schedulerState() == SCHEDULER_PAUSED && activeJob() != nullptr &&
+            activeJob()->getState() == SCHEDJOB_COMPLETE)
+        completedWhilePaused = activeJob();
+    for (auto j : moduleState()->jobs())
     {
+        if (j == completedWhilePaused)
+            continue;
         j->setState(SCHEDJOB_IDLE);
-        emit updateJobTable(j);
+        Q_EMIT updateJobTable(j);
     }
+
+    // Reset startup state only if it's in an error or intermediate state.
+    // STARTUP_COMPLETE is preserved so we don't re-run the startup procedure unnecessarily.
+    // This handles the case where the previous run ended with STARTUP_ERROR
+    // and the user manually presses Start to retry.
+    if (moduleState()->startupState() != STARTUP_IDLE &&
+            moduleState()->startupState() != STARTUP_COMPLETE)
+    {
+        qCDebug(KSTARS_EKOS_SCHEDULER) << "start: Resetting startup state from"
+                                       << startupStateString(moduleState()->startupState()) << "to STARTUP_IDLE";
+        moduleState()->setStartupState(STARTUP_IDLE);
+    }
+
+    m_mountMotionWaitStart = QDateTime();
+    m_lastShutdownQueueError.clear();
+    m_preShutdownQueueFailed = false;
+    m_trackingOffRequestedAt = QDateTime();
+
     moduleState()->init();
     iterate();
 }
@@ -637,6 +738,9 @@ void SchedulerProcess::stop()
             if (oneJob == activeJob())
                 stopCurrentJobAction();
 
+            // Only mark jobs as aborted if they were actually interrupted
+            // Jobs in COMPLETE state have finished and should not be marked as aborted
+            // The condition (state <= SCHEDJOB_BUSY) excludes COMPLETE, ERROR, ABORTED, and INVALID
             if (oneJob->getState() <= SCHEDJOB_BUSY)
             {
                 appendLogText(i18n("Job '%1' has not been processed upon scheduler stop, marking aborted.", oneJob->getName()));
@@ -648,24 +752,24 @@ void SchedulerProcess::stop()
     moduleState()->setupNextIteration(RUN_NOTHING);
     moduleState()->cancelGuidingTimer();
     moduleState()->tickleTimer().stop();
+    m_mountMotionWaitStart = QDateTime();
 
     moduleState()->setSchedulerState(SCHEDULER_IDLE);
     moduleState()->setParkWaitState(PARKWAIT_IDLE);
     moduleState()->setEkosState(EKOS_IDLE);
     moduleState()->setIndiState(INDI_IDLE);
 
-    // Only reset startup state to idle if the startup procedure was interrupted before it had the chance to complete.
-    // Or if we're doing a soft shutdown
-    if (moduleState()->startupState() != STARTUP_COMPLETE || moduleState()->preemptiveShutdown())
+    // Handle startup state reset based on shutdown type
+    // For preemptive shutdown (weather/sleep), maintain POST_DEVICES to skip pre-startup on wakeup
+    // For normal shutdown, reset to IDLE only if startup was complete to allow full sequence on restart
+    if (!moduleState()->preemptiveShutdown())
     {
-        // STARTUP_SCRIPT and explicit unparking states are handled by the queue manager.
-        moduleState()->setStartupState(STARTUP_IDLE);
+        // Normal shutdown: if startup completed, reset to IDLE so next run does full startup
+        // This ensures post-startup queue (unparking) runs on every scheduler restart
+        if (moduleState()->startupState() == STARTUP_COMPLETE)
+            moduleState()->setStartupState(STARTUP_IDLE);
     }
-    // Unparking phases are now handled by the startup queue, so these explicit state transitions are removed.
-    else if (moduleState()->startupState() == STARTUP_COMPLETE)
-    {
-        // No explicit unparking states here, as the queue manager handles it.
-    }
+    // For preemptive shutdown, startup state is managed by wakeUpScheduler() and weather recovery logic
 
     moduleState()->setShutdownState(SHUTDOWN_IDLE);
 
@@ -685,7 +789,7 @@ void SchedulerProcess::stop()
                                           std::lround(((nextObservationTime + 1) * 1000)
                                                   / KStarsData::Instance()->clock()->scale()));
         // report success
-        emit schedulerStopped();
+        Q_EMIT schedulerStopped();
         return;
     }
 
@@ -697,12 +801,12 @@ void SchedulerProcess::stop()
     // The queue manager handles script execution.
 
     // report success
-    emit schedulerStopped();
+    Q_EMIT schedulerStopped();
 }
 
 void SchedulerProcess::removeAllJobs()
 {
-    emit clearJobTable();
+    Q_EMIT clearJobTable();
 
     qDeleteAll(moduleState()->jobs());
     moduleState()->mutlableJobs().clear();
@@ -718,7 +822,7 @@ bool SchedulerProcess::loadScheduler(const QString &fileURL)
 
 void SchedulerProcess::setSequence(const QString &sequenceFileURL)
 {
-    emit changeCurrentSequence(sequenceFileURL);
+    Q_EMIT changeCurrentSequence(sequenceFileURL);
 }
 
 void SchedulerProcess::resetAllJobs()
@@ -727,7 +831,7 @@ void SchedulerProcess::resetAllJobs()
         return;
 
     // Reset capture count of all jobs before re-evaluating
-    foreach (SchedulerJob *job, moduleState()->jobs())
+    for (auto job : moduleState()->jobs())
         job->setCompletedCount(0);
 
     // Evaluate all jobs, this refreshes storage and resets job states
@@ -785,8 +889,14 @@ bool SchedulerProcess::shouldSchedulerSleep(SchedulerJob * job)
                           "Observatory scheduled for shutdown until next job is ready.",
                           job->getName(), job->getStartupTime().toString()));
         moduleState()->enablePreemptiveShutdown(job->getStartupTime());
+
+        // Set up the wakeup timer to prevent scheduler from immediately re-checking
+        // and getting stuck in a loop logging the same message repeatedly
+        moduleState()->setupNextIteration(RUN_WAKEUP,
+                                          std::lround(((nextObservationTime + 1) * 1000) / KStarsData::Instance()->clock()->scale()));
+
         checkShutdownState();
-        emit schedulerSleeping(true, false);
+        Q_EMIT schedulerSleeping(true, false);
         return true;
     }
     // Otherwise, sleep until job is ready
@@ -800,23 +910,56 @@ bool SchedulerProcess::shouldSchedulerSleep(SchedulerJob * job)
              moduleState()->parkWaitState() == PARKWAIT_IDLE &&
              (job->getStepPipeline() & SchedulerJob::USE_TRACK))
     {
+        // Don't park while a meridian flip or slew is pending, check again on the next iteration
+        // (returning true keeps the job from being executed).
+        if (!waitForMountMotion())
+        {
+            moduleState()->setupNextIteration(RUN_SCHEDULER);
+            return true;
+        }
+
         appendLogText(i18n(
                           "Job '%1' scheduled for execution at %2. "
                           "Parking the mount until the job is ready.",
                           job->getName(), job->getStartupTime().toString()));
 
-        // Use queue manager to park mount programmatically
-        if (m_queueManager && m_queueManager->addMountParkTask())
+        // Use queue manager to park mount programmatically (only if startup queue is enabled)
+        if (Options::schedulerStartupEnabled() && m_queueManager && m_queueExecutor)
         {
-            // Park task added successfully, let queue manager handle it
-            return false;
+            // Only add a new park task if the executor is not already running one
+            if (!m_queueExecutor->isRunning())
+            {
+                bool parkStarted = false;
+                if (m_queueManager->addMountParkTask())
+                {
+                    qCInfo(KSTARS_EKOS_SCHEDULER) << "Park task added, starting queue executor.";
+                    parkStarted = m_queueExecutor->start();
+                    // The executor refused the task: remove it, so that it doesn't run later with another queue
+                    if (!parkStarted)
+                        m_queueManager->removeItem(m_queueManager->count() - 1);
+                }
+                if (!parkStarted)
+                {
+                    appendLogText(i18n("Warning: the park task could not be started, parking the mount directly."));
+                    mountInterface()->call(QDBus::AutoDetect, "park");
+                }
+            }
+            // else: park task already in progress, fall through to sleep below
         }
         else
         {
-            // Failed to add park task, continue without parking
-            appendLogText(i18n("Warning: Failed to add mount park task."));
-            return false;
+            // Queue disabled or unavailable - park directly via DBus
+            qCInfo(KSTARS_EKOS_SCHEDULER) << "Startup queue disabled or unavailable, parking mount directly via DBus.";
+            mountInterface()->call(QDBus::AutoDetect, "park");
         }
+
+        // Sleep until the job is due regardless of whether the park task is new or already in progress.
+        // Without this the scheduler busy-loops every second instead of sleeping.
+        moduleState()->setupNextIteration(RUN_WAKEUP,
+                                          std::lround(((nextObservationTime + 1) * 1000)
+                                                  / KStarsData::Instance()->clock()->scale()));
+        Q_EMIT schedulerSleeping(false, true);
+        return true;
     }
     else if (nextObservationTime > Options::leadTime() * 60)
     {
@@ -843,7 +986,7 @@ bool SchedulerProcess::shouldSchedulerSleep(SchedulerJob * job)
         moduleState()->setupNextIteration(RUN_WAKEUP,
                                           std::lround(((nextObservationTime + 1) * 1000) / KStarsData::Instance()->clock()->scale()));
 
-        emit schedulerSleeping(false, true);
+        Q_EMIT schedulerSleeping(false, true);
         return true;
     }
 
@@ -854,17 +997,32 @@ void SchedulerProcess::startSlew()
 {
     Q_ASSERT_X(nullptr != activeJob(), __FUNCTION__, "Job starting slewing must be valid");
 
-    // If the mount was parked by a pause or the end-user, unpark using queue manager
+    // If the mount was parked by a pause or the end-user, unpark before slewing
     if (isMountParked())
     {
-        if (m_queueManager && m_queueManager->addMountUnparkTask())
+        if (Options::schedulerStartupEnabled() && m_queueManager && m_queueExecutor)
         {
-            appendLogText(i18n("Mount is parked, adding unpark task before slewing."));
-            return;
+            // Guard: if an unpark task is already running, wait for it to complete
+            if (m_queueExecutor->isRunning())
+                return;
+
+            if (m_queueManager->addMountUnparkTask())
+            {
+                appendLogText(i18n("Mount is parked, adding unpark task before slewing."));
+                if (m_queueExecutor->start())  // actually run the unpark task
+                    return;
+                // The executor refused the task: remove it, so that it doesn't run later with another queue
+                m_queueManager->removeItem(m_queueManager->count() - 1);
+            }
+            // Without the unpark task the job would wait here forever: unpark directly and slew
+            appendLogText(i18n("Warning: the unpark task could not be started, unparking the mount directly."));
+            mountInterface()->call(QDBus::AutoDetect, "unpark");
         }
         else
         {
-            appendLogText(i18n("Warning: Failed to add mount unpark task, attempting to slew anyway."));
+            // Queue disabled or unavailable - unpark directly via DBus
+            qCInfo(KSTARS_EKOS_SCHEDULER) << "Startup queue disabled or unavailable, unparking mount directly via DBus.";
+            mountInterface()->call(QDBus::AutoDetect, "unpark");
         }
     }
 
@@ -877,6 +1035,10 @@ void SchedulerProcess::startSlew()
     QList<QVariant> telescopeSlew;
     telescopeSlew.append(target.ra().Hours());
     telescopeSlew.append(target.dec().Degrees());
+
+    // Remembered for a slew that ends without tracking, see switchTrackingOnAtTarget()
+    m_slewTarget = SkyPoint(target.ra().Hours(), target.dec().Degrees());
+    m_slewTrackingRequested = false;
 
     QDBusReply<bool> const slewModeReply = mountInterface()->callWithArgumentList(QDBus::AutoDetect, "slew",
                                            telescopeSlew);
@@ -936,7 +1098,7 @@ void SchedulerProcess::startFocusing()
     // start focusing of the lead job
     startFocusing(activeJob());
     // start focusing of all follower jobds
-    foreach (auto follower, activeJob()->followerJobs())
+    for (auto follower : activeJob()->followerJobs())
     {
         m_activeJobs.insert(follower->getOpticalTrain(), follower);
         startFocusing(follower);
@@ -946,6 +1108,11 @@ void SchedulerProcess::startFocusing()
 
 void SchedulerProcess::startFocusing(SchedulerJob *job)
 {
+    //ensure that the camera module is created for all involved trains
+    QList<QVariant> findCameraPositionArgs;
+    findCameraPositionArgs.append(job->getOpticalTrain());
+    findCameraPositionArgs.append( true );
+    captureInterface()->callWithArgumentList( QDBus::AutoDetect, "findCameraPosition", findCameraPositionArgs );
 
     // Check if autofocus is supported
     QDBusReply<bool> boolReply;
@@ -967,7 +1134,8 @@ void SchedulerProcess::startFocusing(SchedulerJob *job)
 
     if (boolReply.value() == false)
     {
-        appendLogText(i18n("Warning: job '%1' is unable to proceed with autofocus, not supported.", job->getName()));
+        appendLogText(i18n("Warning: job '%1' is unable to proceed with autofocus on train '%2', not supported.",
+                           job->getName(), job->getOpticalTrain()));
         job->setStepPipeline(
             static_cast<SchedulerJob::StepPipeline>(job->getStepPipeline() & ~SchedulerJob::USE_FOCUS));
         moduleState()->setAutofocusCompleted(job->getOpticalTrain(), true);
@@ -977,6 +1145,11 @@ void SchedulerProcess::startFocusing(SchedulerJob *job)
             getNextAction();
             return;
         }
+
+        // Other trains are still focusing: wait for them, but never start autofocus on this train
+        moduleState()->updateJobStage(SCHEDSTAGE_FOCUSING);
+        moduleState()->startCurrentOperationTimer();
+        return;
     }
 
     QDBusMessage reply;
@@ -1241,6 +1414,9 @@ void SchedulerProcess::startGuiding(bool resetCalibration)
 
     appendLogText(i18n("Starting guiding procedure for %1 ...", activeJob()->getName()));
 
+    // Start the wall-clock timer for the guiding stage (only records on first call,
+    // not reset on retries — used to detect infinite guide-retry loops).
+    moduleState()->startGuidingStageTimer();
     moduleState()->startCurrentOperationTimer();
 }
 
@@ -1278,15 +1454,21 @@ void SchedulerProcess::startCapture(bool restart)
 {
     Q_ASSERT_X(nullptr != activeJob(), __FUNCTION__, "Job starting capturing must be valid");
 
+    // A capture that was interrupted, e.g. by a guiding failure, resumes its sequence once guiding runs again.
+    // Loading the sequence again would start it over from the first row.
+    restart = restart || moduleState()->captureRestartPending();
+
     // ensure that guiding is running before we start capturing
     if (activeJob()->getStepPipeline() & SchedulerJob::USE_GUIDE && getGuidingStatus() != GUIDE_GUIDING)
     {
-        // guiding should run, but it doesn't. So start guiding first
+        // guiding should run, but it doesn't. So start guiding first, and capture after it
+        moduleState()->setCaptureRestartPending(restart);
         moduleState()->updateJobStage(SCHEDSTAGE_GUIDING);
         startGuiding();
         return;
     }
 
+    moduleState()->setCaptureRestartPending(false);
     startSingleCapture(activeJob(), restart);
     for (auto follower : activeJob()->followerJobs())
     {
@@ -1609,21 +1791,37 @@ bool SchedulerProcess::checkINDIState()
             moduleState()->setIndiState(INDI_READY);
             moduleState()->resetIndiConnectFailureCount();
 
-            // If we were waiting for INDI during startup, transition to post-devices phase
-            if (moduleState()->startupState() == STARTUP_PRE_DEVICES)
-            {
-                appendLogText(i18n("INDI devices ready. Proceeding to post-startup phase..."));
-                moduleState()->setStartupState(STARTUP_POST_DEVICES);
-            }
-
-            return true;
+            return proceedToPostStartup();
         }
 
         case INDI_READY:
-            return true;
+            // The startup state can be reset to STARTUP_IDLE while INDI stays connected, e.g. when
+            // resuming a paused scheduler. The property check above is not run again in that case,
+            // so the startup has to move on from here, or it never reaches STARTUP_COMPLETE and the
+            // scheduler neither parks the mount nor shuts down when it has to wait for the next job.
+            return proceedToPostStartup();
     }
 
     return false;
+}
+
+bool SchedulerProcess::proceedToPostStartup()
+{
+    // If we were waiting for INDI during startup, transition to post-devices phase
+    if (moduleState()->startupState() == STARTUP_PRE_DEVICES)
+    {
+        appendLogText(i18n("INDI devices ready. Proceeding to post-startup phase..."));
+        moduleState()->setStartupState(STARTUP_POST_DEVICES);
+        // Return false so the scheduler re-enters checkStartupState() on the next tick
+        // and properly executes the STARTUP_POST_DEVICES phase (post-startup queue)
+        // before proceeding to executeJob(). Without this, the race between
+        // checkINDIState() setting STARTUP_POST_DEVICES and checkStartupState() seeing it
+        // causes the post-startup queue (e.g. unpark mount) to be skipped when Ekos/INDI
+        // is already running from the previous night.
+        return false;
+    }
+
+    return true;
 }
 
 bool SchedulerProcess::completeShutdown()
@@ -1639,6 +1837,13 @@ bool SchedulerProcess::completeShutdown()
     // If INDI is not done disconnecting, try again later
     if (moduleState()->indiState() == INDI_DISCONNECTING
             && checkINDIState() == false)
+        return false;
+
+    // Safety net: if the pre-shutdown tasks failed and left the mount unparked, switch tracking off before INDI is
+    // disconnected or the shutdown ends. Some drivers keep tracking after a disconnect.
+    const bool disconnectFollows = moduleState()->weatherGracePeriodActive() == false &&
+                                   moduleState()->indiState() != INDI_IDLE && Options::stopEkosAfterShutdown();
+    if (switchTrackingOffIfUnparked(disconnectFollows) == false)
         return false;
 
     // If we are in weather grace period, never shutdown completely
@@ -1662,8 +1867,11 @@ bool SchedulerProcess::completeShutdown()
             return false;
         }
 
-        // After Ekos/INDI have stopped, check if we need to execute post-shutdown queue
-        if (moduleState()->ekosState() == EKOS_IDLE && moduleState()->indiState() == INDI_IDLE)
+        // Check if we need to stop Ekos/INDI or if they're already stopped
+        bool ekosIndiHandled = (moduleState()->ekosState() == EKOS_IDLE && moduleState()->indiState() == INDI_IDLE) ||
+                               !Options::stopEkosAfterShutdown();
+
+        if (ekosIndiHandled)
         {
             // Only run post-shutdown queue if we came from pre-shutdown (not if we're already done)
             if (moduleState()->shutdownState() != SHUTDOWN_POST_QUEUE_RUNNING &&
@@ -1705,10 +1913,14 @@ bool SchedulerProcess::completeShutdown()
         }
     }
 
-    if (moduleState()->shutdownState() == SHUTDOWN_COMPLETE)
-        appendLogText(i18n("Shutdown complete."));
-    else
-        appendLogText(i18n("Shutdown procedure failed, aborting..."));
+    // A failed shutdown task (e.g. the park) is reported even though the remaining steps completed
+    if (reportShutdownQueueFailure() == false)
+    {
+        if (moduleState()->shutdownState() == SHUTDOWN_COMPLETE)
+            appendLogText(i18n("Shutdown complete."));
+        else
+            appendLogText(i18n("Shutdown procedure failed, aborting..."));
+    }
 
     // If we're in weather shutdown monitoring mode, keep scheduler running
     if (moduleState()->weatherShutdownMonitoring())
@@ -1716,8 +1928,13 @@ bool SchedulerProcess::completeShutdown()
         appendLogText(i18n("Entering weather monitoring mode. Waiting for weather to improve..."));
         // Reset shutdown state to prevent repeated calls to completeShutdown()
         moduleState()->setShutdownState(SHUTDOWN_IDLE);
-        moduleState()->setupNextIteration(RUN_WAKEUP, Options::schedulerWeatherGracePeriod() * 60000);
-        emit schedulerSleeping(false, true);
+        // Use a minimum 5-minute safety-net interval when grace period is 0 (indefinite wait).
+        // Primary recovery is event-driven via setWeatherStatus() which triggers RUN_WAKEUP in 10ms.
+        const int monitoringInterval = Options::schedulerWeatherGracePeriod() > 0
+                                       ? static_cast<int>(Options::schedulerWeatherGracePeriod() * 60000)
+                                       : 5 * 60 * 1000;
+        moduleState()->setupNextIteration(RUN_WAKEUP, monitoringInterval);
+        Q_EMIT schedulerSleeping(false, true);
         return true;
     }
 
@@ -1725,6 +1942,90 @@ bool SchedulerProcess::completeShutdown()
     stop();
 
     return true;
+}
+
+bool SchedulerProcess::reportShutdownQueueFailure()
+{
+    if (m_lastShutdownQueueError.isEmpty())
+        return false;
+
+    const QString message = i18n("Shutdown procedure failed: %1", m_lastShutdownQueueError);
+    appendLogText(message);
+    KSNotification::event(QLatin1String("ObservatoryShutdownFailed"), message, KSNotification::Scheduler,
+                          KSNotification::Alert);
+    // Report it once
+    m_lastShutdownQueueError.clear();
+    return true;
+}
+
+bool SchedulerProcess::switchTrackingOffIfUnparked(bool disconnectFollows)
+{
+    // Nothing failed, or the safety net already ran in this shutdown
+    if (m_preShutdownQueueFailed == false)
+        return true;
+
+    // Every "go on" ends the safety net for this shutdown
+    auto done = [this]()
+    {
+        m_preShutdownQueueFailed = false;
+        m_trackingOffRequestedAt = QDateTime();
+        return true;
+    };
+
+    // The status the mount module reports, MOUNT_ERROR if it can't be read
+    auto mountStatus = [this]() -> ISD::Mount::Status
+    {
+        if (mountInterface().isNull())
+            return ISD::Mount::MOUNT_ERROR;
+        const QVariant status = mountInterface()->property("status");
+        return status.isValid() ? static_cast<ISD::Mount::Status>(status.toInt()) : ISD::Mount::MOUNT_ERROR;
+    };
+
+    // Tracking off was sent: wait until the mount no longer reports tracking
+    if (m_trackingOffRequestedAt.isValid())
+    {
+        const qint64 waitedS = m_trackingOffRequestedAt.secsTo(SchedulerModuleState::getLocalTime());
+        const ISD::Mount::Status status = mountStatus();
+        if (status != ISD::Mount::MOUNT_TRACKING)
+        {
+            qCInfo(KSTARS_EKOS_SCHEDULER) << "Mount status" << static_cast<int>(status) << waitedS << "s after switching tracking off.";
+            appendLogText(i18n("The mount no longer reports tracking."));
+            return done();
+        }
+        if (waitedS < TRACKING_OFF_TIMEOUT_S)
+            return false;
+
+        appendLogText(i18np("Warning: the mount still reports tracking after %1 second, it may keep tracking after the shutdown.",
+                            "Warning: the mount still reports tracking after %1 seconds, it may keep tracking after the shutdown.",
+                            TRACKING_OFF_TIMEOUT_S));
+        return done();
+    }
+
+    if (mountInterface().isNull())
+        return done();
+
+    // Not through isMountParked(): it handles a D-Bus error as a connection loss and disconnects INDI
+    const QVariant canPark = mountInterface()->property("canPark");
+    const QVariant parkStatus = mountInterface()->property("parkStatus");
+    const bool parked = canPark.toBool() && parkStatus.isValid() && parkStatus.toInt() == ISD::PARK_PARKED;
+    if (parked || mountStatus() != ISD::Mount::MOUNT_TRACKING)
+        return done();
+
+    if (disconnectFollows)
+        appendLogText(i18n("Warning: the mount is not parked, switching tracking off before disconnecting."));
+    else
+        appendLogText(i18n("Warning: the mount is not parked, switching tracking off."));
+
+    // Only TELESCOPE_TRACK_STATE: no abort, slew or park. False if there is no mount or no tracking control.
+    QDBusReply<bool> const reply = mountInterface()->call(QDBus::AutoDetect, "setTracking", false);
+    if (reply.isValid() == false || reply.value() == false)
+    {
+        appendLogText(i18n("Warning: tracking can't be switched off, the mount may keep tracking after the shutdown."));
+        return done();
+    }
+
+    m_trackingOffRequestedAt = SchedulerModuleState::getLocalTime();
+    return false;
 }
 
 void SchedulerProcess::disconnectINDI()
@@ -1805,7 +2106,14 @@ bool SchedulerProcess::checkStartupState()
     if (moduleState()->schedulerState() == SCHEDULER_PAUSED)
         return false;
 
-    qCDebug(KSTARS_EKOS_SCHEDULER) << QString("Checking Startup State (%1)...").arg(moduleState()->startupState());
+    const bool observatoryStarted = moduleState()->ekosCommunicationStatus() == Ekos::Success &&
+                                    moduleState()->isINDIConnected();
+
+    // STARTUP_COMPLETE only remains valid while the observatory is still up. If Ekos/INDI was
+    // stopped outside the scheduler, re-enter the startup state machine from IDLE so pre-startup
+    // tasks are executed again.
+    if (moduleState()->startupState() == STARTUP_COMPLETE && !observatoryStarted)
+        moduleState()->setStartupState(STARTUP_IDLE);
 
     switch (moduleState()->startupState())
     {
@@ -1896,6 +2204,7 @@ bool SchedulerProcess::checkStartupState()
             return true;
 
         case STARTUP_ERROR:
+            showStartupQueueFailurePopup();
             stop();
             return true;
     }
@@ -1908,16 +2217,70 @@ bool SchedulerProcess::checkShutdownState()
     if (moduleState()->schedulerState() == SCHEDULER_PAUSED)
         return false;
 
-    qCDebug(KSTARS_EKOS_SCHEDULER) << QString("Checking Shutdown State (%1)...").arg(moduleState()->shutdownState());
+    const bool observatoryStarted = moduleState()->ekosCommunicationStatus() == Ekos::Success ||
+                                    moduleState()->isINDIConnected() ||
+                                    moduleState()->ekosState() != EKOS_IDLE ||
+                                    moduleState()->indiState() != INDI_IDLE;
+
+    // SHUTDOWN_COMPLETE only remains valid while the observatory is still down. If Ekos or INDI
+    // is running again, re-enter shutdown from IDLE so the pre-shutdown queue runs against the
+    // live setup before any disconnect/stop steps.
+    if (moduleState()->shutdownState() == SHUTDOWN_COMPLETE && observatoryStarted)
+        moduleState()->setShutdownState(SHUTDOWN_IDLE);
 
     switch (moduleState()->shutdownState())
     {
         case SHUTDOWN_IDLE:
         {
+            // Don't start the shutdown while a meridian flip or slew is pending: the pre-shutdown tasks would
+            // try to park the mount, and the driver refuses a park while slewing. Check again every iteration.
+            if (observatoryStarted)
+            {
+                const bool waited = m_mountMotionWaitStart.isValid();
+                if (!waitForMountMotion())
+                {
+                    moduleState()->setupNextIteration(RUN_SHUTDOWN);
+                    return false;
+                }
+                // The wait replaced the iteration the caller had set up. Restore it: a preemptive or weather
+                // shutdown sleeps until its wakeup time, the shutdown at the end of the schedule continues with
+                // the scheduler iteration.
+                if (waited)
+                {
+                    if (moduleState()->preemptiveShutdown())
+                    {
+                        const QDateTime now = SchedulerModuleState::getLocalTime();
+                        const qint64 secs = std::max<qint64>(0, now.secsTo(moduleState()->preemptiveShutdownWakeupTime()));
+                        const double scale = KStarsData::Instance()->clock()->scale();
+                        moduleState()->setupNextIteration(RUN_WAKEUP, std::lround(((secs + 1) * 1000) / scale));
+                    }
+                    else
+                        moduleState()->setupNextIteration(RUN_SCHEDULER);
+                }
+            }
+
+            // A new shutdown starts, forget a failure of an earlier one
+            m_lastShutdownQueueError.clear();
+            m_preShutdownQueueFailed = false;
+            m_trackingOffRequestedAt = QDateTime();
+
             KSNotification::event(QLatin1String("ObservatoryShutdown"), i18n("Observatory is in the shutdown process"),
                                   KSNotification::Scheduler);
 
             qCDebug(KSTARS_EKOS_SCHEDULER) << "Shutdown Idle. Starting shutdown process...";
+
+            // If the observatory was never started (Ekos/INDI not running), there is nothing
+            // to shut down: no pre-shutdown tasks to execute, no mount/dome to park, and no
+            // Ekos/INDI processes to stop.  Go straight to SHUTDOWN_COMPLETE.
+            // Do NOT set STARTUP_POST_DEVICES here: the observatory was never started, so
+            // when conditions improve the full startup sequence (including launching Ekos)
+            // must run.  Leaving startupState at STARTUP_IDLE achieves exactly that.
+            if (!observatoryStarted)
+            {
+                appendLogText(i18n("Observatory was not started, skipping shutdown procedure."));
+                moduleState()->setShutdownState(SHUTDOWN_COMPLETE);
+                return true;
+            }
 
             // Phase 1: Execute pre-shutdown tasks (before Ekos/INDI stop)
             if (Options::schedulerShutdownEnabled() && m_queueManager && !moduleState()->preShutdownScriptURL().isEmpty())
@@ -1940,8 +2303,35 @@ bool SchedulerProcess::checkShutdownState()
                     return false;
                 }
             }
-            // No pre-shutdown queue or empty, proceed to stop Ekos/INDI (handled by completeShutdown)
+            // No pre-shutdown queue configured, or the queue file loaded with zero tasks.
+            //
+            // For a weather soft-shutdown (grace period active), Ekos/INDI are intentionally
+            // kept running, so the "shutdown" is immediately complete from the scheduler's
+            // perspective.  Set SHUTDOWN_COMPLETE + STARTUP_POST_DEVICES (the recovery
+            // signal) here, mirroring what queueExecutionCompleted() does when a pre-shutdown
+            // queue finishes with weatherGracePeriodActive == true.
+            //
+            // Without this branch the code would advance to SHUTDOWN_STOPPING_EKOS, which
+            // requires a subsequent scheduler iteration to call completeShutdown().  In unit
+            // tests the iteration timer is not running during QTest::qWait(), so
+            // completeShutdown() is never reached and shutdownState stays at
+            // SHUTDOWN_STOPPING_EKOS indefinitely.
+            if (moduleState()->weatherGracePeriodActive())
+            {
+                appendLogText(i18n("No pre-shutdown tasks during weather grace period; soft shutdown complete."));
+                moduleState()->setShutdownState(SHUTDOWN_COMPLETE);
+                moduleState()->setStartupState(STARTUP_POST_DEVICES);
+                return true;
+            }
+
+            // Normal (non-grace-period) shutdown: advance to SHUTDOWN_STOPPING_EKOS
+            // and switch the scheduler timer to RUN_SHUTDOWN so completeShutdown() is called
+            // on the very next iteration. Without this, SHUTDOWN_IDLE would be re-entered
+            // forever because the caller (checkStatus / RUN_SCHEDULER) never drives the
+            // state machine past IDLE when the return value is just ignored.
             appendLogText(i18n("No pre-shutdown tasks, proceeding to stop Ekos/INDI."));
+            moduleState()->setShutdownState(SHUTDOWN_STOPPING_EKOS);
+            moduleState()->setupNextIteration(RUN_SHUTDOWN);
             return true;
         }
 
@@ -1962,11 +2352,106 @@ bool SchedulerProcess::checkShutdownState()
             return true;
 
         case SHUTDOWN_ERROR:
+            // The shutdown ends here and INDI stays connected: the tracking safety net first (see completeShutdown())
+            if (switchTrackingOffIfUnparked(false) == false)
+            {
+                moduleState()->setupNextIteration(RUN_SHUTDOWN);
+                return false;
+            }
+            reportShutdownQueueFailure();
             stop();
             return true;
     }
 
     return false;
+}
+
+bool SchedulerProcess::mountMotionPending(QString &reason)
+{
+    if (mountInterface().isNull())
+        return false;
+
+    // An invalid value (e.g. a mount module without this property) leaves only the slew check
+    const QVariant flipStatus = mountInterface()->property("meridianFlipStatus");
+    if (flipStatus.isValid())
+    {
+        switch (static_cast<MeridianFlipState::MeridianFlipMountState>(flipStatus.toInt()))
+        {
+            case MeridianFlipState::MOUNT_FLIP_PLANNED:
+            case MeridianFlipState::MOUNT_FLIP_WAITING:
+            case MeridianFlipState::MOUNT_FLIP_ACCEPTED:
+            case MeridianFlipState::MOUNT_FLIP_RUNNING:
+                reason = i18n("Waiting for the meridian flip to finish before parking the mount...");
+                return true;
+            default:
+                break;
+        }
+    }
+
+    const QVariant status = mountInterface()->property("status");
+    if (status.isValid())
+    {
+        switch (static_cast<ISD::Mount::Status>(status.toInt()))
+        {
+            case ISD::Mount::MOUNT_SLEWING:
+            case ISD::Mount::MOUNT_MOVING:
+                reason = i18n("Waiting for the mount to stop slewing before parking...");
+                return true;
+            default:
+                break;
+        }
+    }
+
+    return false;
+}
+
+bool SchedulerProcess::waitForMountMotion()
+{
+    QString reason;
+    if (mountMotionPending(reason) == false)
+    {
+        if (m_mountMotionWaitStart.isValid())
+            qCInfo(KSTARS_EKOS_SCHEDULER) << "Mount motion finished after"
+                                          << m_mountMotionWaitStart.secsTo(SchedulerModuleState::getLocalTime()) << "s.";
+        m_mountMotionWaitStart = QDateTime();
+        return true;
+    }
+
+    const QDateTime now = SchedulerModuleState::getLocalTime();
+    const int timeout = mountMotionWaitTimeout();
+    if (m_mountMotionWaitStart.isValid() == false)
+    {
+        m_mountMotionWaitStart = now;
+        appendLogText(reason);
+        // The shorter limit of a weather shutdown, which also delays closing the dome
+        if (timeout != MOUNT_MOTION_WAIT_TIMEOUT_S)
+            appendLogText(i18np("Safety alert: waiting at most %1 minute for the mount, then continuing the shutdown.",
+                                "Safety alert: waiting at most %1 minutes for the mount, then continuing the shutdown.",
+                                timeout / 60));
+        return false;
+    }
+
+    if (m_mountMotionWaitStart.secsTo(now) >= timeout)
+    {
+        appendLogText(i18np("Warning: the mount is still busy after %1 minute, continuing.",
+                            "Warning: the mount is still busy after %1 minutes, continuing.",
+                            timeout / 60));
+        // Both callers go on with the shutdown or park in this call, so a later one waits again
+        m_mountMotionWaitStart = QDateTime();
+        return true;
+    }
+
+    return false;
+}
+
+int SchedulerProcess::mountMotionWaitTimeout() const
+{
+    // A weather alert started the soft shutdown (grace period), or its grace period expired and the full shutdown
+    // follows (monitoring). Waiting the full time there would also delay closing the dome.
+    if (moduleState()->weatherGracePeriodActive() || moduleState()->weatherShutdownMonitoring())
+        return WEATHER_MOUNT_MOTION_WAIT_TIMEOUT_S;
+
+    return MOUNT_MOTION_WAIT_TIMEOUT_S;
 }
 
 bool SchedulerProcess::checkParkWaitState()
@@ -1996,7 +2481,7 @@ void SchedulerProcess::setPaused()
 {
     moduleState()->setupNextIteration(RUN_NOTHING);
     appendLogText(i18n("Scheduler paused."));
-    emit schedulerPaused();
+    Q_EMIT schedulerPaused();
 }
 
 void SchedulerProcess::resetJobs()
@@ -2030,7 +2515,7 @@ void SchedulerProcess::selectActiveJob(const QList<SchedulerJob *> &jobs)
     /* If there are no jobs left to run in the filtered list, stop evaluation */
     ErrorHandlingStrategy strategy = static_cast<ErrorHandlingStrategy>(Options::errorHandlingStrategy());
     qCDebug(KSTARS_EKOS_SCHEDULER) << "selectActiveJob: Evaluating jobs. Total jobs:" << jobs.count();
-    for (const auto& job : jobs)
+    for (const auto &job : jobs)
     {
         qCDebug(KSTARS_EKOS_SCHEDULER) << "  Job:" << job->getName() << "State:" << SchedulerJob::jobStatusString(
                                            job->getState()) << "Stage:" << SchedulerJob::jobStageString(job->getStage());
@@ -2119,7 +2604,7 @@ void SchedulerProcess::evaluateJobs(bool evaluateOnly)
     moduleState()->calculateDawnDusk();
 
     qCDebug(KSTARS_EKOS_SCHEDULER) << "evaluateJobs: Before scheduling jobs with GreedyScheduler.";
-    for (const auto& job : moduleState()->jobs())
+    for (const auto &job : moduleState()->jobs())
     {
         qCDebug(KSTARS_EKOS_SCHEDULER) << "  Job:" << job->getName() << "State:" << SchedulerJob::jobStatusString(
                                            job->getState()) << "Stage:" << SchedulerJob::jobStageString(job->getStage());
@@ -2129,7 +2614,7 @@ void SchedulerProcess::evaluateJobs(bool evaluateOnly)
                                        moduleState()->capturedFramesCount(), this);
 
     qCDebug(KSTARS_EKOS_SCHEDULER) << "evaluateJobs: After scheduling jobs with GreedyScheduler.";
-    for (const auto& job : moduleState()->jobs())
+    for (const auto &job : moduleState()->jobs())
     {
         qCDebug(KSTARS_EKOS_SCHEDULER) << "  Job:" << job->getName() << "State:" << SchedulerJob::jobStatusString(
                                            job->getState()) << "Stage:" << SchedulerJob::jobStageString(job->getStage());
@@ -2150,7 +2635,7 @@ void SchedulerProcess::evaluateJobs(bool evaluateOnly)
         qCDebug(KSTARS_EKOS_SCHEDULER) << "evaluateJobs: evaluateOnly is" << evaluateOnly << "or scheduler is not running.";
     }
 
-    emit jobsUpdated(moduleState()->getJSONJobs());
+    Q_EMIT jobsUpdated(moduleState()->getJSONJobs());
     qCDebug(KSTARS_EKOS_SCHEDULER) << "evaluateJobs: Finished evaluation.";
 }
 
@@ -2206,11 +2691,23 @@ bool SchedulerProcess::checkStatus()
         // #2.4 If not in shutdown state, evaluate the jobs
         evaluateJobs(false);
 
-        // If we're in weather shutdown monitoring mode, keep sleeping (weather status change will wake us)
-        if (moduleState()->weatherShutdownMonitoring())
+        // If we're in weather shutdown monitoring mode and a job is still waiting to run, keep sleeping
+        // (weather status change will wake us). If no job is left, stop monitoring and shut down below,
+        // whatever the weather: the observatory must not stay in its soft-shutdown state indefinitely.
+        if (moduleState()->weatherShutdownMonitoring() && activeJob() == nullptr)
         {
-            moduleState()->setupNextIteration(RUN_WAKEUP, Options::schedulerWeatherGracePeriod() * 60000);
-            emit schedulerSleeping(false, true);
+            appendLogText(i18n("No jobs left to run while waiting for safety to improve."));
+            moduleState()->setWeatherShutdownMonitoring(false);
+        }
+        else if (moduleState()->weatherShutdownMonitoring())
+        {
+            // Use a minimum 5-minute safety-net interval when grace period is 0 (indefinite wait).
+            // Primary recovery is event-driven via setWeatherStatus() which triggers RUN_WAKEUP in 10ms.
+            const int monitoringInterval = Options::schedulerWeatherGracePeriod() > 0
+                                           ? static_cast<int>(Options::schedulerWeatherGracePeriod() * 60000)
+                                           : 5 * 60 * 1000;
+            moduleState()->setupNextIteration(RUN_WAKEUP, monitoringInterval);
+            Q_EMIT schedulerSleeping(false, true);
             moduleState()->setActiveJob(nullptr);
             return false;
         }
@@ -2234,8 +2731,10 @@ bool SchedulerProcess::checkStatus()
         // #2.6 If there is no current job after evaluation, shutdown or stop
         if (nullptr == activeJob())
         {
-            // Only execute shutdown procedures if the observatory has actually been started
-            if (moduleState()->startupState() == STARTUP_COMPLETE)
+            // Only execute shutdown procedures if the observatory has actually been started.
+            // STARTUP_POST_DEVICES here means a weather soft-shutdown: Ekos/INDI are still running.
+            if (moduleState()->startupState() == STARTUP_COMPLETE ||
+                    moduleState()->startupState() == STARTUP_POST_DEVICES)
             {
                 checkShutdownState();
             }
@@ -2283,7 +2782,7 @@ bool SchedulerProcess::checkStatus()
         // N.B. We explicitly do not check for return result here because regardless of execution result
         // we do not have any pending tasks further down.
         executeJob(activeJob());
-        emit updateJobTable();
+        Q_EMIT updateJobTable();
     }
 
     return true;
@@ -2409,7 +2908,7 @@ void SchedulerProcess::iterate()
             if (moduleState() && moduleState()->currentlySleeping())
             {
                 moduleState()->tickleTimer().start(oneHour);
-                emit updateJobTable(nullptr);
+                Q_EMIT updateJobTable(nullptr);
             }
         });
         tickleTimer.setSingleShot(true);
@@ -2483,7 +2982,7 @@ void SchedulerProcess::checkJobStage()
             checkJobStageCounter = 0;
     }
 
-    emit syncGreedyParams();
+    Q_EMIT syncGreedyParams();
     if (!getGreedyScheduler()->checkJob(moduleState()->leadJobs(), SchedulerModuleState::getLocalTime(), activeJob()))
     {
         activeJob()->setState(SCHEDJOB_IDLE);
@@ -2508,6 +3007,11 @@ void SchedulerProcess::checkJobStageEpilogue()
     if (!checkStatus())
         return;
 
+    // checkStatus() may have just started a weather soft-shutdown, which releases the job:
+    // do not go on to start the next job step.
+    if (!activeJob() || moduleState()->weatherGracePeriodActive())
+        return;
+
     // #5b Check the guiding timer, and possibly restart guiding.
     processGuidingTimer();
 
@@ -2518,7 +3022,7 @@ void SchedulerProcess::checkJobStageEpilogue()
     {
         case SCHEDSTAGE_IDLE:
             // Job is just starting.
-            emit jobStarted(activeJob()->getName());
+            Q_EMIT jobStarted(activeJob()->getName());
             getNextAction();
             break;
 
@@ -2578,7 +3082,7 @@ void SchedulerProcess::checkJobStageEpilogue()
             if (moduleState()->getCurrentOperationMsec() > static_cast<int>(FOCUS_INACTIVITY_TIMEOUT))
             {
                 bool success = true;
-                foreach (const QString trainname, m_activeJobs.keys())
+                for (auto trainname : m_activeJobs.keys())
                 {
                     QList<QVariant> dbusargs;
                     dbusargs.append(trainname);
@@ -2619,6 +3123,20 @@ void SchedulerProcess::checkJobStageEpilogue()
             break;
 
         case SCHEDSTAGE_GUIDING:
+            // Safety net: if the total time spent in the guiding stage exceeds the
+            // capture operations timeout, abort the job and move on. This catches infinite
+            // retry loops where PHD2 calibration timeouts + transient GUIDE_GUIDING states
+            // keep resetting the failure counter, preventing the normal MAX_FAILURE_ATTEMPTS
+            // mechanism from working.
+            if (moduleState()->guidingStageTotalMsec() > static_cast<qint64>(Options::captureOperationsTimeout()) * 1000)
+            {
+                appendLogText(i18n("Warning: job '%1' guiding stage exceeded operations timeout (%2 seconds), marking aborted.",
+                                   activeJob()->getName(), Options::captureOperationsTimeout()));
+                stopGuiding();
+                activeJob()->setState(SCHEDJOB_ERROR);
+                findNextJob();
+                break;
+            }
             // Let's make sure guide module does not become unresponsive
             if (moduleState()->getCurrentOperationMsec() > GUIDE_INACTIVITY_TIMEOUT)
             {
@@ -2727,6 +3245,15 @@ bool SchedulerProcess::executeJob(SchedulerJob * job)
 
     // From this point job can be executed now
 
+    // A wait for mount motion that was left (e.g. the weather improved during a shutdown wait) is over,
+    // so that the next shutdown or park gets its full wait time
+    m_mountMotionWaitStart = QDateTime();
+
+    // Each job run gets the full guiding stage time. A stop or pause during the guiding stage doesn't go
+    // through findNextJob(), so the timer of the interrupted run would otherwise still be running and the
+    // next run would abort its guiding at once.
+    moduleState()->resetGuidingStageTimer();
+
     if (job->getCompletionCondition() == FINISH_SEQUENCE && Options::rememberJobProgress())
         captureInterface()->setProperty("targetName", job->getName());
 
@@ -2739,7 +3266,7 @@ bool SchedulerProcess::executeJob(SchedulerJob * job)
     qCInfo(KSTARS_EKOS_SCHEDULER) << "Executing Job " << activeJob()->getName();
 
     activeJob()->setState(SCHEDJOB_BUSY);
-    emit jobsUpdated(moduleState()->getJSONJobs());
+    Q_EMIT jobsUpdated(moduleState()->getJSONJobs());
 
     KSNotification::event(QLatin1String("EkosSchedulerJobStart"),
                           i18n("Ekos job started (%1)", activeJob()->getName()), KSNotification::Scheduler);
@@ -2978,18 +3505,10 @@ void SchedulerProcess::checkAlignment(const QVariantMap &metadata, const QString
         if (solverTimeout >= minSolverSeconds)
         {
             auto profiles = getDefaultAlignOptionsProfiles();
-
-            SSolver::Parameters parameters;
-            // Get solver parameters
-            // In case of exception, use first profile
-            try
-            {
-                parameters = profiles.at(Options::solveOptionsProfile());
-            }
-            catch (std::out_of_range const &)
-            {
-                parameters = profiles[0];
-            }
+            // The selected profile may be one of the user's own profiles, which are not among the defaults
+            const uint index = Options::solveOptionsProfile();
+            SSolver::Parameters parameters = index < static_cast<uint>(profiles.size()) ? profiles.at(index) :
+                                             profiles.first();
 
             // Double search radius
             parameters.search_radius = parameters.search_radius * 2;
@@ -3066,24 +3585,34 @@ void SchedulerProcess::solverDone(bool timedOut, bool success, const FITSImage::
         alignCoord.setDec0(dec);
         alignCoord.apparentCoord(static_cast<long double>(J2000), KStars::Instance()->data()->ut().djd());
         alignCoord.EquatorialToHorizontal(KStarsData::Instance()->lst(), KStarsData::Instance()->geo()->lat());
-        const double diffRa = (alignCoord.ra().deltaAngle(target.ra())).Degrees() * 3600;
+        // Scale the RA difference by cos(dec) to get the true angular (great-circle) separation.
+        // Lines of RA converge toward the poles, so a raw RA-coordinate difference overstates the
+        // actual on-sky separation more and more as declination increases.
+        const double diffRa = (alignCoord.ra().deltaAngle(target.ra())).Degrees() * 3600 * cos(target.dec().radians());
         const double diffDec = (alignCoord.dec().deltaAngle(target.dec())).Degrees() * 3600;
 
         // This is an approximation, probably ok for small angles.
         const double diffTotal = hypot(diffRa, diffDec);
 
+        // Also grab the mount's own raw reported position (as opposed to the plate-solved
+        // one above) so a log can distinguish a real optical/mechanical shift from a mount
+        // reporting/sync quirk: if the two disagree, the mount thinks it's somewhere it isn't.
+        const SkyPoint mountCoord = mountCoords();
+
         // Note--the RA output is in DMS. This is because we're looking at differences in arcseconds
         // and HMS coordinates are misleading (one HMS second is really 6 arc-seconds).
         qCDebug(KSTARS_EKOS_SCHEDULER) <<
-                                       QString("Target Distance: %1\" Target (RA: %2 DE: %3) Current (RA: %4 DE: %5) %6 solved in %7s")
+                                       QString("Target Distance: %1\" Target (RA: %2 DE: %3) Current (RA: %4 DE: %5) Mount (RA: %6 DE: %7) %8 solved in %9s")
                                        .arg(QString("%L1").arg(diffTotal, 0, 'f', 0),
                                             target.ra().toDMSString(),
                                             target.dec().toDMSString(),
                                             alignCoord.ra().toDMSString(),
                                             alignCoord.dec().toDMSString(),
+                                            mountCoord.ra().toDMSString(),
+                                            mountCoord.dec().toDMSString(),
                                             healpixString,
                                             QString("%L1").arg(elapsedSeconds, 0, 'f', 2));
-        emit targetDistance(diffTotal);
+        Q_EMIT targetDistance(diffTotal);
 
         // If we exceed align check threshold, we abort and re-align.
         if (diffTotal / 60 > Options::alignCheckThreshold())
@@ -3118,6 +3647,14 @@ void SchedulerProcess::queueExecutionCompleted()
             appendLogText(i18n("Resuming scheduler after safety recovery startup tasks..."));
             execute();
         }
+        else if (moduleState()->schedulerState() == SCHEDULER_RUNNING)
+        {
+            // Scheduler is already running (e.g. weather recovery while scheduler was active).
+            // Force a RUN_SCHEDULER iteration so checkStatus() evaluates jobs.
+            // Without this, execute() is a no-op when schedulerState is already RUNNING, and the
+            // scheduler never proceeds past the post-startup queue completion.
+            moduleState()->setupNextIteration(RUN_SCHEDULER);
+        }
         return;
     }
 
@@ -3128,15 +3665,27 @@ void SchedulerProcess::queueExecutionCompleted()
         // Mark shutdown as complete since it is only a soft-shutdown
         if (moduleState()->weatherGracePeriodActive())
         {
+            qCDebug(KSTARS_EKOS_SCHEDULER) <<
+            "queueExecutionCompleted: Weather grace period active, setting shutdownState to SHUTDOWN_COMPLETE";
             moduleState()->setShutdownState(SHUTDOWN_COMPLETE);
             // Because this is only a soft shutdown
             // Reset startup stage to POST_DEVICES we do not need to run
             // any pre-INDI steps.
+            qCDebug(KSTARS_EKOS_SCHEDULER) <<
+            "queueExecutionCompleted: Setting startupState to STARTUP_POST_DEVICES for weather recovery";
             moduleState()->setStartupState(STARTUP_POST_DEVICES);
         }
         else
+        {
             // Pre-shutdown complete, now proceed to stop Ekos/INDI
             moduleState()->setShutdownState(SHUTDOWN_STOPPING_EKOS);
+            // Switch the scheduler timer to RUN_SHUTDOWN so checkShutdownState() is called
+            // repeatedly until Ekos/INDI are fully stopped. This is critical for preemptive
+            // shutdown (sleep/weather) where the timer is in RUN_WAKEUP mode and would
+            // otherwise never process SHUTDOWN_STOPPING_EKOS. In a normal shutdown the timer
+            // is already RUN_SHUTDOWN, so this is effectively a no-op.
+            moduleState()->setupNextIteration(RUN_SHUTDOWN);
+        }
         return;
     }
 
@@ -3144,17 +3693,33 @@ void SchedulerProcess::queueExecutionCompleted()
     {
         appendLogText(i18n("Post-shutdown queue completed successfully."));
         moduleState()->setShutdownState(SHUTDOWN_COMPLETE);
+        // Immediately finalize shutdown: log completion, stop the scheduler (or enter
+        // weather monitoring mode). Without this call the RUN_SHUTDOWN timer fires ~1 s
+        // later, the guard at the top of checkShutdownState() sees SHUTDOWN_COMPLETE
+        // while INDI is still connected (stopEkosAfterShutdown == false) and resets the
+        // state back to SHUTDOWN_IDLE, causing an infinite shutdown loop.
+        completeShutdown();
         return;
     }
 }
 
 void SchedulerProcess::queueItemFailed(QueueItem *item, const QString &error)
 {
-    Q_UNUSED(item);
+    // Remember the first failed shutdown task, the end of the shutdown reports it
+    auto latchShutdownQueueError = [this, item, &error]()
+    {
+        if (m_lastShutdownQueueError.isEmpty() == false)
+            return;
+        const QString taskName = item ? item->name() : QString();
+        m_lastShutdownQueueError = taskName.isEmpty() ? error
+                                   : i18nc("name of the failed task, then its error message", "%1: %2", taskName, error);
+    };
 
     if (moduleState()->startupState() == STARTUP_PRE_DEVICES_RUNNING
             || moduleState()->startupState() == STARTUP_POST_DEVICES_RUNNING)
     {
+        // Latch the error for display in popup
+        m_lastStartupQueueError = error;
         appendLogText(i18n("Startup queue failed: %1", error));
         moduleState()->setStartupState(STARTUP_ERROR);
         return;
@@ -3163,6 +3728,8 @@ void SchedulerProcess::queueItemFailed(QueueItem *item, const QString &error)
     if (moduleState()->shutdownState() == SHUTDOWN_PRE_QUEUE_RUNNING)
     {
         appendLogText(i18n("Pre-shutdown queue failed: %1", error));
+        latchShutdownQueueError();
+        m_preShutdownQueueFailed = true;
         moduleState()->setShutdownState(SHUTDOWN_ERROR);
         return;
     }
@@ -3170,8 +3737,21 @@ void SchedulerProcess::queueItemFailed(QueueItem *item, const QString &error)
     if (moduleState()->shutdownState() == SHUTDOWN_POST_QUEUE_RUNNING)
     {
         appendLogText(i18n("Post-shutdown queue failed: %1", error));
+        latchShutdownQueueError();
         moduleState()->setShutdownState(SHUTDOWN_ERROR);
         return;
+    }
+
+    // Fallback: task failed during active job execution (e.g., an inline unpark task added by
+    // startSlew() when the post-startup queue was skipped). Without this, the executor stops
+    // running (isRunning() == false), isMountParked() still returns true, and the scheduler
+    // re-adds a new unpark task on every tick — creating an infinite 1-second retry loop.
+    // Aborting the job lets the scheduler re-evaluate and retry after the configured delay.
+    if (activeJob())
+    {
+        appendLogText(i18n("Warning: task failed during job '%1': %2. Marking job aborted.", activeJob()->getName(), error));
+        activeJob()->setState(SCHEDJOB_ABORTED);
+        findNextJob();
     }
 }
 
@@ -3255,7 +3835,7 @@ bool SchedulerProcess::appendEkosScheduleList(const QString &fileURL)
                             break;
                     }
 
-                    emit addJob(newJob);
+                    Q_EMIT addJob(newJob);
                 }
                 else if (!strcmp(tag, "Mosaic"))
                 {
@@ -3334,7 +3914,7 @@ bool SchedulerProcess::appendEkosScheduleList(const QString &fileURL)
                 }
             }
             delXMLEle(root);
-            emit syncGUIToGeneralSettings();
+            Q_EMIT syncGUIToGeneralSettings();
         }
         else if (errmsg[0])
         {
@@ -3347,7 +3927,7 @@ bool SchedulerProcess::appendEkosScheduleList(const QString &fileURL)
 
     moduleState()->setDirty(false);
     delLilXML(xmlParser);
-    emit updateSchedulerURL(fileURL);
+    Q_EMIT updateSchedulerURL(fileURL);
 
     moduleState()->setSchedulerState(old_state);
     return true;
@@ -3368,13 +3948,13 @@ void SchedulerProcess::appendLogText(const QString &logentry)
 
     qCInfo(KSTARS_EKOS_SCHEDULER) << logentry;
 
-    emit newLog(logentry);
+    Q_EMIT newLog(logentry);
 }
 
 void SchedulerProcess::clearLog()
 {
     moduleState()->logText().clear();
-    emit newLog(QString());
+    Q_EMIT newLog(QString());
 }
 
 void SchedulerProcess::setAlignStatus(AlignState status)
@@ -3466,6 +4046,8 @@ void SchedulerProcess::setGuideStatus(GuideState status)
             moduleState()->resetGuideFailureCount();
             // if guiding recovered while we are waiting, abort the restart
             moduleState()->cancelGuidingTimer();
+            // Guiding succeeded — reset the stage timer for this target
+            moduleState()->resetGuidingStageTimer();
 
             moduleState()->updateJobStage(SCHEDSTAGE_GUIDING_COMPLETE);
             getNextAction();
@@ -3513,6 +4095,16 @@ void SchedulerProcess::setGuideStatus(GuideState status)
 
 void SchedulerProcess::setCaptureStatus(CaptureState status, const QString &trainname)
 {
+    // Capture may report IMAGE_RECEIVED, IDLE and COMPLETE in a burst, and the later ones can be
+    // dispatched by the processEvents() call in updateCompletedJobsCount() while it counts the frames
+    // for IMAGE_RECEIVED. Handling COMPLETE then would restart a repeating job with the last frame
+    // not yet counted, capturing one extra frame. Replay these updates once counting is done.
+    if (m_updatingJobCount)
+    {
+        m_pendingCaptureStatus.append({status, trainname});
+        return;
+    }
+
     if (activeJob() == nullptr || !m_activeJobs.contains(trainname))
         return;
 
@@ -3569,6 +4161,8 @@ void SchedulerProcess::setCaptureStatus(CaptureState status, const QString &trai
                             appendLogText(i18n("[%2] Job '%1' is capturing, is restarting its guiding procedure (attempt #%3 of %4).",
                                                activeJob()->getName(), trainname,
                                                moduleState()->captureFailureCount(), moduleState()->maxFailureAttempts()));
+                            // Resume the interrupted sequence once guiding runs again
+                            moduleState()->setCaptureRestartPending(true);
                             startGuiding(true);
                             return;
                         }
@@ -3652,6 +4246,8 @@ void SchedulerProcess::setCaptureStatus(CaptureState status, const QString &trai
             // reset the failure counter only if the image comes from the lead job
             if (job->isLead())
                 moduleState()->resetCaptureFailureCount();
+
+            Q_EMIT jobsUpdated(moduleState()->getJSONJobs());
         }
     }
 }
@@ -3737,6 +4333,7 @@ void SchedulerProcess::setMountStatus(ISD::Mount::Status status)
             if (status == ISD::Mount::MOUNT_TRACKING)
             {
                 appendLogText(i18n("Job '%1' slew is complete.", activeJob()->getName()));
+                moduleState()->resetSlewFailureCount();
                 moduleState()->updateJobStage(SCHEDSTAGE_SLEW_COMPLETE);
                 /* getNextAction is deferred to checkJobStage for dome support */
             }
@@ -3748,6 +4345,17 @@ void SchedulerProcess::setMountStatus(ISD::Mount::Status status)
             }
             else if (status == ISD::Mount::MOUNT_IDLE)
             {
+                if (switchTrackingOnAtTarget())
+                    break;
+                // A mount that keeps refusing the goto (e.g. stuck at a limit) would be restarted forever
+                if (!moduleState()->increaseSlewFailureCount())
+                {
+                    appendLogText(i18n("Warning: job '%1' is still not slewing after several restarts, marking terminated due to errors.",
+                                       activeJob()->getName()));
+                    activeJob()->setState(SCHEDJOB_ERROR);
+                    findNextJob();
+                    break;
+                }
                 appendLogText(i18n("Warning: job '%1' found not slewing, restarting.", activeJob()->getName()));
                 moduleState()->updateJobStage(SCHEDSTAGE_IDLE);
                 getNextAction();
@@ -3867,6 +4475,10 @@ void SchedulerProcess::setWeatherStatus(ISD::Weather::Status status, bool fromSt
         appendLogText(i18n("Safety has improved. Resuming operations."));
         moduleState()->setWeatherGracePeriodActive(false);
         moduleState()->setWeatherShutdownMonitoring(false);
+        // Wake up on the next iteration. setupNextIteration() restarts a running iteration
+        // timer, so this happens in 10 ms rather than when the current (possibly hours
+        // long) sleep ends. Waking up only through the timer also ensures wakeUpScheduler()
+        // runs once per recovery.
         moduleState()->setupNextIteration(RUN_WAKEUP, 10);
     }
     // Check if the weather enforcement is on and weather is critical
@@ -3880,7 +4492,7 @@ void SchedulerProcess::setWeatherStatus(ISD::Weather::Status status, bool fromSt
     }
 
     // forward weather state
-    emit newWeatherStatus(status);
+    Q_EMIT newWeatherStatus(status);
 }
 
 void SchedulerProcess::startShutdownDueToWeather()
@@ -3889,11 +4501,14 @@ void SchedulerProcess::startShutdownDueToWeather()
             moduleState()->schedulerState() != Ekos::SCHEDULER_IDLE &&
             moduleState()->schedulerState() != Ekos::SCHEDULER_SHUTDOWN))
     {
-        // Abort current job but keep it in the queue
+        // Abort current job but keep it in the queue. Release it as the active job, so
+        // that it is evaluated again against its constraints before it can restart.
         if (activeJob())
         {
             stopCurrentJobAction();
-            emit updateJobTable();
+            activeJob()->setState(SCHEDJOB_IDLE);
+            moduleState()->setActiveJob(nullptr);
+            Q_EMIT updateJobTable();
         }
 
         // Park mount, dome, etc. but don't exit completely
@@ -3902,8 +4517,11 @@ void SchedulerProcess::startShutdownDueToWeather()
         moduleState()->setWeatherGracePeriodActive(true);
         moduleState()->enablePreemptiveShutdown(wakeupTime);
 
-        appendLogText(i18n("Observatory scheduled for soft shutdown until safety improves or until %1.",
-                           wakeupTime.toString()));
+        if (Options::schedulerWeatherGracePeriod() == 0)
+            appendLogText(i18n("Observatory scheduled for soft shutdown. Monitoring weather indefinitely until safety improves."));
+        else
+            appendLogText(i18n("Observatory scheduled for soft shutdown until safety improves or until %1.",
+                               wakeupTime.toString()));
 
         // Schedule wakeup after grace period expires
         int const gracePeriodSeconds = Options::schedulerWeatherGracePeriod() * 60;
@@ -3911,7 +4529,7 @@ void SchedulerProcess::startShutdownDueToWeather()
                                           std::lround(((gracePeriodSeconds + 1) * 1000) / KStarsData::Instance()->clock()->scale()));
 
         // Initiate shutdown procedure
-        emit schedulerSleeping(true, true);
+        Q_EMIT schedulerSleeping(true, true);
         moduleState()->setShutdownState(SHUTDOWN_IDLE);
         checkShutdownState();
     }
@@ -3946,8 +4564,6 @@ void SchedulerProcess::checkShutdownProcedure()
 
 }
 
-
-
 SkyPoint SchedulerProcess::mountCoords()
 {
     QVariant var = mountInterface()->property("equatorialCoords");
@@ -3968,6 +4584,45 @@ SkyPoint SchedulerProcess::mountCoords()
     }
 
     return SkyPoint(coords[0], coords[1]);
+}
+
+bool SchedulerProcess::switchTrackingOnAtTarget()
+{
+    // Some mounts (e.g. OnStep once tracking has been switched off) end a goto at the target without tracking.
+    // The slewing stage waits for tracking and restarts the slew when the mount is idle, so such a slew was
+    // restarted forever. If the mount stopped at the target, switch tracking on once and wait for it instead.
+    // Tracking is not switched on before the slew: a mount tracking at its home position (pier side unknown)
+    // makes the meridian flip check plan a flip there.
+    constexpr int trackingWaitSecs = 10;
+    constexpr double targetToleranceDeg = 1.0;
+
+    if (activeJob() == nullptr)
+        return false;
+
+    if (m_slewTrackingRequested)
+    {
+        if (m_slewTrackingRequestTime.secsTo(SchedulerModuleState::getLocalTime()) < trackingWaitSecs)
+            return true;
+        appendLogText(i18n("Warning: job '%1': the mount didn't start tracking.", activeJob()->getName()));
+        m_slewTrackingRequested = false;
+        return false;
+    }
+
+    const SkyPoint position = mountCoords();
+    if (position.ra().Degrees() == 0 && position.dec().Degrees() == 0)
+        return false;
+    if (position.angularDistanceTo(&m_slewTarget).Degrees() > targetToleranceDeg)
+        return false;
+
+    QDBusReply<bool> const trackingReply = mountInterface()->call(QDBus::AutoDetect, "setTracking", true);
+    if (!trackingReply.isValid() || !trackingReply.value())
+        return false;
+
+    m_slewTrackingRequested = true;
+    m_slewTrackingRequestTime = SchedulerModuleState::getLocalTime();
+    appendLogText(i18n("Job '%1': the mount reached the target without tracking, switching tracking on.",
+                       activeJob()->getName()));
+    return true;
 }
 
 bool SchedulerProcess::isMountParked()
@@ -4167,7 +4822,7 @@ void SchedulerProcess::checkInterfaceReady(QDBusInterface * iface)
             moduleState()->setCaptureReady(true);
     }
     // communicate state to UI
-    emit interfaceReady(iface);
+    Q_EMIT interfaceReady(iface);
 }
 
 void SchedulerProcess::registerNewModule(const QString &name)
@@ -4280,44 +4935,12 @@ void SchedulerProcess::registerNewDevice(const QString &name, int interface)
 
 bool SchedulerProcess::createJobSequence(XMLEle * root, const QString &prefix, const QString &outputDir)
 {
-    XMLEle *ep    = nullptr;
-    XMLEle *subEP = nullptr;
-
-    for (ep = nextXMLEle(root, 1); ep != nullptr; ep = nextXMLEle(root, 0))
+    if (SchedulerUtils::writeJobSequence(root, prefix, outputDir).isEmpty())
     {
-        if (!strcmp(tagXMLEle(ep), "Job"))
-        {
-            for (subEP = nextXMLEle(ep, 1); subEP != nullptr; subEP = nextXMLEle(ep, 0))
-            {
-                if (!strcmp(tagXMLEle(subEP), "TargetName"))
-                {
-                    // Set the target name in sequence file, though scheduler will overwrite this later
-                    editXMLEle(subEP, prefix.toLatin1().constData());
-                }
-                else if (!strcmp(tagXMLEle(subEP), "FITSDirectory"))
-                {
-                    editXMLEle(subEP, outputDir.toLatin1().constData());
-                }
-            }
-        }
-    }
-
-    QDir().mkpath(outputDir);
-
-    QString filename = QString("%1/%2.esq").arg(outputDir, prefix);
-    FILE *outputFile = fopen(filename.toLatin1().constData(), "w");
-
-    if (outputFile == nullptr)
-    {
-        QString message = i18n("Unable to write to file %1", filename);
+        QString message = i18n("Unable to write to file %1", QString("%1/%2.esq").arg(outputDir, prefix));
         KSNotification::sorry(message, i18n("Could Not Open File"));
         return false;
     }
-
-    fprintf(outputFile, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-    prXMLEle(outputFile, root, 0);
-
-    fclose(outputFile);
 
     return true;
 }
@@ -4373,8 +4996,37 @@ bool SchedulerProcess::canCountCaptures(const SchedulerJob &job)
 
 void SchedulerProcess::updateCompletedJobsCount(bool forced)
 {
+    // Reentrancy guard: QCoreApplication::processEvents() called further below can dispatch
+    // timer events that re-enter evaluateJobs() → updateCompletedJobsCount() while the outer
+    // call is still iterating over moduleState()->jobs(). A re-entrant call would walk a live
+    // container that may be mutated, which is undefined behaviour. We make the nested call a
+    // no-op instead; it will be re-run naturally on the next scheduler iteration.
+    if (m_updatingJobCount)
+        return;
+    m_updatingJobCount = true;
+    const auto countGuard = qScopeGuard([this]
+    {
+        m_updatingJobCount = false;
+        if (!m_pendingCaptureStatus.isEmpty())
+        {
+            QTimer::singleShot(0, this, [this]()
+            {
+                const auto pending = m_pendingCaptureStatus;
+                m_pendingCaptureStatus.clear();
+                for (const auto &update : pending)
+                    setCaptureStatus(update.first, update.second);
+            });
+        }
+    });
+
     /* Use a temporary map in order to limit the number of file searches */
     CapturedFramesMap newFramesCount;
+
+    // Per-call directory listing cache: one readdir per capture directory instead of one
+    // per sequence job. Loading an ESL with many jobs sharing a capture folder used to
+    // re-scan that folder N*M times, which on slow storage could freeze the UI and on a
+    // constrained host trigger swap thrash severe enough to stall the whole OS.
+    QHash<QString, QStringList> dirCache;
 
     /* FIXME: Capture storage cache is refreshed too often, feature requires rework. */
 
@@ -4444,7 +5096,7 @@ void SchedulerProcess::updateCompletedJobsCount(bool forced)
                 count = earlierRunIterator.value();
             else
                 // else recount captures already stored
-                count =  PlaceholderPath::getCompletedFiles(signature);
+                count =  PlaceholderPath::getCompletedFiles(signature, dirCache);
 
             newFramesCount[signature] = count;
             newJobFramesCount[signature] = count;
@@ -4453,6 +5105,11 @@ void SchedulerProcess::updateCompletedJobsCount(bool forced)
 
         // determine whether we need to continue capturing, depending on captured frames
         SchedulerUtils::updateLightFramesRequired(oneJob, seqjobs, newFramesCount);
+
+        // Keep paint/timer events flowing so a long scan on slow storage does not look
+        // like a frozen UI. ExcludeUserInputEvents guards against re-entrant user actions
+        // mutating the job list mid-iteration.
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
     }
 
     moduleState()->setCapturedFramesCount(newFramesCount);
@@ -4513,9 +5170,49 @@ void SchedulerProcess::printStates(const QString &label)
                                    .arg(startupStateString(moduleState()->startupState()))
                                    .arg(shutdownStateString(moduleState()->shutdownState()))
                                    .arg(parkWaitStateString(moduleState()->parkWaitState())).toLatin1().data();
-    foreach (auto j, moduleState()->jobs())
+    for (auto j : moduleState()->jobs())
         qCDebug(KSTARS_EKOS_SCHEDULER) << QString("job %1 %2\n").arg(j->getName()).arg(SchedulerJob::jobStatusString(
                                            j->getState())).toLatin1().data();
 }
+
+void SchedulerProcess::showStartupQueueFailurePopup()
+{
+    // Only show once per failure cycle
+    if (m_startupQueueFailurePopupShown)
+        return;
+
+    m_startupQueueFailurePopupShown = true;
+
+    QString errorMessage = m_lastStartupQueueError.isEmpty()
+                           ? i18n("Unknown error occurred during startup queue execution.")
+                           : m_lastStartupQueueError;
+
+    KSMessageBox::Instance()->sorry(i18n("Startup Queue Failed"),
+                                    i18n("The scheduler startup queue has failed:\n\n%1\n\n"
+         "The scheduler has been stopped. Please check the log for details "
+         "and correct the issue before restarting.", errorMessage), 30);
+}
+
+void SchedulerProcess::resetLatchedStartupErrorIfQueuesDisabled()
+{
+    // If startup queues are disabled in options, clear the latched error
+    // This allows users to retry after disabling a problematic queue
+    if (!Options::schedulerStartupEnabled())
+    {
+        m_lastStartupQueueError.clear();
+        m_startupQueueFailurePopupShown = false;
+    }
+}
+
+// Get the optical train name from the capture interface
+QString SchedulerProcess::getOpticalTranName()
+{
+    QDBusInterface *capture = captureInterface();
+    if (!capture)
+        return QString();
+
+    return capture->property("opticalTrain").toString();
+}
+
 
 } // Ekos namespace

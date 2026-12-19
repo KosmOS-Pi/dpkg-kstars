@@ -9,15 +9,17 @@
 
 #include "fitscommon.h"
 #include "fitsstackmonitor.h"
+#include "fitsstackwebcast.h"
 #include "auxiliary/imagemask.h"
 
 #include <config-kstars.h>
 #include "stretch.h"
 
-#ifdef HAVE_DATAVISUALIZATION
+#ifdef HAVE_QTGRAPHS
 #include "starprofileviewer.h"
 #endif
 
+#include <QColor>
 #include <QFutureWatcher>
 #include <QPixmap>
 #include <QScrollArea>
@@ -75,7 +77,7 @@ class FITSView : public QScrollArea
          * @param inDir List of directories of FITS files
          * @param params are the stacking parameters
          */
-        void loadStack(const QStringList &inDir, const LiveStackData &params);
+        void loadStack(const QStringList &inDir, const StackData &params);
 
         /**
          * @brief User request to cancel stacking operation
@@ -86,7 +88,7 @@ class FITSView : public QScrollArea
          * @brief Redo post processing on an existing stack, e.g. noise, sharpen
          * @param Post Processing Parameters
          */
-        void redoPostProcessStack(const LiveStackPPData &ppParams);
+        void redoPostProcessStack(const StackPPData &ppParams);
 
         /**
          * @brief Return a pointer to Stack Monitor
@@ -146,6 +148,10 @@ class FITSView : public QScrollArea
         {
             return trackingBox;
         }
+        const QColor &trackingBoxColor() const
+        {
+            return m_TrackingBoxColor;
+        }
 
         // last error
         const QString &lastError() const
@@ -164,7 +170,7 @@ class FITSView : public QScrollArea
         void drawMarker(QPainter *, double scale);
         void drawCrosshair(QPainter *, double scale);
 
-#if !defined(KSTARS_LITE) && defined(HAVE_WCSLIB)
+#if !defined(KSTARS_LITE)
         void drawEQGrid(QPainter *, double scale);
         void drawHiPSOverlay(QPainter *painter, double scale);
 #endif
@@ -174,15 +180,15 @@ class FITSView : public QScrollArea
         void drawPixelGrid(QPainter *painter, double scale);
         void drawMagnifyingGlass(QPainter *painter, double scale);
 
-        bool isImageStretched();
-        bool isCrosshairShown();
-        bool isClippingShown();
-        bool areObjectsShown();
-        bool isEQGridShown();
-        bool isSelectionRectShown();
-        bool isPixelGridShown();
-        bool isHiPSOverlayShown();
-        bool imageHasWCS();
+        Q_SCRIPTABLE bool isImageStretched();
+        Q_SCRIPTABLE bool isCrosshairShown();
+        Q_SCRIPTABLE bool isClippingShown();
+        Q_SCRIPTABLE bool areObjectsShown();
+        Q_SCRIPTABLE bool isEQGridShown();
+        Q_SCRIPTABLE bool isSelectionRectShown();
+        Q_SCRIPTABLE bool isPixelGridShown();
+        Q_SCRIPTABLE bool isHiPSOverlayShown();
+        Q_SCRIPTABLE bool imageHasWCS();
 
         // Setup the graphics.
         void updateFrame(bool now = false);
@@ -290,7 +296,7 @@ class FITSView : public QScrollArea
 
         // Sets whether to stretch the image or not.
         // Will also re-display the image if onOff != stretchImage.
-        void setStretch(bool onOff);
+        Q_SCRIPTABLE void setStretch(bool onOff);
 
         // Automatically generates stretch parameters and use them to re-display the image.
         void setAutoStretchParams();
@@ -328,36 +334,42 @@ class FITSView : public QScrollArea
 
         void emitZoom();
 
-    public slots:
+        // Live Stack Webcast
+        void setLiveStackWebcast(LiveStackWebcast* LSWebcast)
+        {
+            m_LiveStackWebcast = LSWebcast;
+        }
+
+    public Q_SLOTS:
         void wheelEvent(QWheelEvent *event) override;
         void resizeEvent(QResizeEvent *event) override;
-        void ZoomIn();
-        void ZoomOut();
-        void ZoomDefault();
-        void ZoomToFit();
+        Q_SCRIPTABLE void ZoomIn();
+        Q_SCRIPTABLE void ZoomOut();
+        Q_SCRIPTABLE void ZoomDefault();
+        Q_SCRIPTABLE void ZoomToFit();
         void updateMagnifyingGlass(int x, int y);
 
         // Grids
-        void toggleEQGrid();
-        void toggleObjects();
-        void togglePixelGrid();
-        void toggleCrosshair();
+        Q_SCRIPTABLE void toggleEQGrid();
+        Q_SCRIPTABLE void toggleObjects();
+        Q_SCRIPTABLE void togglePixelGrid();
+        Q_SCRIPTABLE void toggleCrosshair();
 
         // HiPS
-        void toggleHiPSOverlay();
+        Q_SCRIPTABLE void toggleHiPSOverlay();
 
         //Selection Rectngle
-        void toggleSelectionMode();
+        Q_SCRIPTABLE void toggleSelectionMode();
 
         // Stars
-        void toggleStars();
-        void toggleStarProfile();
-        void viewStarProfile();
+        Q_SCRIPTABLE void toggleStars();
+        Q_SCRIPTABLE void toggleStarProfile();
+        Q_SCRIPTABLE void viewStarProfile();
 
-        void centerTelescope();
+        Q_SCRIPTABLE void centerTelescope();
 
-        void toggleStretch();
-        void toggleClipping();
+        Q_SCRIPTABLE void toggleStretch();
+        Q_SCRIPTABLE void toggleClipping();
 
         virtual void processPointSelection(int x, int y);
         virtual void processMarkerSelection(int x, int y);
@@ -374,7 +386,7 @@ class FITSView : public QScrollArea
              */
         void syncWCSState();
 
-    protected slots:
+    protected Q_SLOTS:
         bool event(QEvent *event) override;
         bool gestureEvent(QGestureEvent *event);
         void pinchTriggered(QPinchGesture *gesture);
@@ -391,6 +403,12 @@ class FITSView : public QScrollArea
         void loadInFrame();
 
         double getScale();
+
+        // Colour of the tracking box. Green by default, the Guide view changes it.
+        void setTrackingBoxColor(const QColor &color)
+        {
+            m_TrackingBoxColor = color;
+        }
 
         /// selectionRectangleRaw is used to do the calculations, this rectangle remains the same when user changes the zoom
         QRect selectionRectangleRaw;
@@ -424,6 +442,7 @@ class FITSView : public QScrollArea
         void updateFrameSmallImage();
         bool drawHFR(QPainter * painter, const QString &hfr, int x, int y);
         void stackReady(const bool cancelled = false);
+        void stackFailed(const QString &reason);
 
         QPointer<QLabel> noImageLabel;
         QPixmap noImage;
@@ -495,6 +514,7 @@ class FITSView : public QScrollArea
         // Tracking box
         bool trackingBoxEnabled { false };
         QRect trackingBox;
+        QColor m_TrackingBoxColor { Qt::green };
         QPixmap trackingBoxPixmap;
         QPixmap m_HiPSOverlayPixmap;
 
@@ -523,14 +543,18 @@ class FITSView : public QScrollArea
         QMutex updateMutex;
 
         //Star Profile Viewer
-#ifdef HAVE_DATAVISUALIZATION
+#ifdef HAVE_QTGRAPHS
         QPointer<StarProfileViewer> starProfileWidget;
 #endif
 
         // Stretching preset.
         int m_AutoStretchPreset = 1;
 
-    signals:
+        // Live Stacking
+        QString m_StackDir;
+        LiveStackWebcast * m_LiveStackWebcast { nullptr };
+
+    Q_SIGNALS:
         void newStatus(const QString &msg, FITSBar id);
         void newStretch(const StretchParams &params);
         void debayerToggled(bool);
@@ -553,13 +577,19 @@ class FITSView : public QScrollArea
         void catHighlightChanged(const int highlight);
         void headerChanged();
         void plateSolveSub(const double ra, const double dec, const double pixScale, const int index,
-                           const int healpix, const LiveStackFrameWeighting &weighting);
+                           const int healpix, const StackFrameWeighting &weighting);
         void stackInProgress();
         void alignMasterChosen(const QString &alignMaster);
         void stackUpdateStats(const bool ok, const int sub, const int total, const double meanSNR, const double minSNR,
                               const double maxSNR);
         void updateStackSNR(const double SNR);
         void resetStack(const bool cancelled);
+        /**
+         * @brief stackFrameSaved emitted when a stacked image is successfully saved to outputDirectory (EkosLive).
+         * @param frameNumber sequential frame index (0-based)
+         * @param filePath absolute path to the saved FITS file
+         */
+        void stackFrameSaved(int frameNumber, const QString &filePath);
 
         friend class FITSLabel;
 };

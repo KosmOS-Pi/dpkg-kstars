@@ -47,6 +47,13 @@ CalibrationProcess::CalibrationProcess(double startX, double startY, bool raOnly
     start_y1 = startY;
 }
 
+void CalibrationProcess::fail(Ekos::GuideFailReason reason, double drift)
+{
+    failReason = reason;
+    failPulse = last_pulse;
+    failDrift = drift;
+}
+
 void CalibrationProcess::useCalibration(Calibration *calibrationPtr)
 {
     calibration = calibrationPtr;
@@ -185,7 +192,7 @@ void CalibrationProcess::startState()
     qCDebug(KSTARS_EKOS_GUIDE) << "Start X1 " << start_x1 << " Start Y1 " << start_y1;
 
     last_x = start_x1;
-    last_y = start_x2;
+    last_y = start_y1;
 
     addPulse(RA_INC_DIR, last_pulse);
 
@@ -215,7 +222,7 @@ void CalibrationProcess::raOutState(double cur_x, double cur_y)
     const double yDrift = cur_y - start_y1;
     if (((ra_iterations >= maximumSteps) ||
             (std::hypot(xDrift, yDrift) > Options::calibrationMaxMove()))
-            && (fabs(xDrift) > 1.5 || fabs(yDrift) > 1.5))
+            && (std::abs(xDrift) > 1.5 || std::abs(yDrift) > 1.5))
     {
         ra_total_pulse += last_pulse;
         calibrationStage = CAL_RA_DEC;
@@ -246,7 +253,8 @@ void CalibrationProcess::raOutState(double cur_x, double cur_y)
     }
     else if (ra_iterations > turn_back_time)
     {
-        addLogStatus(i18n("Calibration rejected. Star drift is too short. Check for mount, cable, or backlash problems."));
+        fail(Ekos::GuideFailReason::CalibrationRaDriftTooShort, std::hypot(xDrift, yDrift));
+        addLogStatus(i18n("Calibration rejected. RA drift is too short. Check for mount, cable, or backlash problems."));
         calibrationStage = CAL_ERROR;
         addStatus(Ekos::GUIDE_CALIBRATION_ERROR);
         addCalibrationUpdate(GuideInterface::CALIBRATION_MESSAGE_ONLY, i18n("Calibration Failed: Drift too short."));
@@ -256,7 +264,7 @@ void CalibrationProcess::raOutState(double cur_x, double cur_y)
     else
     {
         // Aggressive pulse in case we're going slow
-        if (fabs(cur_x - last_x) < 0.5 && fabs(cur_y - last_y) < 0.5)
+        if (std::abs(cur_x - last_x) < 0.5 && std::abs(cur_y - last_y) < 0.5)
         {
             // 200%
             last_pulse = Options::calibrationPulseDuration() * 2;
@@ -305,7 +313,7 @@ void CalibrationProcess::raInState(double cur_x, double cur_y)
     }
     // If we'not moving much, try increasing pulse to 200% to clear any backlash
     // Also increase pulse width if we are going FARTHER and not back to our original position
-    else if ( (fabs(cur_x - last_x) < 0.5 && fabs(cur_y - last_y) < 0.5)
+    else if ( (std::abs(cur_x - last_x) < 0.5 && std::abs(cur_y - last_y) < 0.5)
               || driftRA > ra_distance)
     {
         backlash++;
@@ -334,6 +342,7 @@ void CalibrationProcess::raInState(double cur_x, double cur_y)
             return;
         }
 
+        fail(Ekos::GuideFailReason::CalibrationRaNoReturn, driftRA);
         calibrationStage = CAL_ERROR;
         addStatus(Ekos::GUIDE_CALIBRATION_ERROR);
         addCalibrationUpdate(GuideInterface::CALIBRATION_MESSAGE_ONLY, i18n("Calibration Failed: couldn't reach start."));
@@ -385,6 +394,8 @@ void CalibrationProcess::raInState(double cur_x, double cur_y)
     }
     else
     {
+        // The RA drift or rate was unusable
+        fail(Ekos::GuideFailReason::CalibrationRaDriftTooShort, -1);
         addLogStatus(i18n("Calibration rejected. Star drift is too short. Check for mount, cable, or backlash problems."));
         calibrationStage = CAL_ERROR;
         addStatus(Ekos::GUIDE_CALIBRATION_ERROR);
@@ -406,7 +417,7 @@ void CalibrationProcess::decBacklashState(double cur_x, double cur_y)
     // DEC direction.
     constexpr int MIN_DEC_BACKLASH_MOVE_PIXELS = 3;
     if ((++backlash_iterations >= 5) ||
-            (fabs(driftDEC) > MIN_DEC_BACKLASH_MOVE_PIXELS))
+            (std::abs(driftDEC) > MIN_DEC_BACKLASH_MOVE_PIXELS))
     {
         addCalibrationUpdate(GuideInterface::BACKLASH, i18n("Calibrating DEC Backlash"),
                              cur_x - start_x1, cur_y - start_y1);
@@ -439,7 +450,7 @@ void CalibrationProcess::decOutState(double cur_x, double cur_y)
 
     qCDebug(KSTARS_EKOS_GUIDE) << "Iteration #" << dec_iterations << ": STAR " << cur_x << "," << cur_y;
     qCDebug(KSTARS_EKOS_GUIDE) << "Iteration " << dec_iterations << " Direction: DEC_INC_DIR" <<
-                               " Duration: " << last_pulse << " ms.";
+                                  " Duration: " << last_pulse << " ms.";
 
     // Don't yet know how to tell NORTH vs SOUTH
     if (guideLog)
@@ -449,7 +460,7 @@ void CalibrationProcess::decOutState(double cur_x, double cur_y)
     const double yDrift = cur_y - start_y2;
     if (((dec_iterations >= maximumSteps) ||
             (std::hypot(xDrift, yDrift) > Options::calibrationMaxMove()))
-            && (fabs(xDrift) > 1.5 || fabs(yDrift) > 1.5))
+            && (std::abs(xDrift) > 1.5 || std::abs(yDrift) > 1.5))
     {
         calibrationStage = CAL_DEC_DEC;
 
@@ -479,14 +490,16 @@ void CalibrationProcess::decOutState(double cur_x, double cur_y)
     }
     else if (dec_iterations > turn_back_time)
     {
+        // DEC never moved far enough out. This used to say the start point was not reached, which is the DEC in failure.
+        fail(Ekos::GuideFailReason::CalibrationDecDriftTooShort, std::hypot(xDrift, yDrift));
         calibrationStage = CAL_ERROR;
 
         addStatus(Ekos::GUIDE_CALIBRATION_ERROR);
-        addCalibrationUpdate(GuideInterface::CALIBRATION_MESSAGE_ONLY, i18n("Calibration Failed: couldn't reach start point."));
-        addLogStatus(i18np("Guide DEC: Scope cannot reach the start point after %1 iteration.\nPossible mount "
-                           "or backlash problems...",
-                           "GUIDE DEC: Scope cannot reach the start point after %1 iterations.\nPossible mount "
-                           "or backlash problems...",
+        addCalibrationUpdate(GuideInterface::CALIBRATION_MESSAGE_ONLY, i18n("Calibration Failed: DEC drift too short."));
+        addLogStatus(i18np("Calibration rejected. DEC drift is too short after %1 iteration. Check for mount, cable, or "
+                           "backlash problems.",
+                           "Calibration rejected. DEC drift is too short after %1 iterations. Check for mount, cable, or "
+                           "backlash problems.",
                            dec_iterations));
 
         if (guideLog)
@@ -494,7 +507,7 @@ void CalibrationProcess::decOutState(double cur_x, double cur_y)
     }
     else
     {
-        if (fabs(cur_x - last_x) < 0.5 && fabs(cur_y - last_y) < 0.5)
+        if (std::abs(cur_x - last_x) < 0.5 && std::abs(cur_y - last_y) < 0.5)
         {
             // Increase pulse by 200%
             last_pulse = Options::calibrationPulseDuration() * 2;
@@ -521,7 +534,7 @@ void CalibrationProcess::decInState(double cur_x, double cur_y)
     // Star position resulting from LAST guiding pulse to mount
     qCDebug(KSTARS_EKOS_GUIDE) << "Iteration #" << dec_iterations << ": STAR " << cur_x << "," << cur_y;
     qCDebug(KSTARS_EKOS_GUIDE) << "Iteration " << dec_iterations << " Direction: DEC_DEC_DIR" <<
-                               " Duration: " << last_pulse << " ms.";
+                                  " Duration: " << last_pulse << " ms.";
 
     // Note: the way this temp calibration was set up above, with the DEC drifts, the ra axis is really dec.
     // This will help the dec find its way home. Could convert to a full RA/DEC calibration.
@@ -547,7 +560,7 @@ void CalibrationProcess::decInState(double cur_x, double cur_y)
         axisCalibrationComplete = true;
     }
     // Increase pulse if we're not moving much or if we are moving _away_ from target.
-    else if ( (fabs(cur_x - last_x) < 0.5 && fabs(cur_y - last_y) < 0.5)
+    else if ( (std::abs(cur_x - last_x) < 0.5 && std::abs(cur_y - last_y) < 0.5)
               || driftRA > de_distance)
     {
         // Increase pulse by 200%
@@ -567,6 +580,7 @@ void CalibrationProcess::decInState(double cur_x, double cur_y)
             return;
         }
 
+        fail(Ekos::GuideFailReason::CalibrationDecNoReturn, driftRA);
         calibrationStage = CAL_ERROR;
 
         addStatus(Ekos::GUIDE_CALIBRATION_ERROR);
@@ -605,6 +619,8 @@ void CalibrationProcess::decInState(double cur_x, double cur_y)
     }
     else
     {
+        // The drift or the rate of an axis was unusable, which one is not known here
+        fail(Ekos::GuideFailReason::CalibrationDriftTooShort, -1);
         addLogStatus(i18n("Calibration rejected. Star drift is too short. Check for mount, cable, or backlash problems."));
         addCalibrationUpdate(GuideInterface::CALIBRATION_MESSAGE_ONLY, i18n("Calibration Failed: drift too short."));
         addStatus(Ekos::GUIDE_CALIBRATION_ERROR);

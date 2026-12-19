@@ -20,6 +20,9 @@
 
 class QPainter;
 class QPaintDevice;
+class QDragEnterEvent;
+class QDragMoveEvent;
+class QDropEvent;
 
 class dms;
 class InfoBoxes;
@@ -368,11 +371,12 @@ class SkyMap : public QGraphicsView
         void setExtraFovRotation(double angle);
 
         /** @short Gets the extra rotation applied to FOV symbols. */
-        double extraFovRotation() const {
+        double extraFovRotation() const
+        {
             return m_fovExtraRotation;
         }
 
-    public slots:
+    public Q_SLOTS:
         /** Recalculates the positions of objects in the sky, and then repaints the sky map.
              * If the positions don't need to be recalculated, use update() instead of forceUpdate().
              * This saves a lot of CPU time.
@@ -562,7 +566,7 @@ class SkyMap : public QGraphicsView
 
         void slotCaptureFov();
 
-    signals:
+    Q_SIGNALS:
         /** Emitted by setDestination(), and connected to slewFocus().  Whenever the Destination
              * point is changed, slewFocus() will iteratively step the Focus toward Destination
              * until it is reached.
@@ -651,7 +655,17 @@ class SkyMap : public QGraphicsView
              */
         void resizeEvent(QResizeEvent *) override;
 
-    private slots:
+        /** Accept the drag if it carries at least one file KStars knows how to open
+             * (FITS/XISF/RAW/image) in the FITS Viewer. */
+        void dragEnterEvent(QDragEnterEvent *event) override;
+
+        /** Keep accepting the drag as it moves over the map. */
+        void dragMoveEvent(QDragMoveEvent *event) override;
+
+        /** Open any dropped FITS/XISF/RAW/image files in the FITS Viewer. */
+        void dropEvent(QDropEvent *event) override;
+
+    private Q_SLOTS:
         /** @short display tooltip for object under cursor. It's called by m_HoverTimer.
              *  if mouse didn't moved for last HOVER_INTERVAL milliseconds.
              */

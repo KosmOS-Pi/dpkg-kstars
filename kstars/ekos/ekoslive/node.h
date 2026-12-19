@@ -33,6 +33,11 @@ class Node : public QObject
         {
             m_ClientState = value;
         }
+        // True while the server reports a client (web page or App) on this connection.
+        bool clientState() const
+        {
+            return m_ClientState;
+        }
         void sendResponse(const QString &command, const QJsonObject &payload);
         void sendResponse(const QString &command, const QJsonArray &payload);
         void sendResponse(const QString &command, const QString &payload);
@@ -52,17 +57,17 @@ class Node : public QObject
             m_AuthResponse = response;
         }
 
-    signals:
+    Q_SIGNALS:
         void connected();
         void disconnected();
         void onTextReceived(const QString &message);
         void onBinaryReceived(const QByteArray &message);
 
-    public slots:
+    public Q_SLOTS:
         void connectServer();
         void disconnectServer();
 
-    private slots:
+    private Q_SLOTS:
         // Connection
         void onConnected();
         void onDisconnected();

@@ -35,7 +35,7 @@ FindDialogLite::FindDialogLite()
     m_filterModel.append(i18n("Constellations"));
     m_filterModel.append(i18n("Supernovae"));
     m_filterModel.append(i18n("Satellites"));
-    emit filterModelChanged();
+    Q_EMIT filterModelChanged();
 
     fModel      = new SkyObjectListModel(this);
     m_sortModel = new QSortFilterProxyModel(this);
@@ -62,7 +62,7 @@ void FindDialogLite::filterByType(uint typeIndex)
         case 0: // All object types
         {
             QVector<QPair<QString, const SkyObject *>> allObjects;
-            foreach (int type, data->skyComposite()->objectLists().keys())
+            for (auto type : data->skyComposite()->objectLists().keys())
             {
                 allObjects.append(data->skyComposite()->objectLists(SkyObject::TYPE(type)));
             }
@@ -185,7 +185,7 @@ bool FindDialogLite::isInList(QString searchQuery)
 
 void FindDialogLite::resolveInInternet(QString searchQuery)
 {
-    emit notifyMessage(i18n("Not Implemented.", searchQuery));
+    Q_EMIT notifyMessage(i18n("Not Implemented.", searchQuery));
 }
 
 void FindDialogLite::setIsResolveEnabled(bool isResolveEnabled)
@@ -193,6 +193,6 @@ void FindDialogLite::setIsResolveEnabled(bool isResolveEnabled)
     if (m_isResolveEnabled != isResolveEnabled)
     {
         m_isResolveEnabled = isResolveEnabled;
-        emit isResolveEnabledChanged(isResolveEnabled);
+        Q_EMIT isResolveEnabledChanged(isResolveEnabled);
     }
 }

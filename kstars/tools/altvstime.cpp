@@ -5,6 +5,7 @@
 */
 
 #include "altvstime.h"
+#include "qtcompat.h"
 
 #include "avtplotwidget.h"
 #include "dms.h"
@@ -33,6 +34,29 @@
 #include <QToolTip>
 
 #include "kstars_debug.h"
+
+#include <cmath>
+
+/**
+ * @brief Custom QCPAxisTickerTime subclass that wraps time labels to the 0–24h range.
+ *
+ * QCPAxisTickerTime displays elapsed seconds as raw hours without wrapping, so axis
+ * values beyond 86400 s (24 h) appear as "25:00", "30:00", "36:00", etc. instead of
+ * the correct "01:00", "06:00", "12:00". This subclass overrides getTickLabel() to
+ * apply a modulo-86400 wrap before formatting, ensuring labels always stay in [00:00, 23:59].
+ */
+class QCPAxisTickerTimeWrapped : public QCPAxisTickerTime
+{
+    public:
+        QString getTickLabel(double tick, const QLocale &locale, QChar formatChar, int precision) override
+        {
+            // Wrap seconds into the 0–86400 range (0:00–24:00)
+            double wrappedTick = fmod(tick, 86400.0);
+            if (wrappedTick < 0.0)
+                wrappedTick += 86400.0;
+            return QCPAxisTickerTime::getTickLabel(wrappedTick, locale, formatChar, precision);
+        }
+};
 
 AltVsTimeUI::AltVsTimeUI(QWidget *p) : QFrame(p)
 {
@@ -100,7 +124,9 @@ AltVsTime::AltVsTime(QWidget *parent) : QDialog(parent)
     avtUI->View->xAxis2->setRange(61200, 147600);
 
     // configure the bottom axis to show time instead of number:
-    QSharedPointer<QCPAxisTickerTime> xAxisTimeTicker(new QCPAxisTickerTime);
+    // QCPAxisTickerTimeWrapped wraps tick labels to the 0-24h range, preventing
+    // labels like "28:00" or "32:00" from appearing when the axis range extends past midnight.
+    QSharedPointer<QCPAxisTickerTimeWrapped> xAxisTimeTicker(new QCPAxisTickerTimeWrapped);
     xAxisTimeTicker->setTimeFormat("%h:%m");
     xAxisTimeTicker->setTickCount(12);
     xAxisTimeTicker->setTickStepStrategy(QCPAxisTicker::tssReadability);
@@ -108,7 +134,9 @@ AltVsTime::AltVsTime(QWidget *parent) : QDialog(parent)
     avtUI->View->xAxis->setTicker(xAxisTimeTicker);
 
     // configure the top axis to show time instead of number:
-    QSharedPointer<QCPAxisTickerTime> xAxis2TimeTicker(new QCPAxisTickerTime);
+    // QCPAxisTickerTimeWrapped wraps tick labels to the 0-24h range, preventing
+    // labels like "30:00" or "41:00" from appearing on the LST axis.
+    QSharedPointer<QCPAxisTickerTimeWrapped> xAxis2TimeTicker(new QCPAxisTickerTimeWrapped);
     xAxis2TimeTicker->setTimeFormat("%h:%m");
     xAxis2TimeTicker->setTickCount(12);
     xAxis2TimeTicker->setTickStepStrategy(QCPAxisTicker::tssReadability);
@@ -154,12 +182,12 @@ AltVsTime::AltVsTime(QWidget *parent) : QDialog(parent)
 
     QDialogButtonBox *buttonBox = new QDialogButtonBox(QDialogButtonBox::Close);
     topLayout->addWidget(buttonBox);
-    connect(buttonBox, SIGNAL(rejected()), this, SLOT(reject()));
+    connect(buttonBox, &QDialogButtonBox::rejected, this, &AltVsTime::reject);
 
     QPushButton *printB = new QPushButton(QIcon::fromTheme("document-print"), i18n("&Print..."));
     printB->setToolTip(i18n("Print the Altitude vs. time plot"));
     buttonBox->addButton(printB, QDialogButtonBox::ActionRole);
-    connect(printB, SIGNAL(clicked()), this, SLOT(slotPrint()));
+    connect(printB, &QPushButton::clicked, this, &AltVsTime::slotPrint);
 
     geo = KStarsData::Instance()->geo();
 
@@ -178,28 +206,28 @@ AltVsTime::AltVsTime(QWidget *parent) : QDialog(parent)
     //setLSTLimits();
     //setDawnDusk();
 
-    connect(avtUI->View->yAxis, SIGNAL(rangeChanged(QCPRange)), this, SLOT(onYRangeChanged(QCPRange)));
-    connect(avtUI->View->xAxis2, SIGNAL(rangeChanged(QCPRange)), this, SLOT(onXRangeChanged(QCPRange)));
-    connect(avtUI->View, SIGNAL(plottableClick(QCPAbstractPlottable*, int, QMouseEvent*)), this,
-            SLOT(plotMousePress(QCPAbstractPlottable*, int, QMouseEvent*)));
-    connect(avtUI->View, SIGNAL(mouseMove(QMouseEvent*)), this, SLOT(mouseOverLine(QMouseEvent*)));
+    connect(avtUI->View->yAxis, qOverload<const QCPRange &>(&QCPAxis::rangeChanged), this, &AltVsTime::onYRangeChanged);
+    connect(avtUI->View->xAxis2, qOverload<const QCPRange &>(&QCPAxis::rangeChanged), this, &AltVsTime::onXRangeChanged);
+    connect(avtUI->View, &QCustomPlot::plottableClick, this,
+            &AltVsTime::plotMousePress);
+    connect(avtUI->View, &QCustomPlot::mouseMove, this, &AltVsTime::mouseOverLine);
 
-    connect(avtUI->browseButton, SIGNAL(clicked()), this, SLOT(slotBrowseObject()));
-    connect(avtUI->cityButton, SIGNAL(clicked()), this, SLOT(slotChooseCity()));
-    connect(avtUI->updateButton, SIGNAL(clicked()), this, SLOT(slotUpdateDateLoc()));
-    connect(avtUI->clearButton, SIGNAL(clicked()), this, SLOT(slotClear()));
-    connect(avtUI->addButton, SIGNAL(clicked()), this, SLOT(slotAddSource()));
-    connect(avtUI->nameBox, SIGNAL(returnPressed()), this, SLOT(slotAddSource()));
-    connect(avtUI->raBox, SIGNAL(returnPressed()), this, SLOT(slotAddSource()));
-    connect(avtUI->decBox, SIGNAL(returnPressed()), this, SLOT(slotAddSource()));
-    connect(avtUI->clearFieldsButton, SIGNAL(clicked()), this, SLOT(slotClearBoxes()));
-    connect(avtUI->longBox, SIGNAL(returnPressed()), this, SLOT(slotAdvanceFocus()));
-    connect(avtUI->latBox, SIGNAL(returnPressed()), this, SLOT(slotAdvanceFocus()));
-    connect(avtUI->PlotList, SIGNAL(currentRowChanged(int)), this, SLOT(slotHighlight(int)));
-    connect(avtUI->computeButton, SIGNAL(clicked()), this, SLOT(slotComputeAltitudeByTime()));
-    connect(avtUI->riseButton, SIGNAL(clicked()), this, SLOT(slotMarkRiseTime()));
-    connect(avtUI->setButton, SIGNAL(clicked()), this, SLOT(slotMarkSetTime()));
-    connect(avtUI->transitButton, SIGNAL(clicked()), this, SLOT(slotMarkTransitTime()));
+    connect(avtUI->browseButton, &QPushButton::clicked, this, &AltVsTime::slotBrowseObject);
+    connect(avtUI->cityButton, &QPushButton::clicked, this, &AltVsTime::slotChooseCity);
+    connect(avtUI->updateButton, &QPushButton::clicked, this, &AltVsTime::slotUpdateDateLoc);
+    connect(avtUI->clearButton, &QPushButton::clicked, this, &AltVsTime::slotClear);
+    connect(avtUI->addButton, &QPushButton::clicked, this, &AltVsTime::slotAddSource);
+    connect(avtUI->nameBox, &QLineEdit::returnPressed, this, &AltVsTime::slotAddSource);
+    connect(avtUI->raBox, &QLineEdit::returnPressed, this, &AltVsTime::slotAddSource);
+    connect(avtUI->decBox, &QLineEdit::returnPressed, this, &AltVsTime::slotAddSource);
+    connect(avtUI->clearFieldsButton, &QPushButton::clicked, this, &AltVsTime::slotClearBoxes);
+    connect(avtUI->longBox, &QLineEdit::returnPressed, this, &AltVsTime::slotAdvanceFocus);
+    connect(avtUI->latBox, &QLineEdit::returnPressed, this, &AltVsTime::slotAdvanceFocus);
+    connect(avtUI->PlotList, &QListWidget::currentRowChanged, this, &AltVsTime::slotHighlight);
+    connect(avtUI->computeButton, &QPushButton::clicked, this, &AltVsTime::slotComputeAltitudeByTime);
+    connect(avtUI->riseButton, &QPushButton::clicked, this, &AltVsTime::slotMarkRiseTime);
+    connect(avtUI->setButton, &QPushButton::clicked, this, &AltVsTime::slotMarkSetTime);
+    connect(avtUI->transitButton, &QPushButton::clicked, this, &AltVsTime::slotMarkTransitTime);
 
     // Set up the Rise/Set/Transit buttons' icons:
 
@@ -264,7 +292,7 @@ void AltVsTime::slotAddSource()
         //An object with the current name exists.  If the object is not already
         //in the avt list, add it.
         bool found = false;
-        foreach (SkyObject *o, pList)
+        for (auto o : pList)
         {
             //if ( o->name() == obj->name() ) {
             if (getObjectName(o, false) == getObjectName(obj, false))
@@ -306,11 +334,11 @@ void AltVsTime::slotAddSource()
 
             //make sure the coords do not already exist from another object
             bool found = false;
-            foreach (SkyObject *p, pList)
+            for (auto p : pList)
             {
                 //within an arcsecond?
-                if (fabs(newRA.Degrees() - p->ra().Degrees()) < 0.0003 &&
-                        fabs(newDec.Degrees() - p->dec().Degrees()) < 0.0003)
+                if (std::abs(newRA.Degrees() - p->ra().Degrees()) < 0.0003 &&
+                        std::abs(newDec.Degrees() - p->dec().Degrees()) < 0.0003)
                 {
                     found = true;
                     break;
@@ -382,7 +410,7 @@ void AltVsTime::processObject(SkyObject *o, bool forceAdd)
 
     //If this point is not in list already, add it to list
     bool found(false);
-    foreach (SkyObject *p, pList)
+    for (auto p : pList)
     {
         if (o->ra().Degrees() == p->ra().Degrees() && o->dec().Degrees() == p->dec().Degrees())
         {
@@ -430,8 +458,8 @@ void AltVsTime::processObject(SkyObject *o, bool forceAdd)
         // Go into initial state: without Zoom/Pan
         avtUI->View->xAxis->setRange(43200, 129600);
         avtUI->View->xAxis2->setRange(61200, 147600);
-        if (abs(minAlt) > maxAlt)
-            maxAlt = abs(minAlt);
+        if (std::abs(minAlt) > maxAlt)
+            maxAlt = std::abs(minAlt);
         else
             minAlt = -maxAlt;
 
@@ -558,8 +586,8 @@ void AltVsTime::plotMousePress(QCPAbstractPlottable *abstractPlottable, int data
         QCPAbstractPlottable *plottable = abstractPlottable;
         if (plottable)
         {
-            double x = avtUI->View->xAxis->pixelToCoord(event->localPos().x());
-            double y = avtUI->View->yAxis->pixelToCoord(event->localPos().y());
+            double x = avtUI->View->xAxis->pixelToCoord(QtCompat::mousePos(event).x());
+            double y = avtUI->View->yAxis->pixelToCoord(QtCompat::mousePos(event).y());
 
             QCPGraph *graph = qobject_cast<QCPGraph *>(plottable);
 
@@ -576,24 +604,24 @@ void AltVsTime::plotMousePress(QCPAbstractPlottable *abstractPlottable, int data
                 localSiderealTime = localSiderealTime.addSecs(int(xValue));
 
                 QToolTip::hideText();
-                QToolTip::showText(event->globalPos(),
+                QToolTip::showText(QtCompat::mouseGlobalPos(event).toPoint(),
                                    i18n("<table>"
-                                        "<tr>"
-                                        "<th colspan=\"2\">%1</th>"
-                                        "</tr>"
-                                        "<tr>"
-                                        "<td>LST:   </td>"
-                                        "<td>%3</td>"
-                                        "</tr>"
-                                        "<tr>"
-                                        "<td>LT:   </td>"
-                                        "<td>%2</td>"
-                                        "</tr>"
-                                        "<tr>"
-                                        "<td>Altitude:   </td>"
-                                        "<td>%4</td>"
-                                        "</tr>"
-                                        "</table>",
+                     "<tr>"
+                     "<th colspan=\"2\">%1</th>"
+                     "</tr>"
+                     "<tr>"
+                     "<td>LST:   </td>"
+                     "<td>%3</td>"
+                     "</tr>"
+                     "<tr>"
+                     "<td>LT:   </td>"
+                     "<td>%2</td>"
+                     "</tr>"
+                     "<tr>"
+                     "<td>Altitude:   </td>"
+                     "<td>%4</td>"
+                     "</tr>"
+                     "</table>",
                                         graph->name().isEmpty() ? "???" : graph->name(),
                                         localTime.toString(),
                                         localSiderealTime.toString(),
@@ -684,7 +712,8 @@ void AltVsTime::slotComputeAltitudeByTime()
     }
 
     // Get Local Date & Time
-    KStarsDateTime lt = KStarsDateTime(avtUI->DateWidget->date(), avtUI->timeSpin->time(), Qt::LocalTime);
+    KStarsDateTime lt = KStarsDateTime(avtUI->DateWidget->date(), avtUI->timeSpin->time(),
+                                       QTimeZone(QTimeZone::systemTimeZoneId()));
     // Convert to UT
     KStarsDateTime ut = geo->LTtoUT(lt);
     // Get LST from GST
@@ -849,9 +878,9 @@ void AltVsTime::slotMarkTransitTime()
 
 void AltVsTime::mouseOverLine(QMouseEvent *event)
 {
-    double x                            = avtUI->View->xAxis->pixelToCoord(event->localPos().x());
-    double y                            = avtUI->View->yAxis->pixelToCoord(event->localPos().y());
-    QCPAbstractPlottable *abstractGraph = avtUI->View->plottableAt(event->pos(), false);
+    double x                            = avtUI->View->xAxis->pixelToCoord(QtCompat::mousePos(event).x());
+    double y                            = avtUI->View->yAxis->pixelToCoord(QtCompat::mousePos(event).y());
+    QCPAbstractPlottable *abstractGraph = avtUI->View->plottableAt(QtCompat::mousePos(event).toPoint(), false);
     QCPGraph *graph                     = qobject_cast<QCPGraph *>(abstractGraph);
 
     if (x > avtUI->View->xAxis->range().lower && x < avtUI->View->xAxis->range().upper)
@@ -870,24 +899,24 @@ void AltVsTime::mouseOverLine(QMouseEvent *event)
                 localSiderealTime = localSiderealTime.addSecs(int(xValue));
 
                 QToolTip::hideText();
-                QToolTip::showText(event->globalPos(),
+                QToolTip::showText(QtCompat::mouseGlobalPos(event).toPoint(),
                                    i18n("<table>"
-                                        "<tr>"
-                                        "<th colspan=\"2\">%1</th>"
-                                        "</tr>"
-                                        "<tr>"
-                                        "<td>LST:   </td>"
-                                        "<td>%3</td>"
-                                        "</tr>"
-                                        "<tr>"
-                                        "<td>LT:   </td>"
-                                        "<td>%2</td>"
-                                        "</tr>"
-                                        "<tr>"
-                                        "<td>Altitude:   </td>"
-                                        "<td>%4</td>"
-                                        "</tr>"
-                                        "</table>",
+                     "<tr>"
+                     "<th colspan=\"2\">%1</th>"
+                     "</tr>"
+                     "<tr>"
+                     "<td>LST:   </td>"
+                     "<td>%3</td>"
+                     "</tr>"
+                     "<tr>"
+                     "<td>LT:   </td>"
+                     "<td>%2</td>"
+                     "</tr>"
+                     "<tr>"
+                     "<td>Altitude:   </td>"
+                     "<td>%4</td>"
+                     "</tr>"
+                     "</table>",
                                         graph->name().isEmpty() ? "???" : graph->name(),
                                         localTime.toString(), localSiderealTime.toString(),
                                         QString::number(yValue, 'f', 2) + ' ' + QChar(176)),
@@ -958,8 +987,8 @@ void AltVsTime::slotUpdateDateLoc()
             avtUI->View->xAxis2->setRange(61200, 147600);
 
             // Center the altitude axis in 0 value:
-            if (abs(minAlt) > maxAlt)
-                maxAlt = abs(minAlt);
+            if (std::abs(minAlt) > maxAlt)
+                maxAlt = std::abs(minAlt);
             else
                 minAlt = -maxAlt;
             avtUI->View->yAxis->setRange(minAlt - offset, maxAlt + offset);
@@ -1010,8 +1039,8 @@ void AltVsTime::slotUpdateDateLoc()
             avtUI->View->xAxis2->setRange(61200, 147600);
 
             // Center the altitude axis in 0 value:
-            if (abs(minAlt) > maxAlt)
-                maxAlt = abs(minAlt);
+            if (std::abs(minAlt) > maxAlt)
+                maxAlt = std::abs(minAlt);
             else
                 minAlt = -maxAlt;
             avtUI->View->yAxis->setRange(minAlt - offset, maxAlt + offset);

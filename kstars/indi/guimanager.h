@@ -74,9 +74,9 @@ class GUIManager : public QWidget
         QList<ClientManager *> clients;
         QList<INDI_D *> guidevices;
 
-    public slots:
+    public Q_SLOTS:
         void changeAlwaysOnTop(Qt::ApplicationState state);
         void clearLog();
-        void buildDevice(DeviceInfo *di);
+        void buildDevice(const QSharedPointer<DeviceInfo> &di);
         void removeDevice(const QString &name);
 };

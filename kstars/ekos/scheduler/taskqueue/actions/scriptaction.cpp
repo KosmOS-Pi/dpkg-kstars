@@ -11,6 +11,8 @@
 #include <QFileInfo>
 #include <QJsonObject>
 
+#include "auxiliary/ksutils.h"
+
 namespace Ekos
 {
 
@@ -36,6 +38,7 @@ ScriptAction::ScriptAction(QObject *parent)
 
 ScriptAction::~ScriptAction()
 {
+    m_abortRequested = true;
     if (m_process && m_process->state() != QProcess::NotRunning)
     {
         m_process->terminate();
@@ -46,6 +49,7 @@ ScriptAction::~ScriptAction()
 
 bool ScriptAction::start()
 {
+    m_abortRequested = false;
     qCInfo(KSTARS_EKOS_SCHEDULER) << "SCRIPT action starting:" << m_scriptPath;
 
     // Validate script
@@ -54,25 +58,35 @@ bool ScriptAction::start()
         if (incrementRetry())
         {
             qCInfo(KSTARS_EKOS_SCHEDULER) << "Retrying SCRIPT action" << m_currentRetry << "/" << m_retries;
-            emit progress(QString("Retry %1/%2").arg(m_currentRetry).arg(m_retries));
+            Q_EMIT progress(QString("Retry %1/%2").arg(m_currentRetry).arg(m_retries));
+            if (m_abortRequested)
+                return false;
             return start();  // Retry
         }
         else
         {
             setStatus(FAILED);
-            emit failed(m_errorMessage);
+            Q_EMIT failed(m_errorMessage);
             return false;
         }
     }
 
     setStatus(RUNNING);
-    emit started();
-    emit progress(QString("Executing script: %1").arg(m_scriptPath));
+    if (m_abortRequested)
+        return false;
+    Q_EMIT started();
+    Q_EMIT progress(QString("Executing script: %1").arg(m_scriptPath));
+    // A progress listener may have stopped the queue before the process was launched.
+    if (m_abortRequested)
+        return false;
 
     // Start the script
-    m_process->start(m_scriptPath);
+    KSUtils::startProcess(*m_process, m_scriptPath);
 
-    if (!m_process->waitForStarted(5000))
+    const bool processStarted = m_process->waitForStarted(5000);
+    if (m_abortRequested)
+        return false;
+    if (!processStarted)
     {
         setErrorMessage(QString("Failed to start script: %1").arg(m_scriptPath));
         qCWarning(KSTARS_EKOS_SCHEDULER) << m_errorMessage;
@@ -80,16 +94,21 @@ bool ScriptAction::start()
         if (incrementRetry())
         {
             qCInfo(KSTARS_EKOS_SCHEDULER) << "Retrying SCRIPT action" << m_currentRetry << "/" << m_retries;
-            emit progress(QString("Failed to start, retry %1/%2").arg(m_currentRetry).arg(m_retries));
+            Q_EMIT progress(QString("Failed to start, retry %1/%2").arg(m_currentRetry).arg(m_retries));
+            if (m_abortRequested)
+                return false;
             return start();  // Retry
         }
         else
         {
             setStatus(FAILED);
-            emit failed(m_errorMessage);
+            Q_EMIT failed(m_errorMessage);
             return false;
         }
     }
+
+    if (m_abortRequested)
+        return false;
 
     // Start timeout timer
     m_timeoutTimer->start(m_timeout * 1000);
@@ -100,6 +119,10 @@ bool ScriptAction::start()
 
 bool ScriptAction::abort()
 {
+    // waitForFinished() delivers process errors/finished signals. They must not trigger retries.
+    m_abortRequested = true;
+    m_stdoutBuffer.clear();
+    m_stderrBuffer.clear();
     if (m_timeoutTimer)
         m_timeoutTimer->stop();
 
@@ -161,7 +184,37 @@ bool ScriptAction::validateScript()
 
 void ScriptAction::processFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
+    if (m_abortRequested)
+        return;
+
     m_timeoutTimer->stop();
+
+    // Flush any remaining buffered output
+    if (!m_stdoutBuffer.isEmpty())
+    {
+        QString line = m_stdoutBuffer.trimmed();
+        if (!line.isEmpty())
+        {
+            qCInfo(KSTARS_EKOS_SCHEDULER) << "Script stdout:" << line;
+            Q_EMIT progress(line);
+            if (m_abortRequested)
+                return;
+        }
+        m_stdoutBuffer.clear();
+    }
+
+    if (!m_stderrBuffer.isEmpty())
+    {
+        QString line = m_stderrBuffer.trimmed();
+        if (!line.isEmpty())
+        {
+            qCWarning(KSTARS_EKOS_SCHEDULER) << "Script stderr:" << line;
+            Q_EMIT progress(QString("Error: %1").arg(line));
+            if (m_abortRequested)
+                return;
+        }
+        m_stderrBuffer.clear();
+    }
 
     qCInfo(KSTARS_EKOS_SCHEDULER) << "Script finished with exit code:" << exitCode
                                   << "status:" << (exitStatus == QProcess::NormalExit ? "Normal" : "Crashed");
@@ -174,22 +227,26 @@ void ScriptAction::processFinished(int exitCode, QProcess::ExitStatus exitStatus
         if (incrementRetry())
         {
             qCInfo(KSTARS_EKOS_SCHEDULER) << "Retrying SCRIPT action (crashed)" << m_currentRetry << "/" << m_retries;
-            emit progress(QString("Script crashed, retry %1/%2").arg(m_currentRetry).arg(m_retries));
+            Q_EMIT progress(QString("Script crashed, retry %1/%2").arg(m_currentRetry).arg(m_retries));
+            if (m_abortRequested)
+                return;
             start();
         }
         else
         {
             setStatus(FAILED);
-            emit failed(m_errorMessage);
+            Q_EMIT failed(m_errorMessage);
         }
         return;
     }
 
     if (exitCode == 0)
     {
-        emit progress("Script completed successfully");
+        Q_EMIT progress("Script completed successfully");
+        if (m_abortRequested)
+            return;
         setStatus(COMPLETED);
-        emit completed();
+        Q_EMIT completed();
     }
     else
     {
@@ -199,20 +256,25 @@ void ScriptAction::processFinished(int exitCode, QProcess::ExitStatus exitStatus
         if (incrementRetry())
         {
             qCInfo(KSTARS_EKOS_SCHEDULER) << "Retrying SCRIPT action (non-zero exit)" << m_currentRetry << "/" << m_retries;
-            emit progress(QString("Script failed (exit code %1), retry %2/%3")
-                          .arg(exitCode).arg(m_currentRetry).arg(m_retries));
+            Q_EMIT progress(QString("Script failed (exit code %1), retry %2/%3")
+                            .arg(exitCode).arg(m_currentRetry).arg(m_retries));
+            if (m_abortRequested)
+                return;
             start();
         }
         else
         {
             setStatus(FAILED);
-            emit failed(m_errorMessage);
+            Q_EMIT failed(m_errorMessage);
         }
     }
 }
 
 void ScriptAction::processError(QProcess::ProcessError error)
 {
+    if (m_abortRequested)
+        return;
+
     m_timeoutTimer->stop();
 
     QString errorString;
@@ -248,40 +310,83 @@ void ScriptAction::processError(QProcess::ProcessError error)
         if (incrementRetry())
         {
             qCInfo(KSTARS_EKOS_SCHEDULER) << "Retrying SCRIPT action (process error)" << m_currentRetry << "/" << m_retries;
-            emit progress(QString("Process error (%1), retry %2/%3")
-                          .arg(errorString).arg(m_currentRetry).arg(m_retries));
+            Q_EMIT progress(QString("Process error (%1), retry %2/%3")
+                            .arg(errorString).arg(m_currentRetry).arg(m_retries));
+            if (m_abortRequested)
+                return;
             start();
         }
         else
         {
             setStatus(FAILED);
-            emit failed(m_errorMessage);
+            Q_EMIT failed(m_errorMessage);
         }
     }
 }
 
 void ScriptAction::readStandardOutput()
 {
-    QString output = QString::fromUtf8(m_process->readAllStandardOutput()).simplified();
-    if (!output.isEmpty())
+    if (m_abortRequested)
     {
-        qCInfo(KSTARS_EKOS_SCHEDULER) << "Script stdout:" << output;
-        emit progress(output);
+        m_process->readAllStandardOutput();
+        m_stdoutBuffer.clear();
+        return;
+    }
+
+    // Append new data to buffer
+    m_stdoutBuffer.append(QString::fromUtf8(m_process->readAllStandardOutput()));
+
+    // Emit complete lines only
+    while (m_stdoutBuffer.contains('\n'))
+    {
+        int newlinePos = m_stdoutBuffer.indexOf('\n');
+        QString line = m_stdoutBuffer.left(newlinePos).trimmed();
+        m_stdoutBuffer.remove(0, newlinePos + 1);
+
+        if (!line.isEmpty())
+        {
+            qCInfo(KSTARS_EKOS_SCHEDULER) << "Script stdout:" << line;
+            Q_EMIT progress(line);
+            if (m_abortRequested)
+                return;
+        }
     }
 }
 
 void ScriptAction::readStandardError()
 {
-    QString output = QString::fromUtf8(m_process->readAllStandardError()).simplified();
-    if (!output.isEmpty())
+    if (m_abortRequested)
     {
-        qCWarning(KSTARS_EKOS_SCHEDULER) << "Script stderr:" << output;
-        emit progress(QString("Error: %1").arg(output));
+        m_process->readAllStandardError();
+        m_stderrBuffer.clear();
+        return;
+    }
+
+    // Append new data to buffer
+    m_stderrBuffer.append(QString::fromUtf8(m_process->readAllStandardError()));
+
+    // Emit complete lines only
+    while (m_stderrBuffer.contains('\n'))
+    {
+        int newlinePos = m_stderrBuffer.indexOf('\n');
+        QString line = m_stderrBuffer.left(newlinePos).trimmed();
+        m_stderrBuffer.remove(0, newlinePos + 1);
+
+        if (!line.isEmpty())
+        {
+            qCWarning(KSTARS_EKOS_SCHEDULER) << "Script stderr:" << line;
+            Q_EMIT progress(QString("Error: %1").arg(line));
+            if (m_abortRequested)
+                return;
+        }
     }
 }
 
 void ScriptAction::handleTimeout()
 {
+    if (m_abortRequested)
+        return;
+
     qCWarning(KSTARS_EKOS_SCHEDULER) << "Script execution timed out after" << m_timeout << "seconds:" << m_scriptPath;
 
     if (m_process && m_process->state() != QProcess::NotRunning)
@@ -296,13 +401,15 @@ void ScriptAction::handleTimeout()
     if (incrementRetry())
     {
         qCInfo(KSTARS_EKOS_SCHEDULER) << "Retrying SCRIPT action (timeout)" << m_currentRetry << "/" << m_retries;
-        emit progress(QString("Timeout, retry %1/%2").arg(m_currentRetry).arg(m_retries));
+        Q_EMIT progress(QString("Timeout, retry %1/%2").arg(m_currentRetry).arg(m_retries));
+        if (m_abortRequested)
+            return;
         start();
     }
     else
     {
         setStatus(FAILED);
-        emit failed(m_errorMessage);
+        Q_EMIT failed(m_errorMessage);
     }
 }
 

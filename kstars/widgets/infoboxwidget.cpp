@@ -16,6 +16,7 @@
 #include <QMouseEvent>
 #include <QFontMetrics>
 #include <QLocale>
+#include "qtcompat.h"
 
 const int InfoBoxWidget::padX = 6;
 const int InfoBoxWidget::padY = 2;
@@ -33,7 +34,7 @@ void InfoBoxes::addInfoBox(InfoBoxWidget *ibox)
 
 void InfoBoxes::resizeEvent(QResizeEvent *)
 {
-    foreach (InfoBoxWidget *w, m_boxes)
+    for (auto w : m_boxes)
         w->adjust();
 }
 
@@ -50,7 +51,7 @@ void InfoBoxWidget::updateSize()
 {
     QFontMetrics fm(font());
     int w = 0;
-    foreach (const QString &str, m_strings)
+    for (auto str : m_strings)
     {
         w = qMax(w, fm.horizontalAdvance(str));
     }
@@ -193,7 +194,7 @@ void InfoBoxWidget::paintEvent(QPaintEvent *)
     int h = QFontMetrics(font()).height();
     int y = 0;
     p.setPen(cs->colorNamed("BoxTextColor"));
-    foreach (const QString &str, m_strings)
+    for (auto str : m_strings)
     {
         y += h;
         p.drawText(padX, padY + y, str);
@@ -206,7 +207,7 @@ void InfoBoxWidget::mouseMoveEvent(QMouseEvent *event)
 {
     m_grabbed = true;
     // X axis
-    int newX = x() + event->x();
+    int newX = x() + QtCompat::mouseX(event);
     int maxX = parentWidget()->width() - width();
     if (newX > maxX)
     {
@@ -220,7 +221,7 @@ void InfoBoxWidget::mouseMoveEvent(QMouseEvent *event)
         m_anchor &= ~AnchorRight;
     }
     // Y axis
-    int newY = y() + event->y();
+    int newY = y() + QtCompat::mouseY(event);
     int maxY = parentWidget()->height() - height();
     if (newY > maxY)
     {
@@ -240,7 +241,7 @@ void InfoBoxWidget::mouseMoveEvent(QMouseEvent *event)
 
 void InfoBoxWidget::mousePressEvent(QMouseEvent *)
 {
-    emit clicked();
+    Q_EMIT clicked();
 }
 
 void InfoBoxWidget::showEvent(QShowEvent *)

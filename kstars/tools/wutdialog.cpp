@@ -102,7 +102,7 @@ void WUTDialog::initCategories()
                  << i18n("Galaxies") << i18n("Star Clusters") << i18n("Constellations")
                  << i18n("Asteroids") << i18n("Comets");
 
-    foreach (const QString &c, m_Categories)
+    for (auto c : m_Categories)
         WUT->CategoryListWidget->addItem(c);
 
     WUT->CategoryListWidget->setCurrentRow(0);
@@ -115,7 +115,7 @@ void WUTDialog::init()
     int hDur, mDur;
     KStarsData *data = KStarsData::Instance();
     // reset all lists
-    foreach (const QString &c, m_Categories)
+    for (auto c : m_Categories)
     {
         if (m_VisibleList.contains(c))
             visibleObjects(c).clear();
@@ -236,7 +236,8 @@ void WUTDialog::init()
             i18n("Moon sets at: %1 on %2", sSet,
                  QLocale().toString(Tomorrow.date(), QLocale::LongFormat)));
     oMoon->findPhase(nullptr);
-    WUT->MoonIllumLabel->setText(i18nc("%2 is the value, % is the percent sign", "%1 (%2%)", oMoon->phaseName(), int(100.0 * oMoon->illum())));
+    WUT->MoonIllumLabel->setText(i18nc("%2 is the value, % is the percent sign", "%1 (%2%)", oMoon->phaseName(),
+                                       int(100.0 * oMoon->illum())));
 
     //Restore Sun's and Moon's coordinates, and recompute Moon's original Phase
     oMoon->updateCoords(oldNum, true, geo->lat(), data->lst(), true);
@@ -275,7 +276,7 @@ bool WUTDialog::isCategoryInitialized(const QString &category)
 }
 
 QVector<QPair<QString, const SkyObject *>> WUTDialog::load_dso(const QString &category,
-                                        const std::vector<SkyObject::TYPE> &types)
+        const std::vector<SkyObject::TYPE> &types)
 {
     CatalogsDB::DBManager db{ CatalogsDB::dso_db_path() };
     QVector<QPair<QString, const SkyObject *>> objects;
@@ -312,8 +313,7 @@ void WUTDialog::slotLoadList(const QString &c)
     {
         if (c == m_Categories[0]) //Planets
         {
-            foreach (const QString &name,
-                     data->skyComposite()->objectNames(SkyObject::PLANET))
+            for (auto name : data->skyComposite()->objectNames(SkyObject::PLANET))
             {
                 SkyObject *o = data->skyComposite()->findByName(name);
 
@@ -346,7 +346,7 @@ void WUTDialog::slotLoadList(const QString &c)
 
         else if (c == m_Categories[5]) //Constellations
         {
-            foreach (SkyObject *o, data->skyComposite()->constellationNames())
+            for (auto o : data->skyComposite()->constellationNames())
                 if (checkVisibility(o))
                     visibleObjects(c).insert(o);
 
@@ -355,7 +355,7 @@ void WUTDialog::slotLoadList(const QString &c)
 
         else if (c == m_Categories[6]) //Asteroids
         {
-            foreach (SkyObject *o, data->skyComposite()->asteroids())
+            for (auto o : data->skyComposite()->asteroids())
                 if (o->mag() <= m_Mag &&
                         o->name() != i18nc("Asteroid name (optional)", "Pluto") &&
                         checkVisibility(o))
@@ -366,7 +366,7 @@ void WUTDialog::slotLoadList(const QString &c)
 
         else if (c == m_Categories[7]) //Comets
         {
-            foreach (SkyObject *o, data->skyComposite()->comets())
+            for (auto o : data->skyComposite()->comets())
                 if (o->mag() <= m_Mag && checkVisibility(o))
                     visibleObjects(c).insert(o);
 

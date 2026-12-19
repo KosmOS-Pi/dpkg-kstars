@@ -7,6 +7,9 @@
 #include "defectmap.h"
 #include <QJsonDocument>
 
+#include <algorithm>
+#include <vector>
+
 //////////////////////////////////////////////////////////////////////////////
 ///
 //////////////////////////////////////////////////////////////////////////////
@@ -59,7 +62,7 @@ bool DefectMap::load(const QString &filename)
     m_HotPixels.clear();
     m_ColdPixels.clear();
 
-    for (const auto &onePixel : qAsConst(hot))
+    for (const auto &onePixel : std::as_const(hot))
     {
         QJsonObject oneObject = onePixel.toObject();
         m_HotPixels.insert(BadPixel(oneObject["x"].toInt(), oneObject["y"].toInt(), oneObject["value"].toDouble()));
@@ -67,7 +70,7 @@ bool DefectMap::load(const QString &filename)
 
     m_HotPixelsCount = m_HotPixels.size();
 
-    for (const auto &onePixel : qAsConst(cold))
+    for (const auto &onePixel : std::as_const(cold))
     {
         QJsonObject oneObject = onePixel.toObject();
         m_ColdPixels.insert(BadPixel(oneObject["x"].toInt(), oneObject["y"].toInt(), oneObject["value"].toDouble()));
@@ -217,28 +220,54 @@ void DefectMap::initBadPixelsInternal(double hotPixelThreshold,
     T const *buffer  = reinterpret_cast<T const*>(m_DarkData->getImageBuffer());
     const uint32_t width = m_DarkData->width();
     const uint32_t height = m_DarkData->height();
+    const uint32_t planeSize = m_DarkData->samplesPerChannel();
+    const int channels = std::max(1, m_DarkData->channels());
 
-    const uint32_t maxSize = 500000;
-    uint32_t samples = m_DarkData->samplesPerChannel();
-    uint8_t downsample = 1;
-    if (samples > maxSize)
+    // Every pixel must be examined: a defect map lists each bad pixel individually, so any pixel that is
+    // skipped stays defective in every corrected frame. The candidates are collected first, and only the
+    // most extreme ones are kept: with a noisy dark, most pixels lie beyond the most aggressive threshold,
+    // and the map would otherwise hold millions of pixels.
+    std::vector<BadPixel> hot, cold;
+    for (uint32_t y = 4; y + 4 < height; y++)
     {
-        downsample = (static_cast<double>(samples) / maxSize) + 0.999;
-        samples /= downsample;
-    }
-
-    // Need templated function
-    for (uint32_t y = 4; y < height - 4; y += downsample)
-    {
-        for (uint32_t x = 4; x < width - 4; x += downsample)
+        for (uint32_t x = 4; x + 4 < width; x++)
         {
-            uint32_t offset = x + y * width;
-            if (buffer[offset] > hotPixelThreshold)
-                m_HotPixels.insert(BadPixel(x, y, buffer[offset]));
-            else if (buffer[offset] < coldPixelThreshold)
-                m_ColdPixels.insert(BadPixel(x, y, buffer[offset]));
+            const uint32_t offset = x + y * width;
+            // A debayered dark has three planes: a defect shows up in at least one of them
+            double highest = buffer[offset], lowest = buffer[offset];
+            for (int channel = 1; channel < channels; channel++)
+            {
+                highest = std::max(highest, static_cast<double>(buffer[offset + channel * planeSize]));
+                lowest = std::min(lowest, static_cast<double>(buffer[offset + channel * planeSize]));
+            }
+
+            if (highest > hotPixelThreshold)
+                hot.emplace_back(x, y, highest);
+            else if (lowest < coldPixelThreshold)
+                cold.emplace_back(x, y, lowest);
         }
     }
+
+    const size_t limit = std::max<size_t>(MinimumCandidates, static_cast<size_t>(width) * height / 100);
+    if (hot.size() > limit)
+    {
+        std::nth_element(hot.begin(), hot.begin() + limit, hot.end(), [](const BadPixel & a, const BadPixel & b)
+        {
+            return a.value > b.value;
+        });
+        hot.resize(limit);
+    }
+    if (cold.size() > limit)
+    {
+        std::nth_element(cold.begin(), cold.begin() + limit, cold.end(), [](const BadPixel & a, const BadPixel & b)
+        {
+            return a.value < b.value;
+        });
+        cold.resize(limit);
+    }
+
+    m_HotPixels.insert(hot.cbegin(), hot.cend());
+    m_ColdPixels.insert(cold.cbegin(), cold.cend());
 
     filterPixels();
 }
@@ -264,7 +293,7 @@ void DefectMap::filterPixels()
     else
         m_ColdPixelsCount = std::distance(m_ColdPixels.cbegin(), m_ColdPixelsThreshold);
 
-    emit pixelsUpdated(m_HotPixelsCount, m_ColdPixelsCount);
+    Q_EMIT pixelsUpdated(m_HotPixelsCount, m_ColdPixelsCount);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -273,7 +302,7 @@ void DefectMap::filterPixels()
 void DefectMap::setHotEnabled(bool enabled)
 {
     m_HotEnabled = enabled;
-    emit pixelsUpdated(m_HotEnabled ? m_HotPixelsCount : 0, m_ColdPixelsCount);
+    Q_EMIT pixelsUpdated(m_HotEnabled ? m_HotPixelsCount : 0, m_ColdPixelsCount);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -282,5 +311,5 @@ void DefectMap::setHotEnabled(bool enabled)
 void DefectMap::setColdEnabled(bool enabled)
 {
     m_ColdEnabled = enabled;
-    emit pixelsUpdated(m_HotPixelsCount, m_ColdEnabled ? m_ColdPixelsCount : 0);
+    Q_EMIT pixelsUpdated(m_HotPixelsCount, m_ColdEnabled ? m_ColdPixelsCount : 0);
 }

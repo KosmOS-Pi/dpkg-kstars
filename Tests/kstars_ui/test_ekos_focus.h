@@ -17,6 +17,8 @@
 #include <QDoubleSpinBox>
 #include <QSpinBox>
 #include <QCheckBox>
+#include <QRadioButton>
+#include <QLabel>
 
 #include <QtGlobal>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
@@ -116,8 +118,22 @@
  * @warning Fails the test if detection, algorithm, full-field checkbox or annulus fields cannot be used.
  */
 #define KTRY_FOCUS_CONFIGURE(detection, algorithm, fieldin, fieldout, tolerance) do { \
-    KTRY_FOCUS_GADGET(QCheckBox, focusUseFullField); \
-    focusUseFullField->setCheckState(fieldin < fieldout ? Qt::CheckState::Checked : Qt::CheckState::Unchecked); \
+    if (fieldin < fieldout) \
+    { \
+        KTRY_FOCUS_GADGET(QRadioButton, focusUseFullField); \
+        focusUseFullField->setChecked(true); \
+        KTELL("Using full field for focusing"); \
+    } \
+    else \
+    { \
+        KTRY_FOCUS_GADGET(QRadioButton, focusSubFrame); \
+        focusSubFrame->setChecked(true); \
+        KTRY_FOCUS_GADGET(QCheckBox, focusAutoStarEnabled); \
+        focusAutoStarEnabled->setCheckState(Qt::CheckState::Checked); \
+        KTELL("Using sub frame for focusing with autostar"); \
+    } \
+    KTRY_FOCUS_GADGET(QRadioButton, focusRingMaskRB); \
+    focusRingMaskRB->setChecked(true); \
     KTRY_FOCUS_GADGET(QDoubleSpinBox, focusFullFieldInnerRadius); \
     focusFullFieldInnerRadius->setValue(fieldin); \
     KTRY_FOCUS_GADGET(QDoubleSpinBox, focusFullFieldOuterRadius); \
@@ -134,7 +150,7 @@
  */
 #define KTRY_FOCUS_MOVETO(steps) do { \
     KTRY_FOCUS_GADGET(QSpinBox, absTicksSpin); \
-    QTRY_VERIFY_WITH_TIMEOUT(absTicksSpin->isEnabled(), 500); \
+    QTRY_VERIFY_WITH_TIMEOUT(absTicksSpin->isEnabled(), 5000); \
     absTicksSpin->setValue(steps); \
     KTRY_FOCUS_GADGET(QPushButton, startGotoB); \
     KTRY_FOCUS_CLICK(startGotoB); \
@@ -143,29 +159,53 @@
 
 class TestEkosFocus : public QObject
 {
-    Q_OBJECT
+        Q_OBJECT
 
-public:
-    explicit TestEkosFocus(QObject *parent = nullptr);
+    public:
+        explicit TestEkosFocus(QObject *parent = nullptr);
 
-private slots:
-    void initTestCase();
-    void cleanupTestCase();
+    private Q_SLOTS:
+        void initTestCase();
+        void cleanupTestCase();
 
-    void init();
-    void cleanup();
+        void init();
+        void cleanup();
 
-    void testCaptureStates();
-    void testDuplicateFocusRequest();
-    void testAutofocusSignalEmission();
-    void testFocusAbort();
-    void testGuidingSuspendWhileFocusing();
-    void testFocusWhenHFRChecking();
-    void testFocusFailure();    
-    void testFocusWhenMountFlips();
+        void testCaptureStates();
+        void testDuplicateFocusRequest();
+        void testAutofocusSignalEmission();
+        void testFocusAbort();
+        /** @brief Regression test: aborting autofocus while the focuser moves returns it to its initial position. */
+        void testFocusAbortWhileFocuserMoves();
+        void testGuidingSuspendWhileFocusing();
+        void testFocusWhenHFRChecking();
+        void testFocusFailure();
+        /**
+         * @brief A failed autofocus gets one diagnosis with the reason it failed, and an item applied from it changes
+         * the setting and starts autofocus again. Stopping that run is an abort, which gets no diagnosis.
+         */
+        void testFocusDiagnosis();
+        /**
+         * @brief Autofocus far from focus with a step size that is too small. A run around focus first stores the
+         * in-focus HFR of the train. A run that starts far away and moves too little to reach focus then fails as
+         * "no_minimum", retried like any failure, instead of succeeding far from focus. Its report suggests the position
+         * of the good run, and applying that moves the focuser there.
+         */
+        void testAutofocusNeverReachesFocus();
+        /**
+         * @brief Regression test: an autofocus that fails for lack of stars, as under clouds, leaves the focuser where
+         * it started. Every retry starts there, and no frame is captured once the last attempt has failed, also when
+         * that frame would show stars again.
+         */
+        void testFailedAutofocusKeepsPosition_data();
+        void testFailedAutofocusKeepsPosition();
+        /** @brief The tilt plate settings are kept with the Focus settings of the optical train, and are not an option. */
+        void testTiltSettingsPerTrain();
+        void testFocusWhenMountFlips();
+        void testCanAutoFocusWithoutFocuser();
 
-    void testStarDetection_data();
-    void testStarDetection();
+        void testStarDetection_data();
+        void testStarDetection();
 };
 
 #endif // HAVE_INDI

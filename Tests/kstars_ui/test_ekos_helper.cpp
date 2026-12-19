@@ -16,8 +16,38 @@
 #include "ekos/capture/capture.h"
 #include "ekos/focus/focusmodule.h"
 #include "ekos/scheduler/scheduler.h"
+#include "ekos/scheduler/schedulermodulestate.h"
 #include "ekos/auxiliary/filtermanager.h"
+#include "indi/drivermanager.h"
+#include "indi/driverinfo.h"
 #include "kstarsdata.h"
+#include "../testhelpers.h"
+
+#include <QDir>
+#include <cmath>
+#include <QJsonArray>
+#include <QJsonObject>
+
+namespace
+{
+void setTreeviewCombo(QComboBox *combo, const QString &label)
+{
+    QVERIFY2(combo != nullptr, "Profile combo box is missing.");
+    QAbstractItemModel *model = combo->model();
+    QVERIFY2(model != nullptr, "Profile combo model is missing.");
+
+    const QModelIndexList matches = model->match(model->index(0, 0), Qt::DisplayRole,
+                                    QVariant::fromValue(label), 1, Qt::MatchRecursive);
+    QVERIFY2(!matches.isEmpty(), QString("Profile entry '%1' not found").arg(label).toStdString().c_str());
+
+    const QModelIndex &item = matches.first();
+    QCOMPARE(matches.value(0).data().toString(), label);
+    QVERIFY(!item.parent().parent().isValid());
+    combo->setRootModelIndex(item.parent());
+    combo->setCurrentText(label);
+    QCOMPARE(combo->currentText(), label);
+}
+}
 
 TestEkosHelper::TestEkosHelper(QString guider)
 {
@@ -52,73 +82,114 @@ void TestEkosHelper::createEkosProfile(QString name, bool isPHD2, bool *isDone)
     fillProfile(isDone);
 }
 
+void TestEkosHelper::addDriverToProfile(QString drivername)
+{
+    KTRY_PROFILEEDITOR_GADGET(QLineEdit, driverSearchEdit);
+    driverSearchEdit->setText(drivername);
+    KTRY_PROFILEEDITOR_GADGET(QTreeView, driversTree);
+    auto *driversModel = qobject_cast<QStandardItemModel*>(driversTree->model());
+
+    for (int i = 0; i < driversModel->rowCount(); ++i)
+    {
+        QStandardItem *familyItem = driversModel->item(i);
+
+        for (int j = 0; j < familyItem->rowCount(); ++j)
+        {
+            QStandardItem *manufacturerItem = familyItem->child(j);
+            for (int k = 0; k < manufacturerItem->rowCount(); ++k)
+            {
+                QStandardItem *driverItem = manufacturerItem->child(k);
+                if (!driversTree->isRowHidden(k, manufacturerItem->index()))
+                {
+                    // select the driver
+                    driversTree->scrollTo(driverItem->index(), QAbstractItemView::PositionAtCenter);
+                    driversTree->setCurrentIndex(driverItem->index());
+                    driversTree->selectionModel()->select(driverItem->index(), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+
+                    // add the driver
+                    KTRY_PROFILEEDITOR_GADGET(QPushButton, addDriverB);
+                    addDriverB->click();
+                    return;
+                }
+            }
+        }
+    }
+}
+
 void TestEkosHelper::fillProfile(bool *isDone)
 {
     qCInfo(KSTARS_EKOS_TEST) << "Fill profile: starting...";
     ProfileEditor* profileEditor = Ekos::Manager::Instance()->findChild<ProfileEditor*>("profileEditorDialog");
 
+    auto selectProfileDevice = [&](const QString & label, const char *comboName, const QString & logLabel)
+    {
+        QComboBox *combo = profileEditor->findChild<QComboBox*>(comboName);
+        if (combo != nullptr)
+        {
+            setTreeviewCombo(combo, label);
+        }
+        else
+        {
+            kstarsTestAddProfileDriver(label);
+        }
+        qCInfo(KSTARS_EKOS_TEST) << "Fill profile: " << logLabel << " selected.";
+    };
+
     // Select the mount device
     if (m_MountDevice != "")
     {
-        KTRY_PROFILEEDITOR_GADGET(QComboBox, mountCombo);
-        setTreeviewCombo(mountCombo, m_MountDevice);
-        qCInfo(KSTARS_EKOS_TEST) << "Fill profile: Mount selected.";
+        selectProfileDevice(m_MountDevice, "mountCombo", "Mount");
     }
 
     // Select the CCD device
     if (m_CCDDevice != "")
     {
-        KTRY_PROFILEEDITOR_GADGET(QComboBox, ccdCombo);
-        setTreeviewCombo(ccdCombo, m_CCDDevice);
-        qCInfo(KSTARS_EKOS_TEST) << "Fill profile: CCD selected.";
+        selectProfileDevice(m_CCDDevice, "ccdCombo", "CCD");
     }
 
     // Select the focuser device
     if (m_FocuserDevice != "")
     {
-        KTRY_PROFILEEDITOR_GADGET(QComboBox, focuserCombo);
-        setTreeviewCombo(focuserCombo, m_FocuserDevice);
-        qCInfo(KSTARS_EKOS_TEST) << "Fill profile: Focuser selected.";
+        selectProfileDevice(m_FocuserDevice, "focuserCombo", "Focuser");
     }
 
     // Select the guider device, if not empty and different from CCD
     if (m_GuiderDevice != "" && m_GuiderDevice != m_CCDDevice)
     {
-        KTRY_PROFILEEDITOR_GADGET(QComboBox, guiderCombo);
-        setTreeviewCombo(guiderCombo, m_GuiderDevice);
-        qCInfo(KSTARS_EKOS_TEST) << "Fill profile: Guider selected.";
+        selectProfileDevice(m_GuiderDevice, "guiderCombo", "Guider");
     }
 
     // Select the light panel device for flats capturing
     if (m_LightPanelDevice != "")
     {
-        KTRY_PROFILEEDITOR_GADGET(QComboBox, aux1Combo);
-        setTreeviewCombo(aux1Combo, m_LightPanelDevice);
-        qCInfo(KSTARS_EKOS_TEST) << "Fill profile: Light panel selected.";
+        selectProfileDevice(m_LightPanelDevice, "aux1Combo", "Light panel");
     }
 
     // Select the dome device
     if (m_DomeDevice != "")
     {
-        KTRY_PROFILEEDITOR_GADGET(QComboBox, domeCombo);
-        setTreeviewCombo(domeCombo, m_DomeDevice);
-        qCInfo(KSTARS_EKOS_TEST) << "Fill profile: Dome selected.";
+        selectProfileDevice(m_DomeDevice, "domeCombo", "Dome");
     }
 
     // Select the rotator device
     if (m_RotatorDevice != "")
     {
-        KTRY_PROFILEEDITOR_GADGET(QComboBox, aux2Combo);
-        setTreeviewCombo(aux2Combo, m_RotatorDevice);
-        qCInfo(KSTARS_EKOS_TEST) << "Fill profile: Rotator selected.";
+        selectProfileDevice(m_RotatorDevice, "aux2Combo", "Rotator");
     }
 
-    // wait a short time to make the setup visible
-    QTest::qWait(1000);
+    // Select any extra devices requested
+    for (const QString &dev : m_ExtraDevices)
+    {
+        addDriverToProfile(dev);
+    }
+
     // Save the profile using the "Save" button
     QDialogButtonBox* buttons = profileEditor->findChild<QDialogButtonBox*>("dialogButtons");
     QVERIFY(nullptr != buttons);
-    QTest::mouseClick(buttons->button(QDialogButtonBox::Save), Qt::LeftButton);
+    auto *saveButton = buttons->button(QDialogButtonBox::Save);
+    QVERIFY(nullptr != saveButton);
+    QTRY_VERIFY_WITH_TIMEOUT(saveButton->isEnabled(), 5000);
+    QTest::mouseClick(saveButton, Qt::LeftButton);
 
     qCInfo(KSTARS_EKOS_TEST) << "Fill profile: Selections saved.";
 
@@ -130,6 +201,18 @@ bool TestEkosHelper::setupEkosProfile(QString name, bool isPHD2)
     qCInfo(KSTARS_EKOS_TEST) << "Setting up Ekos profile...";
     bool isDone = false;
     Ekos::Manager * const ekos = Ekos::Manager::Instance();
+    QTimer closeDialog;
+    closeDialog.setSingleShot(true);
+    closeDialog.setInterval(10000);
+    connect(&closeDialog, &QTimer::timeout, this, [ &, ekos]
+    {
+        ProfileEditor* profileEditor = ekos->findChild<ProfileEditor*>("profileEditorDialog");
+        if (profileEditor != nullptr)
+        {
+            profileEditor->reject();
+            qWarning(KSTARS_EKOS_TEST) << "Editing profile aborted.";
+        }
+    });
     // check if the profile with the given name exists
     KTRY_GADGET_SUB(ekos, QComboBox, profileCombo);
     if (profileCombo->findText(name) >= 0)
@@ -145,6 +228,9 @@ bool TestEkosHelper::setupEkosProfile(QString name, bool isPHD2)
             // start with a delay of 1 sec a new thread that edits the profile
             QTimer::singleShot(1000, ekos, [&] {fillProfile(&isDone);});
             KTRY_CLICK_SUB(ekos, editProfileB);
+            closeDialog.start();
+            KTRY_VERIFY_WITH_TIMEOUT_SUB(isDone, 15000);
+            closeDialog.stop();
         }
         else
         {
@@ -160,26 +246,10 @@ bool TestEkosHelper::setupEkosProfile(QString name, bool isPHD2)
         QTimer::singleShot(1000, ekos, [&] {createEkosProfile(name, isPHD2, &isDone);});
         // create new profile addProfileB
         KTRY_CLICK_SUB(ekos, addProfileB);
+        closeDialog.start();
+        KTRY_VERIFY_WITH_TIMEOUT_SUB(isDone, 15000);
+        closeDialog.stop();
     }
-
-    // Cancel the profile editor if test did not close the editor dialog within 10 sec
-    QTimer * closeDialog = new QTimer(this);
-    closeDialog->setSingleShot(true);
-    closeDialog->setInterval(10000);
-    ekos->connect(closeDialog, &QTimer::timeout, this, [&]
-    {
-        ProfileEditor* profileEditor = ekos->findChild<ProfileEditor*>("profileEditorDialog");
-        if (profileEditor != nullptr)
-        {
-            profileEditor->reject();
-            qWarning(KSTARS_EKOS_TEST) << "Editing profile aborted.";
-        }
-    });
-
-
-    // Click handler returned, stop the timer closing the dialog on failure
-    closeDialog->stop();
-    delete closeDialog;
 
     // Verification of the first test step
     return isDone;
@@ -358,11 +428,11 @@ void TestEkosHelper::preparePHD2()
     QString const phd2_config_name = ".PHDGuidingV2";
     QString const phd2_config_bak_name = ".PHDGuidingV2.bak";
     QString const phd2_config_orig_name = ".PHDGuidingV2_mf";
-    QStandardPaths::setTestModeEnabled(false);
-    QFileInfo phd2_config_home(QStandardPaths::writableLocation(QStandardPaths::HomeLocation), phd2_config_name);
-    QFileInfo phd2_config_home_bak(QStandardPaths::writableLocation(QStandardPaths::HomeLocation), phd2_config_bak_name);
+    const QString phd2_home = KTest::homePath();
+    QDir(phd2_home).mkpath("kstars_ui");
+    QFileInfo phd2_config_home(QDir(phd2_home).filePath(phd2_config_name));
+    QFileInfo phd2_config_home_bak(QDir(phd2_home).filePath(phd2_config_bak_name));
     QFileInfo phd2_config_orig(phd2_config_orig_name);
-    QStandardPaths::setTestModeEnabled(true);
     QWARN(QString("Writing PHD configuration file to '%1'").arg(phd2_config_home.filePath()).toStdString().c_str());
     if (phd2_config_home.exists())
     {
@@ -373,16 +443,26 @@ void TestEkosHelper::preparePHD2()
         QVERIFY(QFile::rename(phd2_config_home.filePath(), phd2_config_home_bak.filePath()));
     }
     QVERIFY2(phd2_config_orig.exists(), phd2_config_orig_name.toLocal8Bit() + " not found in current directory!");
-    QVERIFY(QFile::copy(phd2_config_orig_name, phd2_config_home.filePath()));
+    QFile configSource(phd2_config_orig.filePath());
+    QVERIFY2(configSource.open(QIODevice::ReadOnly | QIODevice::Text),
+             qPrintable(QString("Unable to read %1: %2").arg(phd2_config_orig.filePath(), configSource.errorString())));
+    QString configContents = QString::fromUtf8(configSource.readAll());
+    configSource.close();
+    configContents.replace(QStringLiteral("@TEST_HOME@"), KTest::homePath());
+    QFile configDest(phd2_config_home.filePath());
+    QVERIFY2(configDest.open(QIODevice::WriteOnly | QIODevice::Text | QIODevice::Truncate),
+             qPrintable(QString("Unable to write %1: %2").arg(phd2_config_home.filePath(), configDest.errorString())));
+    QVERIFY(configDest.write(configContents.toUtf8()) >= 0);
+    configDest.close();
 }
 
 void TestEkosHelper::cleanupPHD2()
 {
     QString const phd2_config = ".PHDGuidingV2";
     QString const phd2_config_bak = ".PHDGuidingV2.bak";
-    QStandardPaths::setTestModeEnabled(false);
-    QFileInfo phd2_config_home(QStandardPaths::writableLocation(QStandardPaths::HomeLocation), phd2_config);
-    QFileInfo phd2_config_home_bak(QStandardPaths::writableLocation(QStandardPaths::HomeLocation), phd2_config_bak);
+    const QString phd2_home = KTest::homePath();
+    QFileInfo phd2_config_home(QDir(phd2_home).filePath(phd2_config));
+    QFileInfo phd2_config_home_bak(QDir(phd2_home).filePath(phd2_config_bak));
     // remove PHD2 test config
     if (phd2_config_home.exists())
         QVERIFY(QFile::remove(phd2_config_home.filePath()));
@@ -445,8 +525,8 @@ void TestEkosHelper::prepareAlignmentModule()
     Options::setSolveSextractorType(SSolver::EXTRACTOR_BUILTIN);
     // select StellarSolver
     Options::setSolverType(SSolver::SOLVER_STELLARSOLVER);
-    // select fast solve profile option
-    Options::setSolveOptionsProfile(SSolver::Parameters::SINGLE_THREAD_SOLVING);
+    // select the default solve profile
+    Options::setSolveOptionsProfile(0);
     // select the "Slew to Target" mode
     KTRY_SET_RADIOBUTTON(Ekos::Manager::Instance()->alignModule(), slewR, true);
     // disable rotator check in alignment
@@ -536,9 +616,13 @@ void TestEkosHelper::prepareGuidingModule()
     // preserve guiding calibration as good as possible
     Options::setReuseGuideCalibration(true);
     Options::setResetGuideCalibration(false);
-    // guide calibration captured with fsq-85 as guiding scope, clear if it creates problems
+    // guide calibration captured with the CCD and telescope simulators (west pier side). The restored calibration
+    // keeps its own pixel size and angle, so it must come from the simulator, not from a real guiding setup.
     // KTRY_CLICK(Ekos::Manager::Instance()->guideModule(), clearCalibrationB);
-    Options::setSerializedCalibration("Cal v1.0,bx=1,by=1,pw=0.0098,ph=0.0126,fl=450,ang=270,angR=270,angD=180,ramspas=207.777,decmspas=190.816,swap=0,ra= 165:55:58,dec=04:07:00,side=0,when=2024-03-16 18:01:01,calEnd");
+    Options::setSerializedCalibration("Cal v1.1,bx=1,by=1,pw=0.0098,ph=0.0126,fl=450,ang=359.836,angR=359.828,angD=89.8434,ramspas=174.026,decmspas=133.393,swap=0,ra= 308:58:03,dec=02:40:00,side=0,when=2026-11-12 18:10:00,calEnd");
+    // The telescope simulator keeps GUIDE_NORTH pointing to sky north on both pier sides, so a
+    // calibration reused after a pier side change must keep its DEC direction.
+    Options::setReverseDecOnPierSideChange(true);
     // 0.5 pixel dithering
     Options::setDitherPixels(0.5);
     // auto star select
@@ -669,50 +753,23 @@ void TestEkosHelper::prepareMountModule(ScopeType primary, ScopeType guiding)
     otm->refreshModel();
     otm->refreshTrains();
 
-    // Set the scope parameters also in the telescope simulator to ensure that the CCD simulator creates the right FOW
-    if (m_CCDDevice != nullptr)
-    {
-        KTRY_INDI_PROPERTY(m_CCDDevice, "Options", "SCOPE_INFO", ccd_scope_info);
-        INDI_E *primary_aperture = ccd_scope_info->getElement("APERTURE");
-        INDI_E *primary_focallength = ccd_scope_info->getElement("FOCAL_LENGTH");
-        QVERIFY(primary_aperture != nullptr);
-        QVERIFY(primary_focallength != nullptr);
-        primary_aperture->setValue(primaryTrain["aperture"].toDouble());
-        primary_focallength->setValue(primaryTrain["focal_length"].toDouble() * primaryTrain["reducer"].toDouble());
-        ccd_scope_info->processSetButton();
-    }
-    if (m_GuiderDevice != nullptr)
-    {
-        KTRY_INDI_PROPERTY(m_GuiderDevice, "Options", "SCOPE_INFO", guider_scope_info);
-        INDI_E *guider_aperture = guider_scope_info->getElement("APERTURE");
-        INDI_E *guider_focallength = guider_scope_info->getElement("FOCAL_LENGTH");
-        QVERIFY(guider_aperture != nullptr);
-        QVERIFY(guider_focallength != nullptr);
-        guider_aperture->setValue(guidingTrain["aperture"].toDouble());
-        guider_focallength->setValue(guidingTrain["focal_length"].toDouble() * guidingTrain["reducer"].toDouble());
-        guider_scope_info
-        ->processSetButton();
-    }
-
     // select the primary train for the mount
     KTRY_SET_COMBO(Ekos::Manager::Instance()->mountModule(), opticalTrainCombo, m_primaryTrain);
 }
 
 bool TestEkosHelper::slewTo(double RA, double DEC, bool fast)
 {
+    Ekos::Mount * const mount = Ekos::Manager::Instance()->mountModule();
+    // Without alignment points the mount goes where it is sent. A sync close to the target does not help:
+    // the Telescope Simulator stores a sync as an alignment point and keeps the mount physically where it is,
+    // e.g. at the pole, where the CCD Simulator's rendered star field jumps between frames.
     if (fast)
-    {
-        // reset mount model
-        Ekos::Manager::Instance()->mountModule()->resetModel();
-        // sync to a point close before the meridian to speed up slewing
-        Ekos::Manager::Instance()->mountModule()->sync(RA + 0.002, DEC);
-    }
-    // now slew very close before the meridian
-    Ekos::Manager::Instance()->mountModule()->slew(RA, DEC);
-    // wait a certain time until the mount slews
-    QTest::qWait(3000);
-    // wait until the mount is tracking
-    KTRY_VERIFY_WITH_TIMEOUT_SUB(Ekos::Manager::Instance()->mountModule()->status() == ISD::Mount::MOUNT_TRACKING, 10000);
+        mount->resetModel();
+    KVERIFY_SUB(mount->slew(RA, DEC));
+    // wait until the mount tracks at the target, not just until it tracks (it may not have started slewing yet)
+    KTRY_VERIFY_WITH_TIMEOUT_SUB(mount->status() == ISD::Mount::MOUNT_TRACKING &&
+                                 std::abs(std::remainder(mount->equatorialCoords()[0] - RA, 24.0)) < 0.05 &&
+                                 std::abs(mount->equatorialCoords()[1] - DEC) < 0.1, 120000);
 
     // everything succeeded
     return true;
@@ -942,28 +999,6 @@ void TestEkosHelper::cleanup()
  * Helper functions
  *
  * ********************************************************************************* */
-void TestEkosHelper::setTreeviewCombo(QComboBox *combo, QString lookup)
-{
-    // Match the text recursively in the model, this results in a model index with a parent
-    QModelIndexList const list = combo->model()->match(combo->model()->index(0, 0), Qt::DisplayRole,
-                                 QVariant::fromValue(lookup), 1, Qt::MatchRecursive);
-    QVERIFY(0 < list.count());
-    QModelIndex const &index = list.first();
-    QCOMPARE(list.value(0).data().toString(), lookup);
-    QVERIFY(!index.parent().parent().isValid());
-    // Now set the combobox model root to the match's parent
-    combo->setRootModelIndex(index.parent());
-    combo->setModelColumn(index.column());
-    combo->setCurrentIndex(index.row());
-
-    // Now reset
-    combo->setRootModelIndex(QModelIndex());
-    combo->view()->setCurrentIndex(index);
-
-    // Check, if everything went well
-    QCOMPARE(combo->currentText(), lookup);
-}
-
 
 // Simple write-string-to-file utility.
 bool TestEkosHelper::writeFile(const QString &filename, const QStringList &lines, QFileDevice::Permissions permissions)
@@ -987,7 +1022,8 @@ bool TestEkosHelper::createCountingScript(Ekos::ScriptTypes scripttype, const QS
     logfilename.replace(scriptname.lastIndexOf(".sh"), 3, ".log");
     QStringList script_content({"#!/bin/sh",
                                 QString("nr=`head -1 %1|| echo 0` 2> /dev/null").arg(logfilename),
-                                QString("nr=$(($nr+1))\necho $nr > %1").arg(logfilename)});
+                                QString("nr=$(($nr+1))\necho $nr > %1").arg(logfilename),
+                                QString("sleep 0.1")});
     // create executable script
     bool result = writeFile(scriptname, script_content,
                             QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
@@ -1021,7 +1057,8 @@ int TestEkosHelper::countScriptRuns(Ekos::ScriptTypes scripttype)
         QString logfilename = scriptname;
         logfilename.replace(scriptname.lastIndexOf(".sh"), 3, ".log");
         QFile logfile(logfilename);
-        logfile.open(QIODevice::ReadOnly | QIODevice::Text);
+        if (!logfile.open(QIODevice::ReadOnly | QIODevice::Text))
+            return 0;
         QTextStream in(&logfile);
         QString countstr = in.readLine();
         logfile.close();
@@ -1038,19 +1075,19 @@ bool TestEkosHelper::checkScriptRuns(int captures_per_sequence, int sequences)
     int runs = countScriptRuns(Ekos::SCRIPT_PRE_JOB);
     KWRAP_SUB(QVERIFY2(runs == sequences,
                        QString("Pre-job script not executed as often as expected: %1 expected, %2 detected.")
-                       .arg(captures_per_sequence).arg(runs).toLocal8Bit()));
+                       .arg(sequences).arg(runs).toLocal8Bit()));
     runs = countScriptRuns(Ekos::SCRIPT_PRE_CAPTURE);
     KWRAP_SUB( QVERIFY2(runs == sequences * captures_per_sequence,
                         QString("Pre-capture script not executed as often as expected: %1 expected, %2 detected.")
-                        .arg(captures_per_sequence).arg(runs).toLocal8Bit()));
+                        .arg(sequences * captures_per_sequence).arg(runs).toLocal8Bit()));
     runs = countScriptRuns(Ekos::SCRIPT_POST_JOB);
     KWRAP_SUB(QVERIFY2(runs == sequences,
                        QString("Post-job script not executed as often as expected: %1 expected, %2 detected.")
-                       .arg(captures_per_sequence).arg(runs).toLocal8Bit()));
+                       .arg(sequences).arg(runs).toLocal8Bit()));
     runs = countScriptRuns(Ekos::SCRIPT_POST_CAPTURE);
     KWRAP_SUB(QVERIFY2(runs == sequences * captures_per_sequence,
                        QString("Post-capture script not executed as often as expected: %1 expected, %2 detected.")
-                       .arg(captures_per_sequence).arg(runs).toLocal8Bit()));
+                       .arg(sequences * captures_per_sequence).arg(runs).toLocal8Bit()));
     // everything succeeded
     return true;
 }
@@ -1132,4 +1169,188 @@ void TestEkosHelper::domeStatusChanged(ISD::Dome::Status status)
     // check if the new state is the next one expected, then remove it from the stack
     if (!expectedDomeStates.isEmpty() && expectedDomeStates.head() == status)
         expectedDomeStates.dequeue();
+}
+
+bool TestEkosHelper::ensureSimulatorProfile(const QString &profileName, const QStringList &extraDevices)
+{
+    Ekos::Manager *manager = Ekos::Manager::Instance();
+    if (!manager)
+        return false;
+
+    auto &profiles = const_cast<QList<QSharedPointer<ProfileInfo>>&>(manager->getAllProfiles());
+
+    QSharedPointer<ProfileInfo> pi;
+    for (auto &profile : profiles)
+    {
+        if (profile->name == profileName)
+        {
+            pi = profile;
+            break;
+        }
+    }
+
+    if (!pi)
+    {
+        int id = KStarsData::Instance()->userdb()->AddProfile(profileName);
+        if (id < 0) return false;
+        pi.reset(new ProfileInfo(id, profileName));
+        profiles.append(pi);
+
+        QComboBox* profileCBox = manager->findChild<QComboBox*>("profileCombo");
+        if (profileCBox && profileCBox->findText(profileName) < 0)
+        {
+            profileCBox->addItem(profileName);
+        }
+    }
+
+    pi->host = "localhost";
+    pi->port = 7624;
+    pi->autoConnect = true;
+
+    pi->drivers.clear();
+
+    auto addDrv = [&](const QString & label) -> bool
+    {
+        auto dInfo = DriverManager::Instance()->findDriverByLabel(label);
+        if (!dInfo)
+        {
+            qWarning() << "Driver not found:" << label;
+            return false;
+        }
+        pi->addDriver(dInfo->getType(), label);
+        return true;
+    };
+
+    if (!addDrv("Telescope Simulator")) return false;
+    if (!addDrv("CCD Simulator")) return false;
+    if (!addDrv("Focuser Simulator")) return false;
+    if (!addDrv("Guide Simulator")) return false;
+
+    for (const auto &dev : extraDevices)
+    {
+        if (!addDrv(dev)) return false;
+    }
+
+    return KStarsData::Instance()->userdb()->SaveProfile(pi);
+}
+
+bool TestEkosHelper::ensureRemoteProfile(const QString &profileName, const QString &host,
+        int port, const QStringList &drivers)
+{
+    qCInfo(KSTARS_EKOS_TEST) << "Setting up remote Ekos profile" << profileName
+                             << "->" << host << ":" << port;
+
+    Ekos::Manager *ekos = Ekos::Manager::Instance();
+    if (!ekos)
+        return false;
+
+    bool isDone = false;
+
+    // Safety timer: reject the dialog if it hasn't been saved within 10 s
+    QTimer closeDialog;
+    closeDialog.setSingleShot(true);
+    closeDialog.setInterval(10000);
+    QObject::connect(&closeDialog, &QTimer::timeout, ekos, [&]()
+    {
+        ProfileEditor *profileEditor = ekos->findChild<ProfileEditor*>("profileEditorDialog");
+        if (profileEditor)
+        {
+            profileEditor->reject();
+            qWarning(KSTARS_EKOS_TEST) << "Remote profile setup timed out and was aborted.";
+        }
+    });
+
+    QComboBox *profileCBox = ekos->findChild<QComboBox*>("profileCombo");
+    if (!profileCBox)
+        return false;
+
+    bool profileExists = profileCBox->findText(profileName) >= 0;
+
+    // Build the JSON for ProfileEditor::setSettings — one call fills every field:
+    // name, mode (remote), host, port, auto_connect, port_selector, and the driver list.
+    QJsonObject settings;
+    settings["name"]          = profileName;
+    settings["mode"]          = QStringLiteral("remote");
+    settings["remote_host"]   = host;
+    settings["remote_port"]   = QString::number(port);
+    settings["auto_connect"]  = false;
+    settings["port_selector"] = false;
+
+    if (!drivers.isEmpty())
+    {
+        QJsonArray driverArray;
+        for (const QString &drv : drivers)
+            driverArray.append(drv);
+        settings["drivers"] = driverArray;
+    }
+
+    // After the dialog opens (1 s delay), configure it via setSettings and click Save.
+    QTimer::singleShot(1000, ekos, [&]()
+    {
+        ProfileEditor *profileEditor = ekos->findChild<ProfileEditor*>("profileEditorDialog");
+        if (!profileEditor)
+        {
+            qWarning(KSTARS_EKOS_TEST) << "ProfileEditor dialog not found";
+            return;
+        }
+
+        // Single call populates every visible field in the dialog
+        profileEditor->setSettings(settings);
+
+        QDialogButtonBox *buttons = profileEditor->findChild<QDialogButtonBox*>("dialogButtons");
+        if (!buttons)
+            return;
+        auto *saveButton = buttons->button(QDialogButtonBox::Save);
+        if (!saveButton)
+            return;
+        QTRY_VERIFY_WITH_TIMEOUT(saveButton->isEnabled(), 5000);
+        QTest::mouseClick(saveButton, Qt::LeftButton);
+
+        qCInfo(KSTARS_EKOS_TEST) << "Remote profile" << profileName << "saved.";
+        isDone = true;
+    });
+
+    if (profileExists)
+    {
+        // Select the existing profile so we can edit it
+        profileCBox->setCurrentIndex(profileCBox->findText(profileName));
+        QPushButton *editB = ekos->findChild<QPushButton*>("editProfileB");
+        if (!editB || !editB->isEnabled())
+            return false;
+        QTest::mouseClick(editB, Qt::LeftButton);
+    }
+    else
+    {
+        QPushButton *addB = ekos->findChild<QPushButton*>("addProfileB");
+        if (!addB)
+            return false;
+        QTest::mouseClick(addB, Qt::LeftButton);
+    }
+
+    closeDialog.start();
+    KTRY_VERIFY_WITH_TIMEOUT_SUB(isDone, 15000);
+    closeDialog.stop();
+
+    return isDone;
+}
+
+bool TestEkosHelper::setSimulatedWeather(bool alert, QSharedPointer<Ekos::Scheduler> &scheduler, int timeoutMs)
+{
+    int result = QProcess::execute(QString("indi_setprop"), {QString("-n"), QString("Weather Simulator.WEATHER_CONTROL.Weather=%1").arg(alert ? 1 : 0)});
+    if (result != 0) return false;
+
+    int result2 = QProcess::execute(QString("indi_setprop"), {QString("-s"), QString("Weather Simulator.WEATHER_REFRESH.REFRESH=On")});
+    if (result2 != 0) return false;
+
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < timeoutMs)
+    {
+        if (scheduler->moduleState()->weatherStatus() == (alert ? ISD::Weather::WEATHER_ALERT : ISD::Weather::WEATHER_OK))
+        {
+            return true;
+        }
+        QTest::qWait(100);
+    }
+    return false;
 }

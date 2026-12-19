@@ -38,12 +38,13 @@ class DustCap : public ConcreteDevice
             CAP_PARKING,
             CAP_UNPARKING,
             CAP_PARKED,
-            CAP_ERROR
+            CAP_ERROR,
+            CAP_UNKNOWN
         } Status;
 
         virtual void processSwitch(INDI::Property prop) override;
 
-        Q_SCRIPTABLE virtual bool canPark();        
+        Q_SCRIPTABLE virtual bool canPark();
         // Check if cap is fully parked.
         Q_SCRIPTABLE virtual bool isParked();
         // Check if cap is fully unparked. We need this because we have parking and unparking in progress
@@ -51,7 +52,7 @@ class DustCap : public ConcreteDevice
 
         static const QString getStatusString(Status status, bool translated = true);
 
-    public slots:
+    public Q_SLOTS:
         /**
          * @brief Park Close dust cap
          * @return True if operation is successful, false otherwise.
@@ -73,7 +74,7 @@ class DustCap : public ConcreteDevice
             return m_ParkStatus;
         }
 
-    signals:
+    Q_SIGNALS:
         void newStatus(ISD::DustCap::Status status);
         void newParkStatus(ISD::ParkStatus status);
 

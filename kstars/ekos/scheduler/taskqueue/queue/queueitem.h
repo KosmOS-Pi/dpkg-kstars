@@ -123,15 +123,21 @@ class QueueItem : public QObject
             m_errorMessage = msg;
         }
 
+        /**
+         * @brief Reset item state for re-execution
+         * Resets status, progress, error message, and task state
+         */
+        void reset();
+
         // Serialization
         QJsonObject toJson() const;
         bool loadFromJson(const QJsonObject &json);
 
-    signals:
+    Q_SIGNALS:
         void statusChanged(Status newStatus);
         void progressUpdated(int percent, const QString &message);
 
-    private slots:
+    private Q_SLOTS:
         void onTaskStatusChanged(Task::Status taskStatus);
         void onTaskProgress(const QString &message);
 

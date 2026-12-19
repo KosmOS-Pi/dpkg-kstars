@@ -95,6 +95,12 @@ class QueueManager : public QObject
         int failedCount() const;
         int pendingCount() const;
 
+        /**
+         * @brief Reset all items to PENDING status and clear progress
+         * Used to restart a completed queue
+         */
+        void resetAllItems();
+
         // Programmatic task creation for mount parking between jobs
         /**
          * @brief Creates and adds a mount park task programmatically
@@ -117,13 +123,14 @@ class QueueManager : public QObject
          */
         bool addDelayTask(int delaySeconds = 60);
 
-    signals:
+    Q_SIGNALS:
         void itemAdded(QueueItem *item, int index);
         void itemRemoved(QueueItem *item, int index);
         void itemMoved(int fromIndex, int toIndex);
         void queueCleared();
         void stateChanged(QueueState newState);
         void currentItemChanged(QueueItem *item);
+        void itemsReset();
 
     private:
         QList<QueueItem *> m_items;

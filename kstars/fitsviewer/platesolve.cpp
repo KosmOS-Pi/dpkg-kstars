@@ -5,6 +5,7 @@
 */
 
 #include "platesolve.h"
+#include "qtcompat.h"
 #include "ui_platesolve.h"
 
 #include "auxiliary/kspaths.h"
@@ -31,12 +32,7 @@ const QList<SSolver::Parameters> getSSolverParametersList(Ekos::ProfileGroup mod
     {
         case Ekos::AlignProfiles:
         default:
-            savedProfiles = QDir(KSPaths::writableLocation(
-                                     QStandardPaths::AppLocalDataLocation)).filePath("SavedAlignProfiles.ini");
-            return QFile(savedProfiles).exists() ?
-                   StellarSolver::loadSavedOptionsProfiles(savedProfiles) :
-                   Ekos::getDefaultAlignOptionsProfiles();
-            break;
+            return Ekos::loadAlignOptionsProfiles();
         case Ekos::FocusProfiles:
             savedProfiles = QDir(KSPaths::writableLocation(
                                      QStandardPaths::AppLocalDataLocation)).filePath("SavedFocusProfiles.ini");
@@ -102,11 +98,11 @@ void PlateSolve::setup()
         {
             SolveButton->setText(i18n("Aborting..."));
             m_Solver->abort();
-            emit solverFailed();
+            Q_EMIT solverFailed();
             return;
         }
 
-        emit clicked();
+        Q_EMIT clicked();
     });
     initSolverUI();
 }
@@ -119,7 +115,7 @@ void PlateSolve::enableAuxButton(const QString &label, const QString &toolTip)
     disconnect(auxButton);
     connect(auxButton, &QPushButton::clicked, this, [this]()
     {
-        emit auxClicked();
+        Q_EMIT auxClicked();
     });
 }
 
@@ -141,8 +137,7 @@ void PlateSolve::abort()
 
 void PlateSolve::setupSolver(const QSharedPointer<FITSData> &imageData, bool extractOnly)
 {
-    auto parameters = getSSolverParametersList(static_cast<Ekos::ProfileGroup>(Options::fitsSolverModule())).at(
-                          kcfg_FitsSolverProfile->currentIndex());
+    auto parameters = getSelectedSolverParameters();
     parameters.search_radius = kcfg_FitsSolverRadius->value();
     if (extractOnly)
     {
@@ -175,9 +170,10 @@ void PlateSolve::setupSolver(const QSharedPointer<FITSData> &imageData, bool ext
     const int imageHeight = imageData->height();
     if (kcfg_FitsSolverUseScale->isChecked() && imageWidth != 0 && imageHeight != 0)
     {
+        // SolverUtils adds the search margin
         const double scale = kcfg_FitsSolverScale->value();
-        double lowScale = scale * 0.8;
-        double highScale = scale * 1.2;
+        double lowScale = scale;
+        double highScale = scale;
 
         // solver utils uses arcsecs per pixel only
         const int units = kcfg_FitsSolverImageScaleUnits->currentIndex();
@@ -277,23 +273,20 @@ void PlateSolve::plateSolveSub(const QSharedPointer<FITSData> &imageData, const 
     if (m_Solver.get() && m_Solver->isRunning())
         m_Solver->abort();
 
-    auto parameters = getSSolverParametersList(static_cast<Ekos::ProfileGroup>(Options::fitsSolverModule())).at(
-                          kcfg_FitsSolverProfile->currentIndex());
+    auto parameters = getSelectedSolverParameters();
 
-    double lowerPixScale, upperPixScale;
+    // SolverUtils searches 20% around the pixel scale by default
+    double scaleTolerance = 0.2;
     if (index == -1)
     {
         // First solve so use wider criteria...
         parameters.search_radius = kcfg_FitsSolverRadius->value();
-        lowerPixScale = pixScale * 0.8;
-        upperPixScale = pixScale * 1.2;
     }
     else
     {
         // Tighten the search radius and pixscale...
         parameters.search_radius = 1;
-        lowerPixScale = pixScale * 0.95;
-        upperPixScale = pixScale * 1.05;
+        scaleTolerance = 0.05;
     }
 
     // Limit the timeout in case of plate solving failure
@@ -308,7 +301,9 @@ void PlateSolve::plateSolveSub(const QSharedPointer<FITSData> &imageData, const 
         // No star details required (or we just extracted them) so now plate solve
         connect(m_Solver.get(), &SolverUtils::done, this, &PlateSolve::subSolverDone, Qt::UniqueConnection);
 
-    m_Solver->useScale(true, lowerPixScale, upperPixScale);
+    // No scale hint (pixScale <= 0) means a blind scale solve
+    m_Solver->useScale(pixScale > 0, pixScale, pixScale);
+    m_Solver->setScaleTolerance(scaleTolerance);
     m_Solver->usePosition(true, ra, dec);
     m_Solver->setHealpix(index, healpix);
     m_Solver->runSolver(imageData, true);
@@ -327,7 +322,7 @@ void PlateSolve::extractorDone(bool timedOut, bool success, const FITSImage::Sol
 
         // Can't run the solver. Just reset.
         SolveButton->setText("Solve");
-        emit extractorFailed();
+        Q_EMIT extractorFailed();
         return;
     }
     else if (!success)
@@ -337,7 +332,7 @@ void PlateSolve::extractorDone(bool timedOut, bool success, const FITSImage::Sol
 
         // Can't run the solver. Just reset.
         SolveButton->setText(i18n("Solve"));
-        emit extractorFailed();
+        Q_EMIT extractorFailed();
         return;
     }
     else
@@ -373,7 +368,7 @@ void PlateSolve::extractorDone(bool timedOut, bool success, const FITSImage::Sol
             starCenters.append(oneEdge);
         }
         m_imageData->setStarCenters(starCenters);
-        emit extractorSuccess();
+        Q_EMIT extractorSuccess();
     }
 }
 
@@ -385,13 +380,13 @@ void PlateSolve::subExtractorDone(bool timedOut, bool success, const FITSImage::
     if (timedOut)
     {
         qCDebug(KSTARS_FITS) << QString("Extractor timed out: %1s").arg(elapsedSeconds, 0, 'f', 1);
-        emit subExtractorFailed();
+        Q_EMIT subExtractorFailed();
         return;
     }
     else if (!success)
     {
         qCDebug(KSTARS_FITS) << QString("Extractor failed: %1s").arg(elapsedSeconds, 0, 'f', 1);
-        emit subExtractorFailed();
+        Q_EMIT subExtractorFailed();
         return;
     }
 
@@ -412,7 +407,7 @@ void PlateSolve::subExtractorDone(bool timedOut, bool success, const FITSImage::
         medianHFR = medianStar.HFR;
     }
     // Set the stars in the FITSData object so the user can view them.
-    emit subExtractorSuccess(medianHFR, starList.size());
+    Q_EMIT subExtractorSuccess(medianHFR, starList.size());
 }
 
 void PlateSolve::solverDone(bool timedOut, bool success, const FITSImage::Solution &solution, double elapsedSeconds)
@@ -428,13 +423,13 @@ void PlateSolve::solverDone(bool timedOut, bool success, const FITSImage::Soluti
     {
         const QString result = i18n("Solver timed out: %1s", QString("%L1").arg(elapsedSeconds, 0, 'f', 1));
         Solution2->setText(result);
-        emit solverFailed();
+        Q_EMIT solverFailed();
     }
     else if (!success)
     {
         const QString result = i18n("Solver failed: %1s", QString("%L1").arg(elapsedSeconds, 0, 'f', 1));
         Solution2->setText(result);
-        emit solverFailed();
+        Q_EMIT solverFailed();
     }
     else
     {
@@ -479,7 +474,7 @@ void PlateSolve::solverDone(bool timedOut, bool success, const FITSImage::Soluti
                             "Temporarily overlay the image on the SkyMap. The overlay is not permanent, but just lasts for this KStars instance.");
             connect(this, &PlateSolve::auxClicked, this, &PlateSolve::overlayImage, Qt::UniqueConnection);
         }
-        emit solverSuccess();
+        Q_EMIT solverSuccess();
     }
 }
 
@@ -500,25 +495,25 @@ void PlateSolve::subSolverDone(bool timedOut, bool success, const FITSImage::Sol
     if (timedOut)
     {
         qCDebug(KSTARS_FITS) << QString("subSolver timed out: %1s").arg(elapsedSeconds, 0, 'f', 1);
-        emit subSolverFailed();
+        Q_EMIT subSolverFailed();
         return;
     }
     if (!success)
     {
         qCDebug(KSTARS_FITS) << QString("subSolver failed: %1s").arg(elapsedSeconds, 0, 'f', 1);
-        emit subSolverFailed();
+        Q_EMIT subSolverFailed();
         return;
     }
 
-#if !defined (KSTARS_LITE) && defined (HAVE_WCSLIB) && defined (HAVE_OPENCV)
+#if !defined (KSTARS_LITE)
     int indexUsed = -1, healpixUsed = -1;
     m_Solver->getSolutionHealpix(&indexUsed, &healpixUsed);
     m_imageData->setStackSubSolution(solution.ra, solution.dec, solution.pixscale, indexUsed, healpixUsed);
     const bool eastToTheRight = solution.parity == FITSImage::POSITIVE ? false : true;
     m_imageData->injectStackWCS(solution.orientation, solution.ra, solution.dec, solution.pixscale, eastToTheRight);
     m_imageData->stackLoadWCS();
-    emit subSolverSuccess();
-#endif // !KSTARS_LITE, HAVE_WCSLIB, HAVE_OPENCV
+    Q_EMIT subSolverSuccess();
+#endif // !KSTARS_LITE
 }
 
 void PlateSolve::centerOnSkymap()
@@ -589,7 +584,7 @@ void PlateSolve::overlayImage()
     const int scaleWidth = std::min((int) m_imageData->width(), Options::imageOverlayMaxDimension());
     QImage *processedImg = new QImage;
     if (mirror)
-        *processedImg = tempImage->mirrored(true, false).scaledToWidth(scaleWidth); // It's reflected horizontally.
+        *processedImg = QtCompat::mirrored(*tempImage, true, false).scaledToWidth(scaleWidth); // It's reflected horizontally.
     else
         *processedImg = tempImage->scaledToWidth(scaleWidth);
     overlay.m_Img.reset(processedImg);
@@ -601,6 +596,19 @@ void PlateSolve::overlayImage()
     centerOnSkymap();
     KStars::Instance()->activateWindow();
     KStars::Instance()->raise();
+}
+
+// Returns the solver parameters of the profile selected in the profiles combo box. If the combo box
+// has no valid selection the first profile is used, so the profile list is never indexed out of range.
+SSolver::Parameters PlateSolve::getSelectedSolverParameters()
+{
+    const QList<SSolver::Parameters> parametersList =
+        getSSolverParametersList(static_cast<Ekos::ProfileGroup>(Options::fitsSolverModule()));
+    if (parametersList.isEmpty())
+        return SSolver::Parameters();
+
+    const int index = kcfg_FitsSolverProfile->currentIndex();
+    return parametersList.at((index >= 0 && index < parametersList.size()) ? index : 0);
 }
 
 // Each module can default to its own profile index. These two methods retrieves and saves
@@ -663,8 +671,16 @@ void PlateSolve::setupProfiles(int moduleIndex)
 
     m_ProfileEditor->setProfileGroup(profileGroup, false);
 
-    // Restore the stored options.
-    kcfg_FitsSolverProfile->setCurrentIndex(getProfileIndex(Options::fitsSolverModule()));
+    // Restore the stored options. The stored index may not exist in the current list of profiles,
+    // e.g. after profiles were removed, so fall back to the first profile rather than leaving the
+    // combo box with no selection, and store the corrected index.
+    int profileIndex = getProfileIndex(Options::fitsSolverModule());
+    if (profileIndex < 0 || profileIndex >= kcfg_FitsSolverProfile->count())
+    {
+        profileIndex = 0;
+        setProfileIndex(moduleIndex, profileIndex);
+    }
+    kcfg_FitsSolverProfile->setCurrentIndex(profileIndex);
 
     m_ProfileEditorPage->setHeader(QString("FITS Viewer Solver %1 Profiles Editor")
                                    .arg(Ekos::ProfileGroupNames[moduleIndex].toString()));
@@ -726,10 +742,17 @@ void PlateSolve::initSolverUI()
         setProfileIndex(kcfg_FitsSolverModule->currentIndex(), index);
     });
 
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    connect(kcfg_FitsSolverUseScale, &QCheckBox::checkStateChanged, this, [](Qt::CheckState state)
+    {
+        Options::setFitsSolverUseScale(static_cast<int>(state));
+    });
+#else
     connect(kcfg_FitsSolverUseScale, &QCheckBox::stateChanged, this, [](int state)
     {
         Options::setFitsSolverUseScale(state);
     });
+#endif
     connect(kcfg_FitsSolverScale, QOverload<double>::of(&QDoubleSpinBox::valueChanged), [](double value)
     {
         Options::setFitsSolverScale(value);
@@ -739,10 +762,17 @@ void PlateSolve::initSolverUI()
         Options::setFitsSolverImageScaleUnits(index);
     });
 
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    connect(kcfg_FitsSolverUsePosition, &QCheckBox::checkStateChanged, this, [](Qt::CheckState state)
+    {
+        Options::setFitsSolverUsePosition(static_cast<int>(state));
+    });
+#else
     connect(kcfg_FitsSolverUsePosition, &QCheckBox::stateChanged, this, [](int state)
     {
         Options::setFitsSolverUsePosition(state);
     });
+#endif
 
     connect(kcfg_FitsSolverRadius, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [](double value)
     {

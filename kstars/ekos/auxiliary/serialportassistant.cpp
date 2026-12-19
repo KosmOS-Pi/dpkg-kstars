@@ -90,7 +90,7 @@ void SerialPortAssistant::addDevicePage(const QSharedPointer<ISD::GenericDevice>
     QLabel *instructionsLabel = new QLabel(devicePage);
     instructionsLabel->setText(
         i18n("To assign a permanent designation to the device, you need to unplug the device from stellarmate "
-             "then replug it after 1 second. Click on the <b>Start Scan</b> to begin this procedure."));
+         "then replug it after 1 second. Click on the <b>Start Scan</b> to begin this procedure."));
     instructionsLabel->setWordWrap(true);
     layout->addWidget(instructionsLabel);
 
@@ -125,8 +125,8 @@ void SerialPortAssistant::addDevicePage(const QSharedPointer<ISD::GenericDevice>
     hardwareSlotC->setObjectName("hardwareSlot");
     hardwareSlotC->setToolTip(
         i18n("Assign the permanent name based on which physical port the device is plugged to in StellarMate. "
-             "This is useful to distinguish between two identical USB adapters. The device must <b>always</b> be "
-             "plugged into the same port for this to work."));
+         "This is useful to distinguish between two identical USB adapters. The device must <b>always</b> be "
+         "plugged into the same port for this to work."));
     actionsLayout->addItem(new QSpacerItem(10, 10, QSizePolicy::Preferred));
     actionsLayout->addWidget(startButton);
     actionsLayout->addWidget(skipButton);
@@ -305,7 +305,7 @@ void SerialPortAssistant::parseDevices()
     QJsonObject rule = jsonDoc.object();
 
     // Make sure we have valid vendor ID
-    if (rule.contains("ID_VENDOR_ID") == false || rule["ID_VENDOR_ID"].toString().count() != 4)
+    if (rule.contains("ID_VENDOR_ID") == false || rule["ID_VENDOR_ID"].toString().length() != 4)
     {
         KSNotification::error(
             i18n("Failed to detect any devices. Please make sure device is powered and connected to StellarMate via USB."));
@@ -371,7 +371,7 @@ bool SerialPortAssistant::addRule(const QJsonObject &rule)
         if (devicePort)
         {
             // Set port in device and then save config
-            devicePort->at(0)->setText(QString("/dev/%1").arg(rule["symlink"].toString()).toLatin1().constData());
+            devicePort[0].setText(QString("/dev/%1").arg(rule["symlink"].toString()).toLatin1().constData());
             m_CurrentDevice->sendNewProperty(devicePort);
             m_CurrentDevice->setConfig(SAVE_CONFIG);
             m_CurrentDevice->Connect();

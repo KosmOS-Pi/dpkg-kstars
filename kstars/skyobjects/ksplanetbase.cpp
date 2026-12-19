@@ -20,15 +20,15 @@
 #include "skycomponents/skymapcomposite.h"
 
 QVector<QColor> KSPlanetBase::planetColor = QVector<QColor>() << QColor("slateblue") << //Mercury
-        QColor("lightgreen") <<                     //Venus
-        QColor("red") <<                            //Mars
-        QColor("goldenrod") <<                      //Jupiter
-        QColor("khaki") <<                          //Saturn
-        QColor("lightseagreen") <<                  //Uranus
-        QColor("skyblue") <<                        //Neptune
-        QColor("grey") <<                           //Pluto
-        QColor("yellow") <<                         //Sun
-        QColor("white");                            //Moon
+    QColor("lightgreen") <<                     //Venus
+    QColor("red") <<                            //Mars
+    QColor("goldenrod") <<                      //Jupiter
+    QColor("khaki") <<                          //Saturn
+    QColor("lightseagreen") <<                  //Uranus
+    QColor("skyblue") <<                        //Neptune
+    QColor("grey") <<                           //Pluto
+    QColor("yellow") <<                         //Sun
+    QColor("white");                            //Moon
 
 const SkyObject::UID KSPlanetBase::UID_SOL_BIGOBJ   = 0;
 const SkyObject::UID KSPlanetBase::UID_SOL_ASTEROID = 1;
@@ -137,7 +137,7 @@ void KSPlanetBase::findPosition(const KSNumbers *num, const CachingDms *lat, con
         // Convert the tail size in km to angular tail size (degrees)
         comaAngSize = asin(physicalSize() / Rearth / AU_KM) * 60.0 * 180.0 / dms::PI;
         // Find the apparent length as projected on the celestial sphere (the comet's tail points away from the sun)
-        me->setComaAngSize(comaAngSize * fabs(sin(phase().radians())));
+        me->setComaAngSize(comaAngSize * std::abs(sin(phase().radians())));
     }
 }
 
@@ -281,7 +281,7 @@ double KSPlanetBase::labelOffset() const
 
 void KSPlanetBase::findPhase()
 {
-    if (2 * rsun()*rearth() == 0)
+    if (2 * rsun() * rearth() == 0)
     {
         Phase = std::numeric_limits<double>::quiet_NaN();
         return;

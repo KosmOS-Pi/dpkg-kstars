@@ -54,7 +54,7 @@ bool INDIDBus::stop(const QString &port)
 {
     QList<QSharedPointer<DriverInfo>> stopDrivers;
 
-    foreach (QSharedPointer<DriverInfo>di, DriverManager::Instance()->getDrivers())
+    for (auto di : DriverManager::Instance()->getDrivers())
     {
         if (di->getClientState() && QString::number(di->getPort()) == port)
             stopDrivers.append(di);
@@ -218,10 +218,15 @@ bool INDIDBus::sendProperty(const QString &device, const QString &property)
 {
     for (auto &oneDevice : INDIListener::devices())
     {
-        ClientManager *cm = oneDevice->getDeviceInfo()->getDriverInfo()->getClientManager();
-
         if (oneDevice->getDeviceName() == device)
         {
+            ClientManager *cm = oneDevice->getClientManager();
+            if (cm == nullptr)
+            {
+                qCWarning(KSTARS) << "Device" << device << "is no longer connected.";
+                return false;
+            }
+
             auto prop = oneDevice->getProperty(property.toLatin1());
             if (prop)
             {
@@ -376,7 +381,7 @@ bool INDIDBus::setText(const QString &device, const QString &property, const QSt
                 auto t = tp.findWidgetByName(textName.toLatin1());
                 if (t)
                 {
-                    t->setText(text.toLatin1());
+                    t->setText(text.toUtf8().constData());
                     return true;
                 }
 

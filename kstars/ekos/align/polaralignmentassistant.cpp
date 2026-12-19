@@ -78,6 +78,14 @@ PolarAlignmentAssistant::PolarAlignmentAssistant(Align *parent, const QSharedPoi
     // done button for manual slewing during polar alignment:
     connect(PAHManualDone, &QPushButton::clicked, this, &Ekos::PolarAlignmentAssistant::setPAHSlewDone);
 
+    // When the main Align "Stop" button fires an abort, make sure the PAH process is also
+    // cleanly stopped and all hardware (mount, PAC, solver) receives its abort command.
+    connect(m_AlignInstance, &Align::newStatus, this, [this](Ekos::AlignState state)
+    {
+        if (state == Ekos::ALIGN_ABORTED && m_PAHStage != PAH_IDLE)
+            stopPAHProcess();
+    });
+
     hemisphere = KStarsData::Instance()->geo()->lat()->Degrees() > 0 ? NORTH_HEMISPHERE : SOUTH_HEMISPHERE;
 
     label_PAHOrigErrorAz->setText("Az: ");
@@ -111,7 +119,7 @@ void PolarAlignmentAssistant::setEnabled(bool enabled)
 {
     QWidget::setEnabled(enabled);
 
-    emit PAHEnabled(enabled);
+    Q_EMIT PAHEnabled(enabled);
     if (enabled)
     {
         PAHWidgets->setToolTip(QString());
@@ -129,17 +137,9 @@ void PolarAlignmentAssistant::setEnabled(bool enabled)
 void PolarAlignmentAssistant::startSolver()
 {
     auto profiles = getDefaultAlignOptionsProfiles();
-    SSolver::Parameters parameters;
-    // Get solver parameters
-    // In case of exception, use first profile
-    try
-    {
-        parameters = profiles.at(Options::solveOptionsProfile());
-    }
-    catch (std::out_of_range const &)
-    {
-        parameters = profiles[0];
-    }
+    // The selected profile may be one of the user's own profiles, which are not among the defaults
+    const uint index = Options::solveOptionsProfile();
+    SSolver::Parameters parameters = index < static_cast<uint>(profiles.size()) ? profiles.at(index) : profiles.first();
 
     // Double search radius
     parameters.search_radius = parameters.search_radius * 2;
@@ -149,7 +149,7 @@ void PolarAlignmentAssistant::startSolver()
     connect(m_Solver.get(), &SolverUtils::done, this, &PolarAlignmentAssistant::solverDone, Qt::UniqueConnection);
 
     // Use the scale and position from the most recent solve.
-    m_Solver->useScale(Options::astrometryUseImageScale(), m_LastPixscale * 0.9, m_LastPixscale * 1.1);
+    m_Solver->useScale(Options::astrometryUseImageScale(), m_LastPixscale, m_LastPixscale);
     m_Solver->usePosition(true, m_LastRa, m_LastDec);
     m_Solver->setHealpix(m_IndexToUse, m_HealpixToUse);
     m_Solver->runSolver(m_ImageData);
@@ -185,14 +185,14 @@ void PolarAlignmentAssistant::solverDone(bool timedOut, bool success, const FITS
 
     if (timedOut)
     {
-        emit newLog(i18n("Refresh solver timed out: %1s", QString("%L1").arg(elapsedSeconds, 0, 'f', 1)));
-        emit captureAndSolve();
+        Q_EMIT newLog(i18n("Refresh solver timed out: %1s", QString("%L1").arg(elapsedSeconds, 0, 'f', 1)));
+        Q_EMIT captureAndSolve();
     }
     else if (!success)
     {
-        emit newLog(i18n("Refresh solver failed: %1s", QString("%L1").arg(elapsedSeconds, 0, 'f', 1)));
-        emit updatedErrorsChanged(-1, -1, -1);
-        emit captureAndSolve();
+        Q_EMIT newLog(i18n("Refresh solver failed: %1s", QString("%L1").arg(elapsedSeconds, 0, 'f', 1)));
+        Q_EMIT updatedErrorsChanged(-1, -1, -1);
+        Q_EMIT captureAndSolve();
     }
     else
     {
@@ -205,9 +205,9 @@ void PolarAlignmentAssistant::solverDone(bool timedOut, bool success, const FITS
         m_LastOrientation = solution.orientation;
         m_LastPixscale = solution.pixscale;
 
-        emit newLog(QString("Refresh solver success %1s: ra %2 dec %3 scale %4")
-                    .arg(elapsedSeconds, 0, 'f', 1).arg(ra, 0, 'f', 3)
-                    .arg(dec, 0, 'f', 3).arg(solution.pixscale));
+        Q_EMIT newLog(QString("Refresh solver success %1s: ra %2 dec %3 scale %4")
+                      .arg(elapsedSeconds, 0, 'f', 1).arg(ra, 0, 'f', 3)
+                      .arg(dec, 0, 'f', 3).arg(solution.pixscale));
 
         // RA is input in hours, not degrees!
         SkyPoint refreshCoords(ra / 15.0, dec);
@@ -221,12 +221,15 @@ void PolarAlignmentAssistant::solverDone(bool timedOut, bool success, const FITS
             // because wcsToPixel in updateTriangle() depends on the injectWCS being finished.
             m_AlignView->injectWCS(solution.orientation, ra, dec, solution.pixscale, eastToTheRight, false);
             updatePlateSolveTriangle(m_ImageData);
+            // Apply automatic PAC correction if enabled, or trigger the next capture.
+            checkAndApplyAutoCorrection(azError, altError);
+            return;
         }
         else
-            emit newLog(QString("Could not estimate mount rotation"));
+            Q_EMIT newLog(QString("Could not estimate mount rotation"));
     }
-    // Start the next refresh capture.
-    emit captureAndSolve();
+    // Start the next refresh capture (error estimation was not available).
+    Q_EMIT captureAndSolve();
 }
 
 void PolarAlignmentAssistant::updatePlateSolveTriangle(const QSharedPointer<FITSData> &image)
@@ -304,7 +307,7 @@ void rightArrow(QPainter *painter, int w, int h)
 void PolarAlignmentAssistant::drawArrows(double azError, double altError)
 {
     constexpr double minError = 20.0 / 3600.0;  // 20 arcsec
-    double absError = fabs(altError);
+    double absError = std::abs(altError);
 
     // these constants are worked out so a 10' error gives a size of 50
     // and a 1' error gives a size of 20.
@@ -328,7 +331,7 @@ void PolarAlignmentAssistant::drawArrows(double azError, double altError)
         upArrow(&altPainter, size, size);
     arrowAlt->setPixmap(altPixmap);
 
-    absError = fabs(azError);
+    absError = std::abs(azError);
     if (absError > largeErr)
         size = largeSize;
     else if (absError < smallErr)
@@ -418,8 +421,8 @@ void PolarAlignmentAssistant::updateRefreshDisplay(double azE, double altE)
     QString debugString = QString("PAA Refresh(%1): Corrected az: %2 alt: %4 total: %6")
                           .arg(refreshIteration).arg(azError.toDMSString())
                           .arg(altError.toDMSString()).arg(totalError.toDMSString());
-    emit newLog(debugString);
-    emit updatedErrorsChanged(totalError.Degrees(), azError.Degrees(), altError.Degrees());
+    Q_EMIT newLog(debugString);
+    Q_EMIT updatedErrorsChanged(totalError.Degrees(), azError.Degrees(), altError.Degrees());
 }
 
 void PolarAlignmentAssistant::processPAHRefresh()
@@ -459,8 +462,8 @@ void PolarAlignmentAssistant::processPAHRefresh()
                           .arg(refreshIteration).arg(correctionFrom.x()).arg(correctionFrom.y());
             qCDebug(KSTARS_EKOS_ALIGN) << debugString;
 
-            emit newAlignTableResult(Align::ALIGN_RESULT_FAILED);
-            emit captureAndSolve();
+            Q_EMIT newAlignTableResult(Align::ALIGN_RESULT_FAILED);
+            Q_EMIT captureAndSolve();
             return;
         }
 
@@ -485,8 +488,8 @@ void PolarAlignmentAssistant::processPAHRefresh()
                 if (clickedStarIndex >= 0)
                 {
                     setupCorrectionGraphics(QPointF(stars[clickedStarIndex].x, stars[clickedStarIndex].y));
-                    emit newCorrectionVector(QLineF(correctionFrom, correctionTo));
-                    emit newFrame(m_AlignView);
+                    Q_EMIT newCorrectionVector(QLineF(correctionFrom, correctionTo));
+                    Q_EMIT newFrame(m_AlignView);
                 }
             }
             else
@@ -560,11 +563,11 @@ void PolarAlignmentAssistant::processPAHRefresh()
         {
             debugString = QString("PAA Refresh(%1): Too few stars detected (%2)").arg(refreshIteration).arg(stars.size());
             qCDebug(KSTARS_EKOS_ALIGN) << debugString;
-            emit updatedErrorsChanged(-1, -1, -1);
+            Q_EMIT updatedErrorsChanged(-1, -1, -1);
         }
     }
     // Finally start the next capture
-    emit captureAndSolve();
+    Q_EMIT captureAndSolve();
 }
 
 bool PolarAlignmentAssistant::processSolverFailure()
@@ -577,14 +580,14 @@ bool PolarAlignmentAssistant::processSolverFailure()
             m_PAHStage == PAH_THIRD_SOLVE)
             && ++m_PAHRetrySolveCounter < 4)
     {
-        emit newLog(i18n("PAA: Solver failed, retrying."));
-        emit captureAndSolve();
+        Q_EMIT newLog(i18n("PAA: Solver failed, retrying."));
+        Q_EMIT captureAndSolve();
         return true;
     }
 
     if (m_PAHStage != PAH_IDLE)
     {
-        emit newLog(i18n("PAA: Stopping, solver failed too many times."));
+        Q_EMIT newLog(i18n("PAA: Stopping, solver failed too many times."));
         stopPAHProcess();
     }
 
@@ -597,7 +600,7 @@ void PolarAlignmentAssistant::setPAHStage(Stage stage)
     {
         m_PAHStage = stage;
         polarAlignWidget->updatePAHStage(stage);
-        emit newPAHStage(m_PAHStage);
+        Q_EMIT newPAHStage(m_PAHStage);
     }
 }
 
@@ -639,7 +642,7 @@ void PolarAlignmentAssistant::processMountRotation(const dms &ra, double settleD
     auto settle = [this, rotDoneMessage, settleDuration, nextCapture, nextSettle]()
     {
         m_CurrentTelescope->StopWE();
-        emit newLog(rotDoneMessage);
+        Q_EMIT newLog(rotDoneMessage);
 
         int settleDurationMsec = settleDuration;
 
@@ -651,7 +654,7 @@ void PolarAlignmentAssistant::processMountRotation(const dms &ra, double settleD
         setPAHStage(nextSettle);
         updateDisplay(m_PAHStage, getPAHMessage());
 
-        emit newLog(i18n("Settling..."));
+        Q_EMIT newLog(i18n("Settling..."));
         QTimer::singleShot(settleDurationMsec, [nextCapture, this]()
         {
             setPAHStage(nextCapture);
@@ -676,7 +679,7 @@ void PolarAlignmentAssistant::processMountRotation(const dms &ra, double settleD
                 if ( (traveledAngle < 0 && !goingWest) || (traveledAngle > 0 && goingWest))
                 {
                     m_CurrentTelescope->abort();
-                    emit newLog(i18n("Mount aborted. Reverse RA axis direction and try again."));
+                    Q_EMIT newLog(i18n("Mount aborted. Reverse RA axis direction and try again."));
                     stopPAHProcess();
                 }
                 // #2 Check if we travelled almost 90% of the desired rotation or more
@@ -704,12 +707,12 @@ bool PolarAlignmentAssistant::checkPAHForMeridianCrossing()
         dec -= 360;
 
     // Don't do this check within 2 degrees of the poles.
-    bool nearThePole = fabs(dec) > 88;
+    bool nearThePole = std::abs(dec) > 88;
     if (nearThePole)
         return false;
 
     double degreesPerSlew = pAHRotation->value();
-    bool closeToMeridian = fabs(hourAngle) < 2.0 * degreesPerSlew;
+    bool closeToMeridian = std::abs(hourAngle) < 2.0 * degreesPerSlew;
     bool goingWest = pAHDirection->currentIndex() == 0;
 
     // If the pier is on the east side (pointing west) and will slew west and is within 2 slews of the HA=0,
@@ -734,7 +737,7 @@ void PolarAlignmentAssistant::updateDisplay(Stage stage, const QString &message)
                 polarAlignWidget->updatePAHStage(stage);
                 PAHWidgets->setCurrentWidget(PAHManualRotatePage);
                 manualRotateText->setText(message);
-                emit newPAHMessage(message);
+                Q_EMIT newPAHMessage(message);
                 return;
             }
         // fall through
@@ -747,7 +750,7 @@ void PolarAlignmentAssistant::updateDisplay(Stage stage, const QString &message)
             polarAlignWidget->updatePAHStage(stage);
             PAHWidgets->setCurrentWidget(PAHMessagePage);
             PAHMessageText->setText(message);
-            emit newPAHMessage(message);
+            Q_EMIT newPAHMessage(message);
             break;
 
         default:
@@ -758,18 +761,29 @@ void PolarAlignmentAssistant::updateDisplay(Stage stage, const QString &message)
 
 void PolarAlignmentAssistant::startPAHProcess()
 {
+    // PAH can be started remotely (e.g. from EkosLive) while no mount is selected
+    if (m_CurrentTelescope == nullptr)
+    {
+        Q_EMIT newLog(i18n("Polar alignment requires a mount. Please select a mount in the optical train."));
+        return;
+    }
+
     qCInfo(KSTARS_EKOS_ALIGN) << QString("Starting Polar Alignment Assistant process %1 ...").arg(PAA_VERSION);
 
     auto executePAH = [ this ]()
     {
+        // The mount may have been removed while the meridian warning was displayed
+        if (m_CurrentTelescope == nullptr)
+            return;
+
         setPAHStage(PAH_FIRST_CAPTURE);
 
         if (Options::limitedResourcesMode())
-            emit newLog(i18n("Warning: Equatorial Grid Lines will not be drawn due to limited resources mode."));
+            Q_EMIT newLog(i18n("Warning: Equatorial Grid Lines will not be drawn due to limited resources mode."));
 
         if (m_CurrentTelescope->hasAlignmentModel())
         {
-            emit newLog(i18n("Clearing mount Alignment Model..."));
+            Q_EMIT newLog(i18n("Clearing mount Alignment Model..."));
             m_CurrentTelescope->clearAlignmentModel();
         }
 
@@ -796,7 +810,7 @@ void PolarAlignmentAssistant::startPAHProcess()
         m_AlignView->setCorrectionParams(QPointF(), QPointF(), QPointF());
 
         m_PAHRetrySolveCounter = 0;
-        emit captureAndSolve();
+        Q_EMIT captureAndSolve();
     };
 
     // Right off the bat, check if this alignment might cause a pier crash.
@@ -837,8 +851,16 @@ void PolarAlignmentAssistant::stopPAHProcess()
     qCInfo(KSTARS_EKOS_ALIGN) << "Stopping Polar Alignment Assistant process...";
 
 
-    if (m_CurrentTelescope && m_CurrentTelescope->isInMotion())
+    if (m_CurrentTelescope  && m_CurrentTelescope->isInMotion())
         m_CurrentTelescope->abort();
+
+    // Abort any in-progress PAC correction.
+    if (m_PAC)
+        m_PAC->abortCorrection();
+
+    // Stop the PAH's own internal plate-solve refresh solver if it is running.
+    if (m_Solver)
+        m_Solver->abort();
 
     setPAHStage(PAH_IDLE);
     polarAlignWidget->updatePAHStage(m_PAHStage);
@@ -847,20 +869,24 @@ void PolarAlignmentAssistant::stopPAHProcess()
     PAHStopB->setEnabled(false);
     PAHRefreshB->setEnabled(true);
     PAHWidgets->setCurrentWidget(PAHIntroPage);
-    emit newPAHMessage(introText->text());
+    Q_EMIT newPAHMessage(introText->text());
 
     m_AlignView->reset();
     m_AlignView->setRefreshEnabled(false);
 
-    emit newFrame(m_AlignView);
+    Q_EMIT newFrame(m_AlignView);
     disconnect(m_AlignView.get(), &AlignView::trackingStarSelected, this,
                &Ekos::PolarAlignmentAssistant::setPAHCorrectionOffset);
     disconnect(m_AlignView.get(), &AlignView::newCorrectionVector, this, &Ekos::PolarAlignmentAssistant::newCorrectionVector);
 
+    // Reset auto-correction state on stop.
+    m_AutoCorrectionActive = false;
+    m_CorrectionTimerStarted = false;
+
     if (Options::pAHAutoPark())
     {
         m_CurrentTelescope->park();
-        emit newLog(i18n("Parking the mount..."));
+        Q_EMIT newLog(i18n("Parking the mount..."));
     }
 }
 
@@ -903,8 +929,8 @@ void PolarAlignmentAssistant::rotatePAH()
     m_CurrentTelescope->MoveWE(westMeridian ? ISD::Mount::MOTION_WEST : ISD::Mount::MOTION_EAST,
                                ISD::Mount::MOTION_START);
 
-    emit newLog(i18n("Please wait until mount completes rotating to RA (%1) DE (%2)", targetPAH.ra().toHMSString(),
-                     targetPAH.dec().toDMSString()));
+    Q_EMIT newLog(i18n("Please wait until mount completes rotating to RA (%1) DE (%2)", targetPAH.ra().toHMSString(),
+                       targetPAH.dec().toDMSString()));
 }
 
 void PolarAlignmentAssistant::setupCorrectionGraphics(const QPointF &pixel)
@@ -951,7 +977,7 @@ bool PolarAlignmentAssistant::calculatePAHError()
 
     if (!polarAlign.findAxis())
     {
-        emit newLog(i18n("PAA: Failed to find RA Axis center."));
+        Q_EMIT newLog(i18n("PAA: Failed to find RA Axis center."));
         stopPAHProcess();
         return false;
     }
@@ -969,7 +995,7 @@ bool PolarAlignmentAssistant::calculatePAHError()
     QString msg = QString("%1. Azimuth: %2  Altitude: %3")
                   .arg(polarError.toDMSString()).arg(azError.toDMSString())
                   .arg(altError.toDMSString());
-    emit newLog(QString("Polar Alignment Error: %1").arg(msg));
+    Q_EMIT newLog(QString("Polar Alignment Error: %1").arg(msg));
 
     polarAlign.setMaxPixelSearchRange(polarError.Degrees() + 1);
 
@@ -993,12 +1019,13 @@ bool PolarAlignmentAssistant::calculatePAHError()
     }
 
     connect(m_AlignView.get(), &AlignView::trackingStarSelected, this, &Ekos::PolarAlignmentAssistant::setPAHCorrectionOffset);
-    emit polarResultUpdated(QLineF(correctionFrom, correctionTo), polarError.Degrees(), azError.Degrees(), altError.Degrees());
+    Q_EMIT polarResultUpdated(QLineF(correctionFrom, correctionTo), polarError.Degrees(), azError.Degrees(),
+                              altError.Degrees());
 
     connect(m_AlignView.get(), &AlignView::newCorrectionVector, this, &Ekos::PolarAlignmentAssistant::newCorrectionVector,
             Qt::UniqueConnection);
     syncCorrectionVector();
-    emit newFrame(m_AlignView);
+    Q_EMIT newFrame(m_AlignView);
 
     return true;
 }
@@ -1007,7 +1034,7 @@ void PolarAlignmentAssistant::syncCorrectionVector()
 {
     if (pAHRefreshAlgorithm->currentIndex() == PLATE_SOLVE_ALGORITHM)
         return;
-    emit newCorrectionVector(QLineF(correctionFrom, correctionTo));
+    Q_EMIT newCorrectionVector(QLineF(correctionFrom, correctionTo));
     m_AlignView->setCorrectionParams(correctionFrom, correctionTo, correctionAltTo);
 }
 
@@ -1022,29 +1049,29 @@ void PolarAlignmentAssistant::setPAHCorrectionOffset(int x, int y)
 {
     if (m_PAHStage == PAH_REFRESH)
     {
-        emit newLog(i18n("Polar-alignment star cannot be updated during refresh phase as it might affect error measurements."));
+        Q_EMIT newLog(i18n("Polar-alignment star cannot be updated during refresh phase as it might affect error measurements."));
     }
     else
     {
         setupCorrectionGraphics(QPointF(x, y));
-        emit newCorrectionVector(QLineF(correctionFrom, correctionTo));
-        emit newFrame(m_AlignView);
+        Q_EMIT newCorrectionVector(QLineF(correctionFrom, correctionTo));
+        Q_EMIT newFrame(m_AlignView);
     }
 }
 
 void PolarAlignmentAssistant::setPAHSlewDone()
 {
-    emit newPAHMessage("Manual slew done.");
+    Q_EMIT newPAHMessage("Manual slew done.");
     switch(m_PAHStage)
     {
         case PAH_FIRST_ROTATE :
             setPAHStage(PAH_SECOND_CAPTURE);
-            emit newLog(i18n("First manual rotation done."));
+            Q_EMIT newLog(i18n("First manual rotation done."));
             updateDisplay(m_PAHStage, getPAHMessage());
             break;
         case PAH_SECOND_ROTATE :
             setPAHStage(PAH_THIRD_CAPTURE);
-            emit newLog(i18n("Second manual rotation done."));
+            Q_EMIT newLog(i18n("Second manual rotation done."));
             updateDisplay(m_PAHStage, getPAHMessage());
             break;
         default :
@@ -1061,12 +1088,27 @@ void PolarAlignmentAssistant::startPAHRefreshProcess()
     refreshIteration = 0;
     imageNumber = 0;
     m_NumHealpixFailures = 0;
+    // During refresh the user is actively turning altitude/azimuth knobs, so the
+    // telescope's pointing shifts between captures.  The healpix cell recorded from
+    // the 3rd PAH capture may no longer contain the new field centre, causing the
+    // first two solves to fail (see MAX_NUM_HEALPIX_FAILURES logic in solverDone).
+    // Reset to -1 so prepareSolver() uses setIndexFolderPaths() (all index files)
+    // from the very first refresh attempt.  Once a refresh solve succeeds the
+    // correct healpix is re-populated automatically via getSolutionHealpix().
+    m_IndexToUse   = -1;
+    m_HealpixToUse = -1;
+
+    // Reset automatic PAC correction state for new refresh session.
+    m_CorrectionTimerStarted  = false;
+    m_PACMotionMs             = 0;
+    m_AutoCorrectionActive    = false;
+    m_PACPlanner.reset();
 
     setPAHStage(PAH_REFRESH);
     polarAlignWidget->updatePAHStage(m_PAHStage);
     auto message = getPAHMessage();
     refreshText->setText(message);
-    emit newPAHMessage(message);
+    Q_EMIT newPAHMessage(message);
 
     PAHRefreshB->setEnabled(false);
 
@@ -1080,7 +1122,7 @@ void PolarAlignmentAssistant::startPAHRefreshProcess()
     Options::setAutoWCS(false);
 
     // We for refresh, just capture really
-    emit captureAndSolve();
+    Q_EMIT captureAndSolve();
 }
 
 void PolarAlignmentAssistant::processPAHStage(double orientation, double ra, double dec, double pixscale,
@@ -1088,7 +1130,7 @@ void PolarAlignmentAssistant::processPAHStage(double orientation, double ra, dou
 {
     if (m_PAHStage == PAH_FIND_CP)
     {
-        emit newLog(
+        Q_EMIT newLog(
             i18n("Mount is synced to celestial pole. You can now continue Polar Alignment Assistant procedure."));
         setPAHStage(PAH_FIRST_CAPTURE);
         polarAlignWidget->updatePAHStage(m_PAHStage);
@@ -1108,7 +1150,7 @@ void PolarAlignmentAssistant::processPAHStage(double orientation, double ra, dou
         bool doWcs = (m_PAHStage == PAH_THIRD_SOLVE) || !Options::limitedResourcesMode();
         if (doWcs)
         {
-            emit newLog(i18n("Please wait while WCS data is processed..."));
+            Q_EMIT newLog(i18n("Please wait while WCS data is processed..."));
             PAHMessageText->setText(
                 m_PAHStage == PAH_FIRST_SOLVE
                 ? "Calculating WCS for the first image...</p>"
@@ -1139,7 +1181,7 @@ void PolarAlignmentAssistant::setImageData(const QSharedPointer<FITSData> &image
 
 void PolarAlignmentAssistant::setWCSToggled(bool result)
 {
-    emit newLog(i18n("WCS data processing is complete."));
+    Q_EMIT newLog(i18n("WCS data processing is complete."));
 
     disconnect(m_AlignView.get(), &AlignView::wcsToggled, this, &Ekos::PolarAlignmentAssistant::setWCSToggled);
 
@@ -1148,8 +1190,8 @@ void PolarAlignmentAssistant::setWCSToggled(bool result)
         // We need WCS to be synced first
         if (result == false && m_AlignInstance->wcsSynced() == true)
         {
-            emit newLog(i18n("WCS info is now valid. Capturing next frame..."));
-            emit captureAndSolve();
+            Q_EMIT newLog(i18n("WCS info is now valid. Capturing next frame..."));
+            Q_EMIT captureAndSolve();
             return;
         }
 
@@ -1162,7 +1204,7 @@ void PolarAlignmentAssistant::setWCSToggled(bool result)
         {
             msg = QString("Please rotate your mount about %1 deg in RA")
                   .arg(pAHRotation->value());
-            emit newLog(msg);
+            Q_EMIT newLog(msg);
         }
         updateDisplay(m_PAHStage, msg);
 
@@ -1177,7 +1219,7 @@ void PolarAlignmentAssistant::setWCSToggled(bool result)
         {
             msg = QString("Please rotate your mount about %1 deg in RA")
                   .arg(pAHRotation->value());
-            emit newLog(msg);
+            Q_EMIT newLog(msg);
         }
         updateDisplay(m_PAHStage, msg);
 
@@ -1190,7 +1232,7 @@ void PolarAlignmentAssistant::setWCSToggled(bool result)
         // Critical error
         if (result == false)
         {
-            emit newLog(i18n("Failed to process World Coordinate System: %1. Try again.", m_ImageData->getLastError()));
+            Q_EMIT newLog(i18n("Failed to process World Coordinate System: %1. Try again.", m_ImageData->getLastError()));
             return;
         }
 
@@ -1204,11 +1246,11 @@ void PolarAlignmentAssistant::setWCSToggled(bool result)
             polarAlignWidget->updatePAHStage(m_PAHStage);
             PAHWidgets->setCurrentWidget(PAHRefreshPage);
             refreshText->setText(getPAHMessage());
-            emit newPAHMessage(getPAHMessage());
+            Q_EMIT newPAHMessage(getPAHMessage());
         }
         else
         {
-            emit newLog(i18n("PAA: Failed to find the RA axis. Quitting."));
+            Q_EMIT newLog(i18n("PAA: Failed to find the RA axis. Quitting."));
             stopPAHProcess();
         }
     }
@@ -1283,13 +1325,13 @@ void PolarAlignmentAssistant::setPAHRefreshAlgorithm(RefreshAlgorithm value)
             && !starCorrespondencePAH.size())
     {
         pAHRefreshAlgorithm->setCurrentIndex(PLATE_SOLVE_ALGORITHM);
-        emit newLog(i18n("Cannot change to MoveStar algorithm once refresh has begun"));
+        Q_EMIT newLog(i18n("Cannot change to MoveStar algorithm once refresh has begun"));
         return;
     }
     if (m_PAHStage == PAH_REFRESH || m_PAHStage == PAH_STAR_SELECT)
     {
         refreshText->setText(getPAHMessage());
-        emit newPAHMessage(getPAHMessage());
+        Q_EMIT newPAHMessage(getPAHMessage());
     }
 
     showUpdatedError((value == PLATE_SOLVE_ALGORITHM) ||
@@ -1299,6 +1341,129 @@ void PolarAlignmentAssistant::setPAHRefreshAlgorithm(RefreshAlgorithm value)
     else
         m_AlignView->setCorrectionParams(correctionFrom, correctionTo, correctionAltTo);
 
+}
+
+void PolarAlignmentAssistant::setCurrentPAC(ISD::PAC *pac)
+{
+    if (m_PAC == pac)
+        return;
+
+    // Disconnect from the old device if any.
+    if (m_PAC)
+        disconnect(m_PAC, &ISD::PAC::newStatus, this, &PolarAlignmentAssistant::onPACStatusChanged);
+
+    m_PAC = pac;
+
+    // Connect to the new device if valid.
+    if (m_PAC)
+    {
+        connect(m_PAC, &ISD::PAC::newStatus, this, &PolarAlignmentAssistant::onPACStatusChanged,
+                Qt::UniqueConnection);
+        Q_EMIT newLog(i18n("PAC: Polar Alignment Corrector connected."));
+    }
+}
+
+void PolarAlignmentAssistant::onPACStatusChanged(ISD::PAC::Status status)
+{
+    if (m_PAHStage != PAH_REFRESH)
+        return;
+
+    switch (status)
+    {
+        case ISD::PAC::PAC_CORRECTING:
+            // Axes are moving – log progress and wait for PAC_CORRECTED or PAC_ERROR.
+            Q_EMIT newLog(i18n("PAC: Correction in progress – adjusting azimuth and altitude axes..."));
+            break;
+
+        case ISD::PAC::PAC_CORRECTED:
+            if (m_AutoCorrectionActive)
+                m_PACMotionMs += m_PACMotionTimer.elapsed();
+            m_AutoCorrectionActive = false;
+            Q_EMIT newLog(i18n("PAC: Correction applied. Capturing next image to verify alignment..."));
+            Q_EMIT captureAndSolve();
+            break;
+
+        case ISD::PAC::PAC_ERROR:
+            m_AutoCorrectionActive = false;
+            Q_EMIT newLog(i18n("PAC: Correction failed. Stopping polar alignment."));
+            stopPAHProcess();
+            break;
+
+        default:
+            break;
+    }
+}
+
+void PolarAlignmentAssistant::checkAndApplyAutoCorrection(double azError, double altError)
+{
+    // If automatic PAC correction is not enabled, just request the next capture.
+    if (!Options::pAHAutoPACCorrection() || m_PAC == nullptr)
+    {
+        Q_EMIT captureAndSolve();
+        return;
+    }
+
+    // Start the timeout clock on the very first correction attempt.
+    if (!m_CorrectionTimerStarted)
+    {
+        m_CorrectionTimer.start();
+        m_CorrectionTimerStarted = true;
+    }
+
+    // Total error in arcminutes.
+    const double totalErrorArcMin = hypot(azError, altError) * 60.0;
+
+    // Check success threshold.
+    if (totalErrorArcMin <= Options::pAHSuccessThreshold())
+    {
+        Q_EMIT newLog(i18n("PAC: Polar alignment successful! Total error %1' is within threshold %2'.",
+                           QString::number(totalErrorArcMin, 'f', 1),
+                           QString::number(Options::pAHSuccessThreshold(), 'f', 1)));
+        stopPAHProcess();
+        return;
+    }
+
+    // Check correction timeout. Time spent moving the PAC is not counted, only capturing and solving.
+    const qint64 timeoutMs = static_cast<qint64>(Options::pAHCorrectionTimeout()) * 1000;
+    if (m_CorrectionTimer.elapsed() - m_PACMotionMs >= timeoutMs)
+    {
+        Q_EMIT newLog(i18n("PAC: Correction timeout (%1s) reached. Total error is %2'. Stopping.",
+                           Options::pAHCorrectionTimeout(),
+                           QString::number(totalErrorArcMin, 'f', 1)));
+        stopPAHProcess();
+        return;
+    }
+
+    // Decide between a correction, a confirmation solve and a stop.
+    const auto plan = m_PACPlanner.next(azError, altError, Options::pAHSuccessThreshold(),
+                                        Options::pAHAutoChangeDirection());
+    for (const auto &message : plan.messages)
+        Q_EMIT newLog(message);
+
+    switch (plan.action)
+    {
+        case PACCorrectionPlanner::STOP_NO_IMPROVEMENT:
+            stopPAHProcess();
+            return;
+
+        case PACCorrectionPlanner::CONFIRM:
+        case PACCorrectionPlanner::NOTHING_TO_CORRECT:
+            Q_EMIT captureAndSolve();
+            return;
+
+        case PACCorrectionPlanner::SEND_CORRECTION:
+            break;
+    }
+
+    // Command the PAC to apply the correction.
+    m_AutoCorrectionActive = true;
+    Q_EMIT newLog(i18n("PAC: Commanding corrector – Az: %1'  Alt: %2'  Total: %3'",
+                       QString::number(plan.azError  * 60.0, 'f', 1),
+                       QString::number(plan.altError * 60.0, 'f', 1),
+                       QString::number(totalErrorArcMin,  'f', 1)));
+    m_PACMotionTimer.start();
+    m_PAC->startCorrection(plan.azError, plan.altError);
+    // The next captureAndSolve() will be emitted by onPACStatusChanged() when PAC_CORRECTED fires.
 }
 
 }

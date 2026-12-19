@@ -84,8 +84,8 @@ void CaptureCountsWidget::updateExposureProgress(const QSharedPointer<Ekos::Sequ
     const double remaining = job->getExposeLeft();
 
     // changes recognized only if the difference is at least one second (since we update once a second)
-    imageCounts[trainname].changed = fabs(total - imageCounts[trainname].totalTime) >= 1.0 ||
-                                     fabs(remaining - imageCounts[trainname].remainingTime) >= 1.0;
+    imageCounts[trainname].changed = std::abs(total - imageCounts[trainname].totalTime) >= 1.0 ||
+                                     std::abs(remaining - imageCounts[trainname].remainingTime) >= 1.0;
     imageCounts[trainname].totalTime = total;
     imageCounts[trainname].remainingTime = remaining;
 
@@ -97,6 +97,11 @@ void CaptureCountsWidget::updateDownloadProgress(double timeLeft, const QString 
     imageCounts[trainname].countDown.setHMS(0, 0, 0);
     imageCounts[trainname].countDown = imageCounts[trainname].countDown.addSecs(int(std::ceil(timeLeft)));
     frameRemainingTime->setText(imageCounts[trainname].countDown.toString("hh:mm:ss"));
+}
+
+void CaptureCountsWidget::shareCaptureProcess(Ekos::Capture *process)
+{
+    m_captureProcess = process;
 }
 
 void CaptureCountsWidget::shareSchedulerState(QSharedPointer<Ekos::SchedulerModuleState> state)
@@ -129,7 +134,10 @@ void CaptureCountsWidget::updateCaptureCountDown(int delta)
         overallRemainingTime->setText(totalCounts[m_currentTrainName].countDown.toString("hh:mm:ss"));
         gr_overallRemainingTime->setText(overallRemainingTime->text());
     }
-    if (!m_captureProcess->isActiveJobPreview() && isCaptureActive(m_currentTrainName))
+    // Guard against a missing Capture module: the countdown timer can fire before shareCaptureProcess()
+    // is called, or after the Capture module has been torn down during a driver restart. Dereferencing
+    // it here causes SIGSEGV deep inside Capture::mainCamera().
+    if (m_captureProcess != nullptr && !m_captureProcess->isActiveJobPreview() && isCaptureActive(m_currentTrainName))
     {
         jobRemainingTime->setText(jobCounts[m_currentTrainName].countDown.toString("hh:mm:ss"));
         sequenceRemainingTime->setText(sequenceCounts[m_currentTrainName].countDown.toString("hh:mm:ss"));
@@ -225,6 +233,10 @@ void CaptureCountsWidget::updateCaptureStatus(Ekos::CaptureState status, bool is
     totalCounts[trainname].remainingTime = 0;
     // update the attribute whether the current capture is a preview
     m_isPreview = isPreview;
+
+    // the Capture module is gone once Ekos removed the devices
+    if (m_captureProcess == nullptr)
+        return;
 
     // find the corresponding camera
     QSharedPointer<Ekos::Camera> selected_cam;

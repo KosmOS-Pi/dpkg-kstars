@@ -12,3 +12,18 @@ if (TARGET ERFA::ERFA)
 endif()
 ADD_TEST( NAME TestStarobject COMMAND test_starobject )
 SET_TESTS_PROPERTIES( TestStarobject PROPERTIES LABELS "stable")
+
+ADD_EXECUTABLE( test_starcatalogs test_starcatalogs.cpp )
+TARGET_LINK_LIBRARIES( test_starcatalogs ${TEST_LIBRARIES} )
+ADD_TEST( NAME TestStarCatalogs COMMAND test_starcatalogs )
+SET_TESTS_PROPERTIES( TestStarCatalogs PROPERTIES LABELS "stable")
+
+ADD_EXECUTABLE( test_satellitegroup test_satellitegroup.cpp )
+TARGET_LINK_LIBRARIES( test_satellitegroup ${TEST_LIBRARIES} )
+ADD_TEST( NAME TestSatelliteGroup COMMAND test_satellitegroup )
+SET_TESTS_PROPERTIES( TestSatelliteGroup PROPERTIES LABELS "stable")
+
+ADD_EXECUTABLE( test_satellite test_satellite.cpp )
+TARGET_LINK_LIBRARIES( test_satellite ${TEST_LIBRARIES} )
+ADD_TEST( NAME TestSatellite COMMAND test_satellite )
+SET_TESTS_PROPERTIES( TestSatellite PROPERTIES LABELS "stable")

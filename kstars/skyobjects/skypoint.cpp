@@ -22,6 +22,7 @@
 
 #include <QDebug>
 
+#include <algorithm>
 #include <cmath>
 
 
@@ -215,7 +216,8 @@ void SkyPoint::findEcliptic(const CachingDms *Obliquity, dms &EcLong, dms &EcLat
     double ELongRad = atan2(ycosDec, cosDec * cosRA);
     EcLong.setRadians(ELongRad);
     EcLong.reduceToRange(dms::ZERO_TO_2PI);
-    EcLat.setRadians(asin(sinDec * cosOb - cosDec * sinOb * sinRA)); // FIXME: Haversine
+    // Clamp: round-off can push the argument marginally outside [-1, 1] (asin would return NaN).
+    EcLat.setRadians(asin(std::clamp(sinDec * cosOb - cosDec * sinOb * sinRA, -1.0, 1.0))); // FIXME: Haversine
 }
 
 void SkyPoint::setFromEcliptic(const CachingDms *Obliquity, const dms &EcLong, const dms &EcLat)
@@ -233,11 +235,10 @@ void SkyPoint::setFromEcliptic(const CachingDms *Obliquity, const dms &EcLong, c
     RA.reduceToRange(dms::ZERO_TO_2PI);
     // Dec.setUsing_asin(sinDec);
 
-    // Use Haversine to set declination
-    Dec.setRadians(dms::PI / 2.0 - 2.0 * asin(sqrt(0.5 * (
-                       1.0 - sinLat * cosObliq
-                       - cosLat * sinObliq * sinLong
-                   ))));
+    // Use Haversine to set declination. The haversine is mathematically in [0, 1], but at (or extremely
+    // close to) a celestial pole round-off can make it slightly negative, and sqrt() would return NaN.
+    const double haversine = 0.5 * (1.0 - sinLat * cosObliq - cosLat * sinObliq * sinLong);
+    Dec.setRadians(dms::PI / 2.0 - 2.0 * asin(sqrt(std::clamp(haversine, 0.0, 1.0))));
 }
 
 void SkyPoint::precess(const KSNumbers *num)
@@ -280,7 +281,7 @@ SkyPoint SkyPoint::deprecess(const KSNumbers *num, long double epoch)
     long double now = num->julianDay();
     p1.precessFromAnyEpoch(now, epoch);
     if ((std::isnan(RA0.Degrees()) || std::isnan(Dec0.Degrees())) ||
-            (!std::isnan(Dec0.Degrees()) && fabs(Dec0.Degrees()) > 90.0))
+            (!std::isnan(Dec0.Degrees()) && std::abs(Dec0.Degrees()) > 90.0))
     {
         // We have invalid RA0 and Dec0, so set them if epoch = J2000. Otherwise, do not touch.
         if (epoch == J2000L)
@@ -295,7 +296,7 @@ SkyPoint SkyPoint::deprecess(const KSNumbers *num, long double epoch)
 void SkyPoint::nutate(const KSNumbers *num, const bool reverse)
 {
     //Step 2: Nutation
-    if (fabs(Dec.Degrees()) < 80.0) //approximate method
+    if (std::abs(Dec.Degrees()) < 80.0) //approximate method
     {
         double cosRA, sinRA, cosDec, sinDec, tanDec;
         double cosOb, sinOb;
@@ -322,7 +323,8 @@ void SkyPoint::nutate(const KSNumbers *num, const bool reverse)
         // code lifted from libnova ln_get_equ_nut, tailored to our needs
         // with the option to add or remove nutation
         struct ln_nutation nut;
-        ln_get_nutation (num->julianDay(), &nut); // FIXME: Is this cached, or is it a slow call? If it is slow, we should move it to KSNumbers
+        ln_get_nutation (num->julianDay(),
+                         &nut); // FIXME: Is this cached, or is it a slow call? If it is slow, we should move it to KSNumbers
 
         double nut_ecliptic = ln_deg_to_rad(nut.ecliptic + nut.obliquity);
         sinOb = sin(nut_ecliptic);
@@ -398,7 +400,7 @@ SkyPoint SkyPoint::moveAway(const SkyPoint &from, double dist) const
         return *this;
     }
 
-    double dst = fabs(dist * dms::DegToRad / 3600.0); // In radian
+    double dst = std::abs(dist * dms::DegToRad / 3600.0); // In radian
 
     // Compute the bearing angle w.r.t. the RA axis ("latitude")
     CachingDms dRA(ra() - from.ra());
@@ -438,7 +440,7 @@ bool SkyPoint::checkBendLight()
     }
 
     // TODO: This can be optimized further. We only need a ballpark estimate of the distance to the sun to start with.
-    return (fabs(angularDistanceTo(static_cast<const SkyPoint *>(m_Sun)).Degrees()) <=
+    return (std::abs(angularDistanceTo(static_cast<const SkyPoint *>(m_Sun)).Degrees()) <=
             maxAngle.Degrees()); // NOTE: dynamic_cast is slow and not important here.
 }
 
@@ -502,7 +504,7 @@ void SkyPoint::aberrate(const KSNumbers *num, bool reverse)
     double K = num->constAberr().Degrees(); //constant of aberration
     double e = num->earthEccentricity(); // eccentricity of Earth's orbit
 
-    if (fabs(Dec.Degrees()) < 80.0)
+    if (std::abs(Dec.Degrees()) < 80.0)
     {
 
         double cosRA, sinRA, cosDec, sinDec;
@@ -937,7 +939,7 @@ dms SkyPoint::angularDistanceTo(const SkyPoint *sp, double *const positionAngle)
     double aux = havd + (sp->dec().cos()) * dec().cos() * hava;
 
     dms angDist;
-    angDist.setRadians(2. * fabs(asin(sqrt(aux))));
+    angDist.setRadians(2. * std::abs(asin(sqrt(aux))));
 
     if (positionAngle)
     {
@@ -1064,7 +1066,7 @@ double SkyPoint::vTopocentric(double vgeo, double vsite[3])
 
 bool SkyPoint::checkCircumpolar(const dms *gLat) const
 {
-    return fabs(dec().Degrees()) > (90 - fabs(gLat->Degrees()));
+    return std::abs(dec().Degrees()) > (90 - std::abs(gLat->Degrees()));
 }
 
 dms SkyPoint::altRefracted() const
@@ -1120,7 +1122,7 @@ double SkyPoint::unrefract(const double alt, bool conditional)
         (refract(h0) -
          h0); // It's probably okay to add h0 in refract() and subtract it here, since refract() is called way more frequently.
 
-    while (fabs(h1 - h0) > 1e-4)
+    while (std::abs(h1 - h0) > 1e-4)
     {
         h0 = h1;
         h1 = alt - (refract(h0) - h0);

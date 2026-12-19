@@ -91,7 +91,7 @@ class DefectMap : public QObject
         }
 
         void filterPixels();
-    signals:
+    Q_SIGNALS:
         //        void hotPixelsUpdated(const BadPixelSet::const_iterator &start, const BadPixelSet::const_iterator &end);
         //        void coldPixelsUpdated(const BadPixelSet::const_iterator &start, const BadPixelSet::const_iterator &end);
         void pixelsUpdated(uint32_t hotPixelsCount, uint32_t coldPixelsCount);
@@ -102,6 +102,9 @@ class DefectMap : public QObject
         double calculateSigma(uint8_t aggressiveness);
         template <typename T>
         void initBadPixelsInternal(double hotPixelThreshold, double coldPixelThreshold);
+
+        // At most 1% of the pixels of the dark, but at least this many, are kept as hot and as cold candidates
+        static constexpr size_t MinimumCandidates {1000};
 
         BadPixelSet m_ColdPixels, m_HotPixels;
         BadPixelSet::const_iterator m_ColdPixelsThreshold, m_HotPixelsThreshold;
@@ -115,4 +118,3 @@ class DefectMap : public QObject
         QSharedPointer<FITSData> m_DarkData;
 
 };
-

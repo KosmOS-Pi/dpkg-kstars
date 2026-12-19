@@ -38,6 +38,7 @@ class QueueExecutor : public QObject
         bool start();
         void pause();
         void resume();
+        // Both abort the running action (TaskAction::abort()), so that it sends nothing after the queue stopped
         void stop();
         void abort();
 
@@ -60,7 +61,7 @@ class QueueExecutor : public QObject
             return m_currentAction;
         }
 
-    signals:
+    Q_SIGNALS:
         void started();
         void paused();
         void resumed();
@@ -79,7 +80,7 @@ class QueueExecutor : public QObject
         void progress(int percent, const QString &message);
         void newLog(const QString &message);
 
-    private slots:
+    private Q_SLOTS:
         void executeNext();
         void onItemStatusChanged(QueueItem::Status status);
         void onActionStatusChanged(TaskAction::Status status);
@@ -98,6 +99,8 @@ class QueueExecutor : public QObject
         TaskAction *m_currentAction = nullptr;
         int m_currentActionIndex = -1;
 
+        quint64 m_actionGeneration = 0;
+        bool m_stopping = false;
         bool m_running = false;
         bool m_paused = false;
         bool m_abortRequested = false;

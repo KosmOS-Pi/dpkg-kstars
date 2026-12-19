@@ -51,7 +51,7 @@ Mount::Mount(GenericDevice *parent) : ConcreteDevice(parent)
         if (isConnected())
         {
             currentCoords.EquatorialToHorizontal(KStarsData::Instance()->lst(), KStarsData::Instance()->geo()->lat());
-            emit newCoords(currentCoords, pierSide(), hourAngle());
+            Q_EMIT newCoords(currentCoords, pierSide(), hourAngle());
         }
     });
 
@@ -127,9 +127,11 @@ void Mount::registerProperty(INDI::Property prop)
         if (currentSide != m_PierSide)
         {
             m_PierSide = static_cast<PierSide>(currentSide);
-            emit pierSideChanged(m_PierSide);
+            Q_EMIT pierSideChanged(m_PierSide);
         }
     }
+    else if (prop.isNameMatch("TELESCOPE_MOUNT_TYPE"))
+        updateMountType(prop);
     else if (prop.isNameMatch("TELESCOPE_PARK"))
         updateParkStatus();
     else if (prop.isNameMatch("TELESCOPE_TRACK_STATE"))
@@ -200,15 +202,15 @@ void Mount::updateJ2000Coordinates(SkyPoint *coords)
 
 void ISD::Mount::updateTarget()
 {
-    emit newTarget(currentCoords);
+    Q_EMIT newTarget(currentCoords);
     double maxrad = 0.1;
     currentObject = KStarsData::Instance()->skyComposite()->objectNearest(&currentCoords, maxrad);
     if (currentObject)
-        emit newTargetName(currentObject->name());
+        Q_EMIT newTargetName(currentObject->name());
     // If there is no object, we must clear target as it might give wrong
     // indication we are still on it.
     else
-        emit newTargetName(QString());
+        Q_EMIT newTargetName(QString());
 }
 
 void Mount::processNumber(INDI::Property prop)
@@ -348,9 +350,11 @@ void Mount::processSwitch(INDI::Property prop)
         if (currentSide != m_PierSide)
         {
             m_PierSide = static_cast<PierSide>(currentSide);
-            emit pierSideChanged(m_PierSide);
+            Q_EMIT pierSideChanged(m_PierSide);
         }
     }
+    else if (svp->isNameMatch("TELESCOPE_MOUNT_TYPE"))
+        updateMountType(prop);
     else if (svp->isNameMatch("TELESCOPE_TRACK_MODE"))
     {
         auto sp = svp->findOnSwitch();
@@ -372,8 +376,8 @@ void Mount::processSwitch(INDI::Property prop)
         manualMotionChanged = true;
     else if (svp->isNameMatch("TELESCOPE_REVERSE_MOTION"))
     {
-        emit axisReversed(AXIS_DE, svp->at(0)->getState() == ISS_ON);
-        emit axisReversed(AXIS_RA, svp->at(1)->getState() == ISS_ON);
+        Q_EMIT axisReversed(AXIS_DE, svp->at(0)->getState() == ISS_ON);
+        Q_EMIT axisReversed(AXIS_RA, svp->at(1)->getState() == ISS_ON);
     }
     else if (svp->isNameMatch("TELESCOPE_HOME"))
     {
@@ -397,7 +401,7 @@ void Mount::processSwitch(INDI::Property prop)
             KSNotification::event(QLatin1String("MountHomingFailed"), i18n("Mount homing failed"), KSNotification::Mount,
                                   KSNotification::Alert);
         }
-        emit newHomeStatus(svp->getState());
+        Q_EMIT newHomeStatus(svp->getState());
     }
 
     if (manualMotionChanged)
@@ -467,6 +471,40 @@ void Mount::processText(INDI::Property prop)
     }
 }
 
+bool Mount::processBLOB(INDI::Property prop)
+{
+    auto bvp = INDI::PropertyBlob(prop);
+    auto size = bvp[0].getSize();
+    // Ignore write-only BLOBs since we only receive it for state-change
+    if (bvp.getPermission() == IP_WO || size == 0)
+        return false;
+
+    auto format = QString(bvp[0].getFormat()).toLower();
+
+    // Only process JSON BLOBs
+    if (!format.endsWith(".json"))
+        return false;
+
+    // Read JSON data from the BLOB
+    QByteArray data = QByteArray::fromRawData(reinterpret_cast<const char *>(bvp[0].getBlob()), static_cast<int>(size));
+
+    QJsonParseError parseError;
+    QJsonDocument doc = QJsonDocument::fromJson(data, &parseError);
+
+    if (parseError.error != QJsonParseError::NoError)
+    {
+        qCWarning(KSTARS_INDI) << "Failed to parse alignment JSON BLOB:" << parseError.errorString();
+        return false;
+    }
+
+    // Replace the stored alignment model document
+    m_AlignmentModelDocument = doc;
+
+    qCDebug(KSTARS_INDI) << "Received alignment model JSON BLOB. Points:" << doc.object().value("points").toArray().size();
+
+    return true;
+}
+
 void Mount::updateParkStatus()
 {
     auto svp = getSwitch("TELESCOPE_PARK");
@@ -476,38 +514,42 @@ void Mount::updateParkStatus()
     auto sp = svp.findWidgetByName("PARK");
     if (sp)
     {
+        const auto update = updateParkState(m_ParkStatus, m_ParkRecoveryPending, svp.getState(),
+                                            sp->getState() == ISS_ON);
+        m_ParkRecoveryPending = update.recoveryPending;
         if (svp.getState() == IPS_ALERT)
         {
-            // First, inform everyone watch this that an error occurred.
-            emit newParkStatus(PARK_ERROR);
-            // JM 2021-03-08: Reset parking internal state to either PARKED or UNPARKED.
-            // Whatever the current switch is set to
-            m_ParkStatus = (sp->getState() == ISS_ON) ? PARK_PARKED : PARK_UNPARKED;
+            Q_EMIT newParkStatus(update.notification);
+            m_ParkStatus = update.status;
             KSNotification::event(QLatin1String("MountParkingFailed"), i18n("Mount parking failed"), KSNotification::Mount,
                                   KSNotification::Alert);
         }
-        else if (svp.getState() == IPS_BUSY && sp->getState() == ISS_ON && m_ParkStatus != PARK_PARKING)
+        else if (!update.notify)
+        {
+            m_ParkStatus = update.status;
+        }
+        else if (svp.getState() == IPS_BUSY && sp->getState() == ISS_ON)
         {
             m_ParkStatus = PARK_PARKING;
             KSNotification::event(QLatin1String("MountParking"), i18n("Mount parking is in progress"), KSNotification::Mount);
             currentObject = nullptr;
 
-            emit newParkStatus(m_ParkStatus);
+            Q_EMIT newParkStatus(m_ParkStatus);
         }
-        else if (svp.getState() == IPS_BUSY && sp->getState() == ISS_OFF && m_ParkStatus != PARK_UNPARKING)
+        else if (svp.getState() == IPS_BUSY && sp->getState() == ISS_OFF)
         {
             m_ParkStatus = PARK_UNPARKING;
             KSNotification::event(QLatin1String("MountUnParking"), i18n("Mount unparking is in progress"), KSNotification::Mount);
 
-            emit newParkStatus(m_ParkStatus);
+            Q_EMIT newParkStatus(m_ParkStatus);
         }
-        else if (svp.getState() == IPS_OK && sp->getState() == ISS_ON && m_ParkStatus != PARK_PARKED)
+        else if ((svp.getState() == IPS_OK || svp.getState() == IPS_IDLE) && sp->getState() == ISS_ON)
         {
             m_ParkStatus = PARK_PARKED;
             KSNotification::event(QLatin1String("MountParked"), i18n("Mount parked"), KSNotification::Mount);
             currentObject = nullptr;
 
-            emit newParkStatus(m_ParkStatus);
+            Q_EMIT newParkStatus(m_ParkStatus);
 
             QAction *parkAction = KStars::Instance()->actionCollection()->action("telescope_park");
             if (parkAction)
@@ -516,17 +558,16 @@ void Mount::updateParkStatus()
             if (unParkAction)
                 unParkAction->setEnabled(true);
 
-            emit newTarget(currentCoords);
-            emit newTargetName(QString());
+            Q_EMIT newTarget(currentCoords);
+            Q_EMIT newTargetName(QString());
         }
-        else if ( (svp.getState() == IPS_OK || svp.getState() == IPS_IDLE) && sp->getState() == ISS_OFF
-                  && m_ParkStatus != PARK_UNPARKED)
+        else if ( (svp.getState() == IPS_OK || svp.getState() == IPS_IDLE) && sp->getState() == ISS_OFF)
         {
             m_ParkStatus = PARK_UNPARKED;
             KSNotification::event(QLatin1String("MountUnparked"), i18n("Mount unparked"), KSNotification::Mount);
             currentObject = nullptr;
 
-            emit newParkStatus(m_ParkStatus);
+            Q_EMIT newParkStatus(m_ParkStatus);
 
             QAction *parkAction = KStars::Instance()->actionCollection()->action("telescope_park");
             if (parkAction)
@@ -712,13 +753,13 @@ bool Mount::sendCoords(SkyPoint * ScopeTarget)
         // communicate the new target only if a slew will be executed for the given coordinates
         if (slewDefined())
         {
-            emit newTarget(*ScopeTarget);
+            Q_EMIT newTarget(*ScopeTarget);
             if (currentObject)
-                emit newTargetName(currentObject->name());
+                Q_EMIT newTargetName(currentObject->name());
             // If there is no object, we must clear target as it might give wrong
             // indication we are still on it.
             else
-                emit newTargetName(QString());
+                Q_EMIT newTargetName(QString());
         }
 
         if (useEquatorialCoordinates)
@@ -1190,7 +1231,7 @@ bool Mount::setSlewRate(int index)
 
     sendNewProperty(slewRateSP);
 
-    emit slewRateChanged(index);
+    Q_EMIT slewRateChanged(index);
 
     return true;
 }
@@ -1557,7 +1598,7 @@ Mount::Status Mount::status(INDI::Property nvp)
     }
 
     if (previousMountStatus != newMountStatus)
-        emit newStatus(newMountStatus);
+        Q_EMIT newStatus(newMountStatus);
 
     previousMountStatus = newMountStatus;
     return newMountStatus;
@@ -1592,6 +1633,33 @@ ISD::Mount::Status Mount::toMountStatus(const QString &str)
         return ISD::Mount::MOUNT_TRACKING;
     else
         return ISD::Mount::MOUNT_ERROR;
+}
+
+Mount::MountType Mount::mountTypeFromSwitchName(const QString &name)
+{
+    if (name == QLatin1String("ALTAZ"))
+        return MOUNT_TYPE_ALTAZ;
+    if (name == QLatin1String("EQ_FORK"))
+        return MOUNT_TYPE_EQ_FORK;
+    if (name == QLatin1String("EQ_GEM"))
+        return MOUNT_TYPE_EQ_GEM;
+    return MOUNT_TYPE_UNKNOWN;
+}
+
+void Mount::updateMountType(INDI::Property prop)
+{
+    auto svp = prop.getSwitch();
+    if (!svp)
+        return;
+
+    auto sp = svp->findOnSwitch();
+    MountType type = sp ? mountTypeFromSwitchName(QString(sp->getName())) : MOUNT_TYPE_UNKNOWN;
+    if (type != m_MountType)
+    {
+        m_MountType = type;
+        qCInfo(KSTARS_INDI) << getDeviceName() << "mount type is" << (sp ? sp->getName() : "unknown");
+        Q_EMIT mountTypeChanged(m_MountType);
+    }
 }
 
 const dms Mount::hourAngle() const

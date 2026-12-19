@@ -11,6 +11,8 @@
 #include "kstarsdata.h"
 #include "kstars.h"
 
+#include <opencv2/imgproc.hpp>
+
 #include <QImageReader>
 #include <QMouseEvent>
 #include <QResizeEvent>
@@ -29,9 +31,19 @@ VideoWG::VideoWG(QWidget *parent) : QLabel(parent)
         grayTable[i] = qRgb(i, i, i);
 }
 
-bool VideoWG::newBayerFrame(IBLOB *bp, const BayerParams &params)
+bool VideoWG::newBayerFrame(IBLOB *bp, const BayerParameters &params, const uint8_t bpp)
 {
-    return debayer(bp, params);
+    if (params.engine == DebayerEngine::OpenCV)
+    {
+        if (bpp == 8)
+            return debayerCV<uint8_t>(bp, params);
+        else if (bpp == 16)
+            return debayerCV<uint16_t>(bp, params);
+        else
+            return false;
+    }
+    else
+        return debayer1394(bp, params, bpp);
 }
 
 bool VideoWG::newFrame(IBLOB *bp)
@@ -53,13 +65,33 @@ bool VideoWG::newFrame(IBLOB *bp)
         rc = streamImage->loadFromData(static_cast<uchar *>(bp->blob), bp->size);
     else if (static_cast<uint32_t>(bp->size) == totalBaseCount)
     {
-        streamImage.reset(new QImage(static_cast<uchar *>(bp->blob), streamW, streamH, QImage::Format_Indexed8));
-        streamImage->setColorTable(grayTable);
+        // 8-bit mono
+        QImage img(static_cast<uchar *>(bp->blob), streamW, streamH,
+                   static_cast<qsizetype>(streamW), QImage::Format_Indexed8);
+        img.setColorTable(grayTable);
+        streamImage.reset(new QImage(img.copy()));
+        rc = !streamImage->isNull();
+    }
+    else if (static_cast<uint32_t>(bp->size) == totalBaseCount * 2)
+    {
+        // 16-bit mono — downscale to 8-bit for display by taking the high byte
+        QImage img(streamW, streamH, QImage::Format_Indexed8);
+        img.setColorTable(grayTable);
+        const uint16_t *src = static_cast<const uint16_t *>(bp->blob);
+        for (int y = 0; y < streamH; ++y)
+        {
+            uchar *dst = img.scanLine(y);
+            for (int x = 0; x < streamW; ++x)
+                dst[x] = static_cast<uchar>(src[y * streamW + x] >> 8);
+        }
+        streamImage.reset(new QImage(img.copy()));
         rc = !streamImage->isNull();
     }
     else if (static_cast<uint32_t>(bp->size) == totalBaseCount * 3)
     {
-        streamImage.reset(new QImage(static_cast<uchar *>(bp->blob), streamW, streamH, QImage::Format_RGB888));
+        QImage img(static_cast<uchar *>(bp->blob), streamW, streamH,
+                   static_cast<qsizetype>(streamW) * 3, QImage::Format_RGB888);
+        streamImage.reset(new QImage(img.copy()));
         rc = !streamImage->isNull();
     }
 
@@ -82,7 +114,7 @@ bool VideoWG::newFrame(IBLOB *bp)
         setPixmap(kPix);
     }
 
-    emit imageChanged(streamImage);
+    Q_EMIT imageChanged(streamImage);
 
     return rc;
 }
@@ -134,11 +166,19 @@ void VideoWG::mouseReleaseEvent(QMouseEvent *event)
 {
     if(event->button() == Qt::LeftButton)
     {
+        if (!rubberBand)
+            return;
+
         rubberBand->hide();
 
-        if (event->button() == Qt::RightButton)
+        // Guard: kPix must be valid (i.e. at least one frame has been displayed)
+        // and streamImage must be non-null before we compute the scale factors.
+        // If kPix has zero width/height the division below would produce Inf/NaN,
+        // which Qt's checked-integer arithmetic would then abort on.
+        if (kPix.isNull() || kPix.width() <= 0 || kPix.height() <= 0 ||
+                streamImage.isNull() || streamImage->isNull())
         {
-            emit newSelection(QRect());
+            Q_EMIT newSelection(QRect());
             return;
         }
 
@@ -151,12 +191,26 @@ void VideoWG::mouseReleaseEvent(QMouseEvent *event)
         double scaleX = static_cast<double>(streamImage->width()) / kPix.width();
         double scaleY = static_cast<double>(streamImage->height()) / kPix.height();
 
-        finalSelection.setX((rawSelection.x() - pixmapX) * scaleX);
-        finalSelection.setY((rawSelection.y() - pixmapY) * scaleY);
-        finalSelection.setWidth(rawSelection.width() * scaleX);
-        finalSelection.setHeight(rawSelection.height() * scaleY);
+        // Protect against NaN / Inf that could arise from unexpected edge cases
+        if (!std::isfinite(scaleX) || !std::isfinite(scaleY))
+        {
+            Q_EMIT newSelection(QRect());
+            return;
+        }
 
-        emit newSelection(finalSelection);
+        // Round to nearest even integer so that all selection coordinates are even.
+        auto roundEven = [](double value) -> int
+        {
+            int rounded = qRound(value);
+            return rounded + (rounded & 1);
+        };
+
+        finalSelection.setX(roundEven((rawSelection.x() - pixmapX) * scaleX));
+        finalSelection.setY(roundEven((rawSelection.y() - pixmapY) * scaleY));
+        finalSelection.setWidth(roundEven(rawSelection.width() * scaleX));
+        finalSelection.setHeight(roundEven(rawSelection.height() * scaleY));
+
+        Q_EMIT newSelection(finalSelection);
         // determine selection, for example using QRect::intersects()
         // and QRect::contains().
     }
@@ -179,8 +233,24 @@ void VideoWG::wheelEvent(QWheelEvent *event)
     }
 }
 
-bool VideoWG::debayer(const IBLOB *bp, const BayerParams &params)
+// Debayer using libdc1394 - 8bit only
+bool VideoWG::debayer1394(const IBLOB *bp, const BayerParameters &params, const uint8_t bpp)
 {
+    auto start = std::chrono::high_resolution_clock::now();
+
+    if (bpp != 8)
+    {
+        qCCritical(KSTARS) << "Unable to debayer1394 on bit depth:" << bpp;
+        return false;
+    }
+
+    DC1394Params dc1394Params;
+    if(!BayerUtils::verifyDC1394DebayerParams(params, dc1394Params))
+    {
+        qCCritical(KSTARS) << "Unable to debayer1394 - inconsistent parameters.";
+        return false;
+    }
+
     uint32_t rgb_size = streamW * streamH * 3;
     auto * destinationBuffer = new uint8_t[rgb_size];
 
@@ -193,26 +263,32 @@ bool VideoWG::debayer(const IBLOB *bp, const BayerParams &params)
     int ds1394_height = streamH;
 
     uint8_t * dc1394_source = reinterpret_cast<uint8_t*>(bp->blob);
-    if (params.offsetY == 1)
+    if (dc1394Params.params.offsetY == 1)
     {
         dc1394_source += streamW;
         ds1394_height--;
     }
-    if (params.offsetX == 1)
+    if (dc1394Params.params.offsetX == 1)
     {
         dc1394_source++;
     }
     dc1394error_t error_code = dc1394_bayer_decoding_8bit(dc1394_source, destinationBuffer, streamW, ds1394_height,
-                               params.filter, params.method);
+                               dc1394Params.params.filter, dc1394Params.params.method);
 
     if (error_code != DC1394_SUCCESS)
     {
-        qCCritical(KSTARS) << "Debayer failed" << error_code;
+        qCCritical(KSTARS) << "Debayer1394 failed" << error_code;
         delete[] destinationBuffer;
         return false;
     }
 
-    streamImage.reset(new QImage(destinationBuffer, streamW, streamH, QImage::Format_RGB888));
+    // Force a deep copy as we're about to free destinationBuffer.
+    // Pass bytesPerLine explicitly: dc1394 writes a packed buffer (streamW*3 bytes/row,
+    // no padding), but the 4-argument QImage constructor auto-aligns to 4-byte boundaries,
+    // which shears the image for widths that are not multiples of 4.
+    QImage img(destinationBuffer, streamW, streamH,
+               static_cast<qsizetype>(streamW) * 3, QImage::Format_RGB888);
+    streamImage.reset(new QImage(img.copy()));
     bool rc = !streamImage->isNull();
 
     if (rc)
@@ -224,10 +300,88 @@ bool VideoWG::debayer(const IBLOB *bp, const BayerParams &params)
         setPixmap(kPix);
     }
 
-    emit imageChanged(streamImage);
+    Q_EMIT imageChanged(streamImage);
 
     delete[] destinationBuffer;
+    auto end = std::chrono::high_resolution_clock::now();
+    qCDebug(KSTARS) << "Debayer1394 8bit using method:"
+                    << BayerUtils::convertDC1394MethodToStr(dc1394Params.params.method)
+                    << " took:" << std::chrono::duration<double, std::milli>(end - start).count() << "ms";
     return rc;
+}
+
+// Debayer using openCV
+template <typename T>
+bool VideoWG::debayerCV(const IBLOB *bp, const BayerParameters &params)
+{
+    try
+    {
+        auto start = std::chrono::high_resolution_clock::now();
+
+        OpenCVParams cvParams;
+        if(!BayerUtils::verifyCVDebayerParams(params, cvParams))
+        {
+            qCCritical(KSTARS) << "Unable to debayerCV - inconsistent parameters.";
+            return false;
+        }
+
+        // Check the openCV algo is supported for bit depth, falls back if necessary
+        OpenCVAlgo algo;
+        BayerUtils::verifyCVAlgo(cvParams.algo, sizeof(T), algo);
+
+        // Get the openCV code from algo and Bayer Pattern
+        int cvCode = BayerUtils::getCVDebayerCode(algo, cvParams);
+
+        int cv_height = streamH;
+        T * cv_source = reinterpret_cast<T *>(bp->blob);
+
+        if (cvParams.offsetY == 1)
+        {
+            cv_source += streamW;
+            cv_height--;
+        }
+        if (cvParams.offsetX == 1)
+        {
+            cv_source++;
+        }
+
+        // OpenCV Demosaic
+        int cv_type = std::is_same_v<T, uint16_t> ? CV_16UC1 : CV_8UC1;
+        cv::Mat raw(cv_height, streamW, cv_type, cv_source);
+        cv::Mat RGB;
+        cv::demosaicing(raw, RGB, cvCode);
+
+        if constexpr (std::is_same_v<T, uint16_t>)
+        {
+            // Scale 16-bit RGB values down to 8-bit for QImage
+            RGB.convertTo(RGB, CV_8UC3, 1.0 / 256.0);
+        }
+
+        QImage img(RGB.data, RGB.cols, RGB.rows, RGB.step, QImage::Format_RGB888);
+        streamImage.reset(new QImage(img.copy()));
+        bool rc = !streamImage->isNull();
+
+        if (rc)
+        {
+            kPix = QPixmap::fromImage(streamImage->scaled(size(), Qt::KeepAspectRatio));
+
+            paintOverlay(kPix);
+
+            setPixmap(kPix);
+        }
+
+        Q_EMIT imageChanged(streamImage);
+
+        auto end = std::chrono::high_resolution_clock::now();
+        // qCDebug(KSTARS) << "Stack Debayer (openCV) using algo:" << BayerUtils::openCVAlgoToString(algo)
+        //                 << " took:" << std::chrono::duration<double, std::milli>(end - start).count() << "ms";
+        return true;
+    }
+    catch (const cv::Exception &ex)
+    {
+        qCCritical(KSTARS) << QString("DebayerCV failed - openCV exception %1").arg(ex.what());
+        return false;
+    }
 }
 
 void VideoWG::paintOverlay(QPixmap &imagePix)
@@ -240,8 +394,10 @@ void VideoWG::paintOverlay(QPixmap &imagePix)
 
     // Apply any offset from (only) the first enabled anchor element
     bool foundAnchor = false;
-    for (auto &oneElement : m_EnabledOverlayElements) {
-        if (oneElement["Type"] == "Anchor" && !foundAnchor) {
+    for (auto &oneElement : m_EnabledOverlayElements)
+    {
+        if (oneElement["Type"] == "Anchor" && !foundAnchor)
+        {
             anchor.setX(oneElement["OffsetX"].toInt());
             anchor.setY(oneElement["OffsetY"].toInt());
             foundAnchor = true;
@@ -254,7 +410,8 @@ void VideoWG::paintOverlay(QPixmap &imagePix)
     painter->translate(anchor);
     painter->translate(-drawOffsetX, -drawOffsetY);
 
-    for (auto &currentElement : m_EnabledOverlayElements) {
+    for (auto &currentElement : m_EnabledOverlayElements)
+    {
 
         painter->save();
         QPen m_pen = QPen(QColor(currentElement["Colour"].toString()));
@@ -267,33 +424,41 @@ void VideoWG::paintOverlay(QPixmap &imagePix)
         int m_count = currentElement["Count"].toUInt();
         float m_pcd = currentElement["PCD"].toFloat();
 
-        if (m_count == 1) {
-            PaintOneItem(currentElement["Type"].toString(), QPointF(0.0, 0.0), currentElement["SizeX"].toUInt(), currentElement["SizeY"].toUInt(), currentElement["Thickness"].toUInt());
-        } else if (m_count > 1) {
+        if (m_count == 1)
+        {
+            PaintOneItem(currentElement["Type"].toString(), QPointF(0.0, 0.0), currentElement["SizeX"].toUInt(),
+                         currentElement["SizeY"].toUInt(), currentElement["Thickness"].toUInt());
+        }
+        else if (m_count > 1)
+        {
             float slice = 360 / m_count;
-            for (int i = 0; i < m_count; i++) {
+            for (int i = 0; i < m_count; i++)
+            {
                 painter->save();
                 painter->rotate((slice * i) + currentElement["Rotation"].toFloat());
-                PaintOneItem(currentElement["Type"].toString(), QPointF((m_pcd / 2), 0.0), currentElement["SizeX"].toUInt(), currentElement["SizeY"].toUInt(), currentElement["Thickness"].toUInt());
+                PaintOneItem(currentElement["Type"].toString(), QPointF((m_pcd / 2), 0.0), currentElement["SizeX"].toUInt(),
+                             currentElement["SizeY"].toUInt(), currentElement["Thickness"].toUInt());
                 painter->restore();
             }
         }
 
         painter->restore();
-     }
+    }
     painter->end();
 }
 
 void VideoWG::setupOverlay ()
 {
-    if (overlayEnabled) {
+    if (overlayEnabled)
+    {
         initOverlayModel();
 
         typeValues = new QStringList;
         collimationoverlaytype m_types;
         const QMetaObject *m_metaobject = m_types.metaObject();
         QMetaEnum m_metaEnum = m_metaobject->enumerator(m_metaobject->indexOfEnumerator("Types"));
-        for (int i = 0; i < m_metaEnum.keyCount(); i++) {
+        for (int i = 0; i < m_metaEnum.keyCount(); i++)
+        {
             *typeValues << tr(m_metaEnum.key(i));
         }
 
@@ -324,38 +489,44 @@ void VideoWG::PaintOneItem (QString type, QPointF position, int sizeX, int sizeY
     float m_sizeX = sizeX - (thickness / 2);
     float m_sizeY = sizeY - (thickness / 2);
 
-    switch (typeValues->indexOf(type)) {
-case 0: // Anchor - ignore as we're not drawing it
-    break;
+    switch (typeValues->indexOf(type))
+    {
+        case 0: // Anchor - ignore as we're not drawing it
+            break;
 
-case 1: // Ellipse
-    painter->drawEllipse(position, m_sizeX, m_sizeY);
-    break;
+        case 1: // Ellipse
+            painter->drawEllipse(position, m_sizeX, m_sizeY);
+            break;
 
-case 2: // Rectangle
-{
-    QRect m_rect((position.x() - (m_sizeX / 2)), (position.y() - (m_sizeY / 2)), (m_sizeX - (thickness / 2)), (m_sizeY - (thickness / 2)));
-    painter->drawRect(m_rect);
-    break;
-}
+        case 2: // Rectangle
+        {
+            QRect m_rect((position.x() - (m_sizeX / 2)), (position.y() - (m_sizeY / 2)), (m_sizeX - (thickness / 2)),
+                         (m_sizeY - (thickness / 2)));
+            painter->drawRect(m_rect);
+            break;
+        }
 
-case 3: // Line
-    painter->drawLine(position.x(), position.y(), sizeX, sizeY);
-    break;
+        case 3: // Line
+            painter->drawLine(position.x(), position.y(), sizeX, sizeY);
+            break;
 
-default:
-    break;
+        default:
+            break;
     };
 }
 
 void VideoWG::toggleOverlay()
 {
-    if (overlayEnabled == false) {
+    if (overlayEnabled == false)
+    {
         overlayEnabled = true;
-        if (m_CollimationOverlayElementsModel == nullptr) {
+        if (m_CollimationOverlayElementsModel == nullptr)
+        {
             setupOverlay();
         }
-    } else if (overlayEnabled == true) {
+    }
+    else if (overlayEnabled == true)
+    {
         overlayEnabled = false;
     }
 }

@@ -15,23 +15,30 @@
 
 class UrlFileDownload : public QObject
 {
-  Q_OBJECT
-public:
-  explicit UrlFileDownload(QObject *parent, QNetworkDiskCache *cache);
-  void begin(const QUrl &url, const pixCacheKey_t &key);
-  void abortAll();
+        Q_OBJECT
+    public:
+        explicit UrlFileDownload(QObject *parent, QNetworkDiskCache *cache);
+        /**
+         * @brief begin Start downloading a tile.
+         * @param url Tile URL.
+         * @param key Cache key of the tile, passed back with sigDownloadDone().
+         * @param mirror Base URL of the server the tile is requested from, passed back with sigDownloadDone().
+         */
+        void begin(const QUrl &url, const pixCacheKey_t &key, const QString &mirror = QString());
+        void abortAll();
 
-signals:
-  void sigDownloadDone(QNetworkReply::NetworkError error, QByteArray &data, pixCacheKey_t &key);
-  void sigAbort();
+    Q_SIGNALS:
+        void sigDownloadDone(QNetworkReply::NetworkError error, QByteArray &data, pixCacheKey_t &key,
+                             const QString &mirror);
+        void sigAbort();
 
-public slots:    
+    public Q_SLOTS:
 
-private slots:
-  void downloadFinished(QNetworkReply *reply);
+    private Q_SLOTS:
+        void downloadFinished(QNetworkReply *reply);
 
-private:    
-  QNetworkAccessManager m_manager;
+    private:
+        QNetworkAccessManager m_manager;
 };
 
 #endif // URLFILEDOWNLOAD_H
